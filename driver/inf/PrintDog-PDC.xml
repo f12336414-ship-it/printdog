@@ -1,0 +1,52 @@
+<psf2:PrintDeviceCapabilities xmlns:psf2="http://schemas.microsoft.com/windows/2013/12/printing/printschemaframework2"
+                              xmlns:pdog="http://printdog.local/printing/printschemakeywords"
+                              xmlns:psf="http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework"
+                              xmlns:psk="http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords"
+                              xmlns:psk12="http://schemas.microsoft.com/windows/2013/12/printing/printschemakeywordsv12"
+                              xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+                              xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <psk:PageMediaSize psf2:psftype="Feature">
+    <psk:NorthAmericaLetter psf2:psftype="Option" psf2:default="true">
+      <psk12:PortraitImageableSize psf2:psftype="Property" xsi:type="psf2:ImageableAreaType">0,0,215900,279400</psk12:PortraitImageableSize>
+      <psk:MediaSizeHeight psf2:psftype="ScoredProperty" xsi:type="xsd:integer">279400</psk:MediaSizeHeight>
+      <psk:MediaSizeWidth psf2:psftype="ScoredProperty" xsi:type="xsd:integer">215900</psk:MediaSizeWidth>
+    </psk:NorthAmericaLetter>
+    <psk:ISOA4 psf2:psftype="Option">
+      <psk12:PortraitImageableSize psf2:psftype="Property" xsi:type="psf2:ImageableAreaType">0,0,210000,297000</psk12:PortraitImageableSize>
+      <psk:MediaSizeHeight psf2:psftype="ScoredProperty" xsi:type="xsd:integer">297000</psk:MediaSizeHeight>
+      <psk:MediaSizeWidth psf2:psftype="ScoredProperty" xsi:type="xsd:integer">210000</psk:MediaSizeWidth>
+    </psk:ISOA4>
+  </psk:PageMediaSize>
+
+  <psk:PageOrientation psf2:psftype="Feature">
+    <psk:Portrait psf2:psftype="Option" psf2:default="true" />
+    <psk:Landscape psf2:psftype="Option" />
+  </psk:PageOrientation>
+
+  <psk:PageResolution psf2:psftype="Feature">
+    <pdog:Res600 psf2:psftype="Option" psf2:default="true">
+      <psk:ResolutionX psf2:psftype="ScoredProperty" xsi:type="xsd:integer">600</psk:ResolutionX>
+      <psk:ResolutionY psf2:psftype="ScoredProperty" xsi:type="xsd:integer">600</psk:ResolutionY>
+    </pdog:Res600>
+  </psk:PageResolution>
+
+  <psk:PageOutputColor psf2:psftype="Feature">
+    <psk:Color psf2:psftype="Option" psf2:default="true">
+      <psk:DeviceBitsPerPixel psf2:psftype="ScoredProperty" xsi:type="xsd:integer">24</psk:DeviceBitsPerPixel>
+      <psk:DriverBitsPerPixel psf2:psftype="ScoredProperty" xsi:type="xsd:integer">24</psk:DriverBitsPerPixel>
+    </psk:Color>
+  </psk:PageOutputColor>
+
+  <!--
+    Note (2026-05-08): a JobCopiesAllDocuments ParameterDef was tried here
+    in an attempt to make copies > 1 flow through the PrintTicket (P3-9
+    §13.3). The v4 spooler accepted the declaration but silently overrode
+    MaxValue / DisplayName / Mandatory back to its own well-known defaults
+    (MaxValue=1 in particular), so the override was dead code. v4 reserves
+    JobCopiesAllDocuments as a spooler-managed parameter — the spooler
+    multiplies copies by re-queueing N separate copies=1 jobs. Personal-
+    use scope doesn't need driver-side multi-copy, so we do NOT redeclare
+    it here. If a real workflow ever wants copies in the PrintTicket the
+    fix is a JSConstraints file (driver-side JavaScript), not a PDC tweak.
+  -->
+</psf2:PrintDeviceCapabilities>

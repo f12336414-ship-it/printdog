@@ -1,0 +1,6 @@
+/target
+/.claude/
+/.codex-tmp/
+/_private/
+/data/
+/printdog.toml

@@ -1,0 +1,305 @@
+//! COM trampoline that adapts `IPrintPipelineFilter` (called by the spooler
+//! via `PrintFilterPipelineSvc.exe`) to our pure-Rust `PrintDogFilter::run`.
+//!
+//! `IPrintPipelineFilter` lifecycle (per Microsoft docs):
+//!
+//! 1. Spooler calls `IClassFactory::CreateInstance` for our CLSID
+//!    → returns an `IPrintPipelineFilter` instance per print job.
+//! 2. Spooler calls `InitializeFilter(pIInterfaceCommon, pIInterfaceCommon, pIPropertyBag)`.
+//!    The property bag holds COM ports; we save it for `StartOperation`.
+//! 3. Spooler calls `StartOperation(pIProgressReport)` on a worker thread.
+//!    This is where we read the input XPS stream and write the output.
+//! 4. Spooler may call `ShutdownOperation()` from another thread to request
+//!    cancellation. We just flip an atomic flag.
+//!
+//! The two `IInterfaceCommon` parameters are NOT in `windows-rs 0.58`'s
+//! metadata. We accept them as `IUnknown` and never call methods on them
+//! (the P1 passthrough flow doesn't need them).
+
+#![cfg(windows)]
+
+use crate::core::panic_guard;
+use crate::core::tracing_init;
+use crate::filter::PrintDogFilter;
+use crate::ticket::ParsedPrintTicket;
+use std::ffi::c_void;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows::Win32::Foundation::{BOOL, CLASS_E_NOAGGREGATION, E_POINTER, S_OK};
+use windows::Win32::Graphics::Printing::{
+    IInterFilterCommunicator, IPrintPipelineFilter, IPrintPipelineFilter_Impl,
+    IPrintPipelineManagerControl, IPrintPipelinePropertyBag, IPrintReadStream,
+};
+use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
+use windows::core::{GUID, HRESULT, IUnknown, Interface, Result, implement};
+
+use crate::lib_state::ACTIVE_INSTANCE_COUNT;
+
+/// COM-side state for one filter instance. The same instance lives across
+/// `InitializeFilter` → `StartOperation` → optional `ShutdownOperation`.
+struct FilterState {
+    communicator: Option<IInterFilterCommunicator>,
+    shutdown_requested: AtomicBool,
+}
+
+impl FilterState {
+    fn new() -> Self {
+        Self {
+            communicator: None,
+            shutdown_requested: AtomicBool::new(false),
+        }
+    }
+}
+
+/// COM trampoline. `#[implement]` generates `_Impl` paired traits we
+/// implement below.
+#[implement(IPrintPipelineFilter)]
+pub struct PrintDogFilterCom {
+    // Mutex covers initialization writes; reads from `StartOperation` are
+    // serialized after `InitializeFilter` per the spooler contract.
+    state: Mutex<FilterState>,
+}
+
+impl PrintDogFilterCom {
+    fn new() -> Self {
+        ACTIVE_INSTANCE_COUNT.fetch_add(1, Ordering::AcqRel);
+        Self {
+            state: Mutex::new(FilterState::new()),
+        }
+    }
+}
+
+impl Drop for PrintDogFilterCom {
+    fn drop(&mut self) {
+        ACTIVE_INSTANCE_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl IPrintPipelineFilter_Impl for PrintDogFilterCom_Impl {
+    fn InitializeFilter(
+        &self,
+        piinter_filter_communicator: Option<&IInterFilterCommunicator>,
+        pipropertybag: Option<&IPrintPipelinePropertyBag>,
+        _pipipeline_manager: Option<&IPrintPipelineManagerControl>,
+    ) -> Result<()> {
+        tracing_init::ensure_tracing_initialized();
+        tracing::info!(
+            has_communicator = piinter_filter_communicator.is_some(),
+            has_property_bag = pipropertybag.is_some(),
+            "[printdog_filter] InitializeFilter received pipeline interfaces"
+        );
+        panic_guard::guard_result(|| {
+            let mut state = self.state.lock().map_err(|_| {
+                windows::core::Error::from(windows::Win32::Foundation::E_UNEXPECTED)
+            })?;
+            state.communicator = piinter_filter_communicator.cloned();
+            Ok(())
+        })
+    }
+
+    fn ShutdownOperation(&self) -> Result<()> {
+        // Called from a *different* thread than StartOperation. Must be
+        // lock-free safe; we just flip an atomic the runner polls.
+        if let Ok(state) = self.state.lock() {
+            state.shutdown_requested.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn StartOperation(&self) -> Result<()> {
+        // Spooler calls this on a worker thread. Filter is responsible for
+        // pulling its own input/output handles from the property bag set up
+        // in InitializeFilter; spooler does NOT pass them as arguments.
+        tracing_init::ensure_tracing_initialized();
+        tracing::info!("[printdog_filter] StartOperation begin");
+        panic_guard::guard_result(|| run_filter_pipeline(&self.state)).inspect_err(|err| {
+            tracing::error!(error = %err, "[printdog_filter] StartOperation failed");
+        })
+    }
+}
+
+fn run_filter_pipeline(state_mutex: &Mutex<FilterState>) -> Result<()> {
+    tracing_init::ensure_tracing_initialized();
+    let communicator = {
+        let state = state_mutex
+            .lock()
+            .map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_UNEXPECTED))?;
+        state
+            .communicator
+            .clone()
+            .ok_or(windows::core::Error::from(
+                windows::Win32::Foundation::E_UNEXPECTED,
+            ))?
+    };
+
+    let read_stream = request_input_read_stream(&communicator).map_err(|err| {
+        let hr: HRESULT = err.to_hresult();
+        tracing::error!(error = %err, hresult = ?hr, "[printdog_filter] request input reader failed");
+        windows::core::Error::from(hr)
+    })?;
+    tracing::info!("[printdog_filter] input reader acquired");
+    let reader = ReadStreamAdapter::new(read_stream);
+
+    // P1: ParsedPrintTicket::default() — minimal ticket info; daemon stores
+    // it as-is. P2 will extract real PrintTicket XML from the property bag
+    // (key = "PrintTicketXmlStream" or similar) and parse with
+    // ticket::parser.
+    let filter = PrintDogFilter::default();
+    filter
+        .run(reader, ParsedPrintTicket::default())
+        .map_err(|err| {
+            let hr: HRESULT = err.to_hresult();
+            tracing::error!(error = %err, hresult = ?hr, "[printdog_filter] filter run failed");
+            windows::core::Error::from(hr)
+        })?;
+    tracing::info!("[printdog_filter] filter run completed");
+    Ok(())
+}
+
+/// Request the upstream `IPrintReadStream` port configured in
+/// `PrintDog-pipelineconfig.xml`.
+fn request_input_read_stream(
+    communicator: &IInterFilterCommunicator,
+) -> std::result::Result<IPrintReadStream, crate::core::error::FilterError> {
+    use crate::core::error::FilterError;
+
+    let mut raw_reader: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the pipeline writes one owned COM interface pointer into the
+    // out parameter when the configured input port is available.
+    unsafe {
+        communicator
+            .RequestReader(&mut raw_reader as *mut *mut c_void)
+            .map_err(FilterError::from)?;
+    }
+    tracing::info!("[printdog_filter] RequestReader returned");
+    if raw_reader.is_null() {
+        return Err(FilterError::BadInput(
+            "IInterFilterCommunicator::RequestReader returned null".to_string(),
+        ));
+    }
+
+    // SAFETY: `RequestReader` returns an owned COM pointer. Wrap it so the
+    // original reference is released after QueryInterface below.
+    let unknown = unsafe { IUnknown::from_raw(raw_reader) };
+    let stream = unknown.cast().map_err(FilterError::from)?;
+    Ok(stream)
+}
+
+/// `std::io::Read` adapter wrapping `IPrintReadStream`. Each call into
+/// `ReadBytes` is a synchronous COM call; we don't try to be async because
+/// `StartOperation` is single-threaded by spec.
+struct ReadStreamAdapter {
+    stream: IPrintReadStream,
+}
+
+impl ReadStreamAdapter {
+    fn new(stream: IPrintReadStream) -> Self {
+        Self { stream }
+    }
+}
+
+impl std::io::Read for ReadStreamAdapter {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut bytes_read: u32 = 0;
+        let mut end_of_file = windows::Win32::Foundation::BOOL(0);
+        // SAFETY: `buf` is a valid mutable slice for the call duration.
+        // ReadBytes writes at most `cb_buffer` bytes, returns the count
+        // through `pcb_read`, and signals stream EOF via `pbendoffile`.
+        unsafe {
+            self.stream
+                .ReadBytes(
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len() as u32,
+                    &mut bytes_read as *mut u32,
+                    &mut end_of_file as *mut windows::Win32::Foundation::BOOL,
+                )
+                .map_err(|err| {
+                    tracing::error!(
+                        error = %err,
+                        "[printdog_filter] IPrintReadStream::ReadBytes failed"
+                    );
+                    std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        format!("IPrintReadStream::ReadBytes failed: {err}"),
+                    )
+                })?;
+        }
+        Ok(bytes_read as usize)
+    }
+}
+
+// =============================================================================
+// ClassFactory
+// =============================================================================
+
+#[implement(IClassFactory)]
+pub struct PrintDogClassFactory;
+
+impl IClassFactory_Impl for PrintDogClassFactory_Impl {
+    fn CreateInstance(
+        &self,
+        punkouter: Option<&IUnknown>,
+        riid: *const GUID,
+        ppvobject: *mut *mut c_void,
+    ) -> Result<()> {
+        tracing_init::ensure_tracing_initialized();
+        tracing::info!("[printdog_filter] ClassFactory::CreateInstance");
+        if punkouter.is_some() {
+            return Err(CLASS_E_NOAGGREGATION.into());
+        }
+        if ppvobject.is_null() || riid.is_null() {
+            return Err(E_POINTER.into());
+        }
+        // SAFETY: ppvobject is COM-required to be non-null; just checked.
+        unsafe { *ppvobject = std::ptr::null_mut() };
+
+        let filter = PrintDogFilterCom::new();
+        let filter_iface: IPrintPipelineFilter = filter.into();
+        // SAFETY: riid is COM-required to be a valid GUID pointer.
+        let riid_ref = unsafe { &*riid };
+        let unknown: IUnknown = filter_iface.cast()?;
+        // SAFETY: ppvobject just zeroed; query writes a refcounted pointer.
+        unsafe { unknown.query(riid_ref, ppvobject).ok() }
+    }
+
+    fn LockServer(&self, flock: BOOL) -> Result<()> {
+        if flock.as_bool() {
+            ACTIVE_INSTANCE_COUNT.fetch_add(1, Ordering::AcqRel);
+        } else {
+            ACTIVE_INSTANCE_COUNT.fetch_sub(1, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+}
+
+// Returns S_OK + ClassFactory in *ppv. Wraps panics so a bad init doesn't
+// crash the spooler.
+pub fn dll_get_class_object(rclsid: &GUID, riid: &GUID, ppv: *mut *mut c_void) -> HRESULT {
+    panic_guard::guard_hresult(|| {
+        tracing_init::ensure_tracing_initialized();
+        tracing::info!("[printdog_filter] DllGetClassObject");
+        if ppv.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: COM contract — caller guarantees valid out pointer.
+        unsafe { *ppv = std::ptr::null_mut() };
+
+        if rclsid != &crate::CLSID_PRINTDOG_FILTER {
+            return windows::Win32::Foundation::CLASS_E_CLASSNOTAVAILABLE;
+        }
+        let factory = PrintDogClassFactory;
+        let factory_iface: IClassFactory = factory.into();
+        let unknown: IUnknown = match factory_iface.cast() {
+            Ok(u) => u,
+            Err(e) => return e.code(),
+        };
+        // SAFETY: ppv just zeroed; query writes a valid refcounted pointer.
+        match unsafe { unknown.query(riid, ppv).ok() } {
+            Ok(()) => S_OK,
+            Err(e) => e.code(),
+        }
+    })
+}

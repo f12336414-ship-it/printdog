@@ -1,0 +1,39 @@
+# printdog
+
+printdog is a lightweight print server focused on stable async job handling.
+
+V1 targets a single-node deployment:
+
+- Rust server
+- SQLite metadata and durable queue
+- Local file storage
+- REST API
+- CLI
+- Background workers
+- PDF-first printing through IPP, CUPS, or platform print commands
+
+See [docs/PLAN.md](docs/PLAN.md) for the current V1 plan.
+
+## Quick start
+
+```bash
+cp printdog.example.toml printdog.toml
+cargo run -- serve --config printdog.toml
+```
+
+In another shell:
+
+```bash
+cargo run -- health
+cargo run -- submit ./a.pdf --printer default --name invoice-001
+cargo run -- submit-path C:/printdog/inbox/a.pdf --printer default --name invoice-001-fast
+cargo run -- jobs
+```
+
+The example config uses `print.mode = "dry-run"` so the server can be verified before it talks to a real printer.
+
+`submit-path` is the fast local-file path: the server reads a file already on the PrintDog machine instead of receiving an upload or going through the Windows default-printer stack. It is disabled until `[local_file].enabled = true` and `[local_file].allowed_roots` includes the source directory.
+
+For packaging and single-node deployment, see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+For a Windows production trial with the IPP virtual printer, see [docs/WINDOWS_PRODUCTION_TEST.md](docs/WINDOWS_PRODUCTION_TEST.md).

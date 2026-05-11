@@ -1,0 +1,81 @@
+[package]
+name = "printdog-filter"
+version = "0.1.0"
+edition = "2024"
+description = "PrintDog v4 Render Filter (Windows print pipeline cdylib)"
+publish = false
+
+[lib]
+# `cdylib` produces printdog_filter.dll for the print pipeline.
+# `rlib` lets examples and integration tests link against the crate's Rust
+# API (PipeClient, FrameFlags re-export, etc.) without duplication.
+crate-type = ["cdylib", "rlib"]
+# Force the output filename to match the INF reference. Without this, hyphens
+# in the package name would yield "printdog-filter.dll" / "printdog_filter.lib"
+# inconsistencies.
+name = "printdog_filter"
+
+[dependencies]
+printdog-wire = { path = "../../crates/printdog-wire" }
+anyhow = "1"
+
+# XPS is an OPC ZIP container. We only need to peek at the central
+# directory to count <DocumentN>/Pages/<page>.fpage entries; default
+# features are enough (deflate + store).
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# PDF generation backend (P2). Default features disabled so we don't pull
+# the bundled image-format crates we don't need; we only use document
+# creation + serialization. See driver/README.md for runtime DLL placement.
+#
+# Linking strategy: we use the **dynamic** binding (default). pdfium-render
+# does NOT ship a `bind-static` feature on crates.io; static linking
+# requires building Chromium's pdfium from source (toolchain weight makes
+# this a non-starter for now). The filter calls `Pdfium::bind_to_system_library()`
+# at runtime, which loads `pdfium.dll` from the OS DLL search path (same
+# directory as printdog_filter.dll, then PATH). Distribution copies
+# pdfium.dll alongside the filter DLL via packaging/.
+pdfium-render = { version = "0.8" }
+
+# pdfium-render uses image 0.25 internally for `PdfPageImageObject::new(&doc,
+# &DynamicImage)` but doesn't re-export it. We need our own dep for the
+# `load_from_memory` decode call in `pdf::pdfium::place_image`. Default
+# features are off; we only need PNG (jpeg goes through pdfium's passthrough
+# API directly so we never decode it here).
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[dev-dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros", "io-util"] }
+
+# Windows-only deps. Gated so non-Windows hosts can at least `cargo metadata`
+# the workspace without pulling them.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "implement",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    # VARIANT type used by IPrintPipelinePropertyBag::GetProperty.
+    "Win32_System_Variant",
+    "Win32_Storage_Xps",
+    # NOTE (P1-C): IPrintPipelineFilter etc. live in Win32_Graphics_Printing.
+    # If a future check shows they are missing from the windows crate's default
+    # metadata, we must regenerate bindings via windows-bindgen — see
+    # docs/V4_DRIVER_PLAN.md §4.3 risk note.
+    "Win32_Graphics_Printing",
+    # OutputDebugStringW for the tracing subscriber's debugger sink.
+    "Win32_System_Diagnostics_Debug",
+] }
+windows-core = "0.58"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "registry"] }
+tracing-appender = "0.2"
+quick-xml = { version = "0.36", features = ["serialize"] }
+
+# Sync-only filter — no tokio, no async. Filter runs in PrintFilterPipelineSvc
+# on a thread that the spooler controls; do not assume an async runtime.

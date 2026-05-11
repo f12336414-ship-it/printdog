@@ -1,0 +1,827 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::env;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub server: ServerConfig,
+    #[serde(default)]
+    pub database: DatabaseConfig,
+    #[serde(default)]
+    pub storage: StorageConfig,
+    #[serde(default)]
+    pub queue: QueueConfig,
+    #[serde(default)]
+    pub worker: WorkerConfig,
+    #[serde(default)]
+    pub print: PrintConfig,
+    #[serde(default)]
+    pub ipp: IppConfig,
+    #[serde(default)]
+    pub webhook: WebhookConfig,
+    #[serde(default)]
+    pub security: SecurityConfig,
+    #[serde(default)]
+    pub maintenance: MaintenanceConfig,
+    #[serde(default)]
+    pub local_file: LocalFileConfig,
+    #[serde(default)]
+    pub client: ClientConfig,
+    #[serde(default)]
+    pub limits: LimitsConfig,
+    #[serde(default)]
+    pub pipe: PipeConfig,
+    #[serde(default)]
+    pub printers: Vec<PrinterConfig>,
+}
+
+impl Config {
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        let default_path = Path::new("printdog.toml");
+        let config_path = path.unwrap_or(default_path);
+
+        let mut config = if config_path.exists() {
+            let raw = fs::read_to_string(config_path)
+                .with_context(|| format!("failed to read {}", config_path.display()))?;
+            toml::from_str::<Config>(&raw)
+                .with_context(|| format!("failed to parse {}", config_path.display()))?
+        } else {
+            Self::default()
+        };
+
+        config.apply_env();
+        config.normalize_paths();
+        Ok(config)
+    }
+
+    pub fn addr(&self) -> Result<SocketAddr> {
+        format!("{}:{}", self.server.host, self.server.port)
+            .parse()
+            .with_context(|| "invalid server host/port")
+    }
+
+    pub fn database_path(&self) -> PathBuf {
+        PathBuf::from(&self.database.path)
+    }
+
+    pub fn storage_path(&self) -> PathBuf {
+        PathBuf::from(&self.storage.path)
+    }
+
+    fn apply_env(&mut self) {
+        if let Ok(value) = env::var("PRINTDOG_HOST") {
+            self.server.host = value;
+        }
+        if let Some(value) = env::var("PRINTDOG_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+        {
+            self.server.port = value;
+        }
+        if let Some(value) = env::var("PRINTDOG_BODY_LIMIT_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            self.server.body_limit_bytes = value.max(1);
+        }
+        if let Ok(value) = env::var("PRINTDOG_DATA_DIR") {
+            self.database.path = PathBuf::from(&value)
+                .join("printdog.db")
+                .to_string_lossy()
+                .to_string();
+            self.storage.path = PathBuf::from(value)
+                .join("files")
+                .to_string_lossy()
+                .to_string();
+        }
+        if let Ok(value) =
+            env::var("PRINTDOG_DATABASE_URL").or_else(|_| env::var("PRINTDOG_DATABASE_PATH"))
+        {
+            self.database.path = value.trim_start_matches("sqlite://").to_string();
+        }
+        if let Ok(value) = env::var("PRINTDOG_STORAGE_DIR") {
+            self.storage.path = value;
+        }
+        if let Ok(value) = env::var("PRINTDOG_API_URL") {
+            self.client.api_url = value;
+        }
+        if let Ok(value) = env::var("PRINTDOG_API_TOKEN") {
+            let token = value.trim().to_string();
+            if !token.is_empty() {
+                self.security.api_token = Some(token.clone());
+                self.client.api_token = Some(token);
+            }
+        }
+        if let Ok(value) = env::var("PRINTDOG_REQUIRE_AUTH") {
+            self.security.require_auth = parse_bool(&value);
+        }
+        if let Ok(value) = env::var("PRINTDOG_PRINT_MODE") {
+            self.print.mode = value;
+        }
+        if let Some(value) = env::var("PRINTDOG_DRY_RUN_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            self.print.dry_run_delay_ms = value;
+        }
+        if let Ok(value) = env::var("PRINTDOG_PRINT_COMMAND") {
+            self.print.command = parse_print_command(&value);
+        }
+        if let Ok(value) = env::var("PRINTDOG_PRINT_COMMAND_PROGRAM") {
+            let command = self
+                .print
+                .command
+                .get_or_insert_with(PrintCommandConfig::empty);
+            command.program = value;
+        }
+        if let Ok(value) = env::var("PRINTDOG_PRINT_COMMAND_ARGS") {
+            let command = self
+                .print
+                .command
+                .get_or_insert_with(PrintCommandConfig::empty);
+            command.args = parse_print_command_args(&value);
+        }
+        if let Ok(value) = env::var("PRINTDOG_IPP_ENABLED") {
+            self.ipp.enabled = parse_bool(&value);
+        }
+        if let Ok(value) = env::var("PRINTDOG_IPP_PRINTER_NAME") {
+            self.ipp.printer_name = value;
+        }
+        if let Ok(value) = env::var("PRINTDOG_IPP_PRINTER_UUID") {
+            self.ipp.printer_uuid = value;
+        }
+        if let Ok(value) = env::var("PRINTDOG_IPP_TARGET_PRINTER") {
+            self.ipp.target_printer = value;
+        }
+        if let Ok(value) = env::var("PRINTDOG_WORKER_ENABLED") {
+            self.worker.enabled = parse_bool(&value);
+        }
+        if let Some(value) = env::var("PRINTDOG_WORKER_INTERVAL_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            self.worker.poll_interval_ms = value;
+        }
+        if let Some(value) = env::var("PRINTDOG_MAX_ATTEMPTS")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+        {
+            self.worker.max_attempts = value.max(1);
+        }
+        if let Ok(value) = env::var("PRINTDOG_WEBHOOK_URL") {
+            self.webhook.url = Some(value);
+        }
+        if let Some(value) = env::var("PRINTDOG_WEBHOOK_POLL_INTERVAL_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            self.webhook.poll_interval_ms = value;
+        }
+        if let Some(value) = env::var("PRINTDOG_WEBHOOK_BATCH_SIZE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            self.webhook.batch_size = value.max(1);
+        }
+        if let Ok(value) = env::var("PRINTDOG_MAINTENANCE_ENABLED") {
+            self.maintenance.enabled = parse_bool(&value);
+        }
+        if let Ok(value) = env::var("PRINTDOG_LOCAL_FILE_ENABLED") {
+            self.local_file.enabled = parse_bool(&value);
+        }
+        if let Ok(value) = env::var("PRINTDOG_LOCAL_FILE_ALLOWED_ROOTS") {
+            self.local_file.allowed_roots = value
+                .split(';')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+        }
+        if let Some(value) = env::var("PRINTDOG_RETENTION_DAYS")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+        {
+            self.maintenance.retention_days = value.max(1);
+        }
+        if let Some(value) = env::var("PRINTDOG_CLEANUP_INTERVAL_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            self.maintenance.cleanup_interval_secs = value.max(60);
+        }
+        if let Some(value) = env::var("PRINTDOG_MAX_INFLIGHT_UPLOADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            self.limits.max_inflight_uploads = value.max(1);
+        }
+        if let Some(value) = env::var("PRINTDOG_MAX_CONCURRENT_PIPE_ACCEPTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            self.limits.max_concurrent_pipe_accepts = value.max(1);
+        }
+        if let Some(value) = env::var("PRINTDOG_MAX_CONCURRENT_JOBS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            self.limits.max_concurrent_jobs = value.max(1);
+        }
+        if let Ok(value) = env::var("PRINTDOG_PIPE_ENABLED") {
+            self.pipe.enabled = parse_bool(&value);
+        }
+        if let Ok(value) = env::var("PRINTDOG_PIPE_NAME_PREFIX") {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                self.pipe.name_prefix = trimmed.to_string();
+            }
+        }
+        if let Some(value) = env::var("PRINTDOG_PIPE_IDLE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            self.pipe.idle_timeout_secs = value.max(1);
+        }
+        if let Some(value) = env::var("PRINTDOG_PIPE_MAX_PDF_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            self.pipe.max_pdf_bytes = value.max(1);
+        }
+        if let Some(value) = env::var("PRINTDOG_PIPE_MAX_TICKET_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+        {
+            self.pipe.max_ticket_bytes = value.max(1);
+        }
+        if let Ok(value) = env::var("PRINTDOG_PIPE_RELAX_ACL_FOR_DEV") {
+            self.pipe.relax_acl_for_dev = parse_bool(&value);
+        }
+    }
+
+    fn normalize_paths(&mut self) {
+        if self.database.path.is_empty() {
+            self.database.path = "data/printdog.db".to_string();
+        }
+        if self.storage.path.is_empty() {
+            self.storage.path = "data/files".to_string();
+        }
+        if self.client.api_url.is_empty() {
+            self.client.api_url = format!("http://{}:{}", self.server.host, self.server.port);
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            server: ServerConfig::default(),
+            database: DatabaseConfig::default(),
+            storage: StorageConfig::default(),
+            queue: QueueConfig::default(),
+            worker: WorkerConfig::default(),
+            print: PrintConfig::default(),
+            ipp: IppConfig::default(),
+            webhook: WebhookConfig::default(),
+            security: SecurityConfig::default(),
+            maintenance: MaintenanceConfig::default(),
+            local_file: LocalFileConfig::default(),
+            client: ClientConfig::default(),
+            limits: LimitsConfig::default(),
+            pipe: PipeConfig::default(),
+            printers: vec![PrinterConfig::default()],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerConfig {
+    #[serde(default = "default_host")]
+    pub host: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default = "default_body_limit_bytes")]
+    pub body_limit_bytes: usize,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: default_host(),
+            port: default_port(),
+            body_limit_bytes: default_body_limit_bytes(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabaseConfig {
+    #[serde(default = "default_sqlite_driver")]
+    pub driver: String,
+    #[serde(default = "default_database_path")]
+    pub path: String,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        Self {
+            driver: default_sqlite_driver(),
+            path: default_database_path(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageConfig {
+    #[serde(default = "default_local_driver")]
+    pub driver: String,
+    #[serde(default = "default_storage_path")]
+    pub path: String,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            driver: default_local_driver(),
+            path: default_storage_path(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueConfig {
+    #[serde(default = "default_sqlite_driver")]
+    pub driver: String,
+}
+
+impl Default for QueueConfig {
+    fn default() -> Self {
+        Self {
+            driver: default_sqlite_driver(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_poll_interval_ms")]
+    pub poll_interval_ms: u64,
+    #[serde(default = "default_worker_batch_size")]
+    pub batch_size: usize,
+    #[serde(default = "default_max_attempts")]
+    pub max_attempts: i64,
+    #[serde(default = "default_processing_timeout_secs")]
+    pub processing_timeout_secs: i64,
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            poll_interval_ms: default_poll_interval_ms(),
+            batch_size: default_worker_batch_size(),
+            max_attempts: default_max_attempts(),
+            processing_timeout_secs: default_processing_timeout_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrintConfig {
+    #[serde(default = "default_print_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub command: Option<PrintCommandConfig>,
+    #[serde(default = "default_print_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_dry_run_delay_ms")]
+    pub dry_run_delay_ms: u64,
+}
+
+impl Default for PrintConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_print_mode(),
+            command: None,
+            timeout_secs: default_print_timeout_secs(),
+            dry_run_delay_ms: default_dry_run_delay_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrintCommandConfig {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+impl PrintCommandConfig {
+    fn empty() -> Self {
+        Self {
+            program: String::new(),
+            args: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IppConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_ipp_printer_name")]
+    pub printer_name: String,
+    #[serde(default = "default_ipp_printer_uuid")]
+    pub printer_uuid: String,
+    #[serde(default = "default_ipp_printer_info")]
+    pub printer_info: String,
+    #[serde(default = "default_ipp_make_and_model")]
+    pub printer_make_and_model: String,
+    #[serde(default = "default_ipp_uri_path")]
+    pub uri_path: String,
+    #[serde(default = "default_printer_name")]
+    pub target_printer: String,
+    #[serde(default = "default_ipp_document_formats")]
+    pub document_formats: Vec<String>,
+}
+
+impl Default for IppConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            printer_name: default_ipp_printer_name(),
+            printer_uuid: default_ipp_printer_uuid(),
+            printer_info: default_ipp_printer_info(),
+            printer_make_and_model: default_ipp_make_and_model(),
+            uri_path: default_ipp_uri_path(),
+            target_printer: default_printer_name(),
+            document_formats: default_ipp_document_formats(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebhookConfig {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default = "default_webhook_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_webhook_max_attempts")]
+    pub max_attempts: i64,
+    #[serde(default = "default_webhook_poll_interval_ms")]
+    pub poll_interval_ms: u64,
+    #[serde(default = "default_webhook_batch_size")]
+    pub batch_size: usize,
+}
+
+impl Default for WebhookConfig {
+    fn default() -> Self {
+        Self {
+            url: None,
+            timeout_secs: default_webhook_timeout_secs(),
+            max_attempts: default_webhook_max_attempts(),
+            poll_interval_ms: default_webhook_poll_interval_ms(),
+            batch_size: default_webhook_batch_size(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecurityConfig {
+    #[serde(default)]
+    pub require_auth: bool,
+    #[serde(default)]
+    pub api_token: Option<String>,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            require_auth: false,
+            api_token: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientConfig {
+    #[serde(default = "default_api_url")]
+    pub api_url: String,
+    #[serde(default)]
+    pub api_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LocalFileConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub allowed_roots: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaintenanceConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_retention_days")]
+    pub retention_days: i64,
+    #[serde(default = "default_cleanup_interval_secs")]
+    pub cleanup_interval_secs: u64,
+    #[serde(default = "default_cleanup_batch_size")]
+    pub cleanup_batch_size: usize,
+}
+
+impl Default for MaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            retention_days: default_retention_days(),
+            cleanup_interval_secs: default_cleanup_interval_secs(),
+            cleanup_batch_size: default_cleanup_batch_size(),
+        }
+    }
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            api_url: default_api_url(),
+            api_token: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LimitsConfig {
+    #[serde(default = "default_max_inflight_uploads")]
+    pub max_inflight_uploads: usize,
+    #[serde(default = "default_max_concurrent_pipe_accepts")]
+    pub max_concurrent_pipe_accepts: usize,
+    #[serde(default = "default_max_concurrent_jobs")]
+    pub max_concurrent_jobs: usize,
+    #[serde(default = "default_process_output_capture_bytes")]
+    pub process_output_capture_bytes: usize,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_inflight_uploads: default_max_inflight_uploads(),
+            max_concurrent_pipe_accepts: default_max_concurrent_pipe_accepts(),
+            max_concurrent_jobs: default_max_concurrent_jobs(),
+            process_output_capture_bytes: default_process_output_capture_bytes(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipeConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_pipe_name_prefix")]
+    pub name_prefix: String,
+    #[serde(default = "default_pipe_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+    #[serde(default = "default_pipe_max_pdf_bytes")]
+    pub max_pdf_bytes: u64,
+    #[serde(default = "default_pipe_max_ticket_bytes")]
+    pub max_ticket_bytes: u32,
+    /// When `false` (the default and the production posture), the
+    /// acceptor builds an explicit DACL granting access only to
+    /// `LocalSystem`, `LocalService`, `BUILTIN\Administrators`, and the
+    /// current process token user. This is required for the v4 Render
+    /// Filter (which runs as `LocalService` inside
+    /// `PrintFilterPipelineSvc.exe`) to connect to the daemon — the
+    /// default Windows pipe ACL would lock it out. See risk R5 in
+    /// `docs/V4_DRIVER_PLAN.md` and `src/sources/pipe/acl.rs`.
+    ///
+    /// Set this to `true` to fall back to tokio's default
+    /// `ServerOptions::create()` behaviour (creator-only ACL). This is
+    /// only useful for local dev workflows where the v4 install path
+    /// is not exercised; **do not** ship it enabled to production.
+    #[serde(default)]
+    pub relax_acl_for_dev: bool,
+}
+
+impl Default for PipeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name_prefix: default_pipe_name_prefix(),
+            idle_timeout_secs: default_pipe_idle_timeout_secs(),
+            max_pdf_bytes: default_pipe_max_pdf_bytes(),
+            max_ticket_bytes: default_pipe_max_ticket_bytes(),
+            relax_acl_for_dev: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrinterConfig {
+    #[serde(default = "default_printer_name")]
+    pub name: String,
+    #[serde(default = "default_system_driver")]
+    pub driver: String,
+    #[serde(default)]
+    pub uri: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for PrinterConfig {
+    fn default() -> Self {
+        Self {
+            name: default_printer_name(),
+            driver: default_system_driver(),
+            uri: None,
+            enabled: true,
+        }
+    }
+}
+
+fn parse_bool(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn default_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_port() -> u16 {
+    8642
+}
+
+fn default_body_limit_bytes() -> usize {
+    512 * 1024 * 1024
+}
+
+fn default_sqlite_driver() -> String {
+    "sqlite".to_string()
+}
+
+fn default_local_driver() -> String {
+    "local".to_string()
+}
+
+fn default_database_path() -> String {
+    "data/printdog.db".to_string()
+}
+
+fn default_storage_path() -> String {
+    "data/files".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_poll_interval_ms() -> u64 {
+    1_000
+}
+
+fn default_worker_batch_size() -> usize {
+    16
+}
+
+fn default_max_attempts() -> i64 {
+    3
+}
+
+fn default_processing_timeout_secs() -> i64 {
+    300
+}
+
+fn default_print_mode() -> String {
+    "dry-run".to_string()
+}
+
+fn default_print_timeout_secs() -> u64 {
+    60
+}
+
+fn default_dry_run_delay_ms() -> u64 {
+    0
+}
+
+fn default_ipp_printer_name() -> String {
+    "PrintDog".to_string()
+}
+
+fn default_ipp_printer_uuid() -> String {
+    "urn:uuid:35d5d45c-6f2d-4f90-9496-9bb05189a342".to_string()
+}
+
+fn default_ipp_printer_info() -> String {
+    "PrintDog Virtual IPP Printer".to_string()
+}
+
+fn default_ipp_make_and_model() -> String {
+    "PrintDog IPP Virtual Printer".to_string()
+}
+
+fn default_ipp_uri_path() -> String {
+    "/ipp/printdog".to_string()
+}
+
+fn default_ipp_document_formats() -> Vec<String> {
+    vec![
+        "application/pdf".to_string(),
+        "image/pwg-raster".to_string(),
+        "image/jpeg".to_string(),
+    ]
+}
+
+fn parse_print_command(value: &str) -> Option<PrintCommandConfig> {
+    let mut parts = value.split_whitespace();
+    let program = parts.next()?.to_string();
+    Some(PrintCommandConfig {
+        program,
+        args: parts.map(ToOwned::to_owned).collect(),
+    })
+}
+
+fn parse_print_command_args(value: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(value)
+        .unwrap_or_else(|_| value.split_whitespace().map(ToOwned::to_owned).collect())
+}
+
+fn default_webhook_timeout_secs() -> u64 {
+    10
+}
+
+fn default_webhook_max_attempts() -> i64 {
+    3
+}
+
+fn default_webhook_poll_interval_ms() -> u64 {
+    1_000
+}
+
+fn default_webhook_batch_size() -> usize {
+    16
+}
+
+fn default_api_url() -> String {
+    "http://127.0.0.1:8642".to_string()
+}
+
+fn default_retention_days() -> i64 {
+    30
+}
+
+fn default_cleanup_interval_secs() -> u64 {
+    3_600
+}
+
+fn default_cleanup_batch_size() -> usize {
+    100
+}
+
+fn default_printer_name() -> String {
+    "default".to_string()
+}
+
+fn default_system_driver() -> String {
+    "system".to_string()
+}
+
+fn default_max_inflight_uploads() -> usize {
+    32
+}
+
+fn default_max_concurrent_pipe_accepts() -> usize {
+    16
+}
+
+fn default_max_concurrent_jobs() -> usize {
+    32
+}
+
+fn default_process_output_capture_bytes() -> usize {
+    8 * 1024
+}
+
+fn default_pipe_name_prefix() -> String {
+    r"\\.\pipe\printdog\spool".to_string()
+}
+
+fn default_pipe_idle_timeout_secs() -> u64 {
+    30
+}
+
+fn default_pipe_max_pdf_bytes() -> u64 {
+    256 * 1024 * 1024
+}
+
+fn default_pipe_max_ticket_bytes() -> u32 {
+    64 * 1024
+}

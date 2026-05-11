@@ -1,0 +1,6 @@
+<Filters>
+  <Filter dll="printdog_filter.dll" clsid="{B9B9C5D3-7E2A-4F1D-8C6B-2A1D8E3F4C5B}" name="PrintDog v4 Render Filter">
+    <Input guid="{4d47a67c-66cc-4430-850e-daf466fe5bc4}" comment="IID_IPrintReadStream" />
+    <Output guid="{65bb7f1b-371e-4571-8ac7-912f510c1a38}" comment="IID_IPrintWriteStream" />
+  </Filter>
+</Filters>

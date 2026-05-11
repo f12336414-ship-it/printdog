@@ -1,0 +1,117 @@
+[server]
+host = "127.0.0.1"
+port = 8642
+# Default upload cap is 512 MiB. Raise or lower it for your environment.
+body_limit_bytes = 536870912
+
+[database]
+driver = "sqlite"
+path = "data/printdog.db"
+
+[storage]
+driver = "local"
+path = "data/files"
+
+[queue]
+driver = "sqlite"
+
+[worker]
+enabled = true
+poll_interval_ms = 1000
+batch_size = 16
+max_attempts = 3
+processing_timeout_secs = 300
+
+[print]
+# dry-run is safest for first startup. Use "system" or "command" after printers are verified.
+mode = "dry-run"
+timeout_secs = 60
+dry_run_delay_ms = 0
+
+# Use argument-based commands when mode = "command", or to override mode = "system".
+# [print.command]
+# program = "lp"
+# args = ["-d", "{printer}", "{file}", "--job-id", "{job_id}"]
+
+[ipp]
+# Enable this to expose an IPP network printer at /ipp/printdog.
+enabled = false
+printer_name = "PrintDog"
+printer_uuid = "urn:uuid:35d5d45c-6f2d-4f90-9496-9bb05189a342"
+printer_info = "PrintDog Virtual IPP Printer"
+printer_make_and_model = "PrintDog IPP Virtual Printer"
+uri_path = "/ipp/printdog"
+target_printer = "default"
+document_formats = ["application/pdf", "image/pwg-raster", "image/jpeg"]
+
+[webhook]
+# url = "https://example.com/printdog/webhook"
+timeout_secs = 10
+max_attempts = 3
+poll_interval_ms = 1000
+batch_size = 16
+
+[security]
+# Enable this before exposing the API outside a trusted local network.
+require_auth = false
+# api_token = "replace-with-a-long-random-token"
+
+[maintenance]
+enabled = true
+retention_days = 30
+cleanup_interval_secs = 3600
+cleanup_batch_size = 100
+
+[local_file]
+# Disabled by default. Enable only when PrintDog runs on the same trusted machine
+# as the files you want to enqueue, and restrict reads with allowed_roots.
+enabled = false
+allowed_roots = []
+# Example:
+# enabled = true
+# allowed_roots = ["C:/printdog/inbox", "D:/business-output"]
+
+[client]
+api_url = "http://127.0.0.1:8642"
+# api_token = "replace-with-a-long-random-token"
+
+# Global resource caps. Tune these to control memory and concurrency under load.
+[limits]
+# Max number of upload streams (REST + IPP + pipe) being received at the same time.
+max_inflight_uploads = 32
+# Max number of v4 driver pipe connections accepted in parallel.
+max_concurrent_pipe_accepts = 16
+# Max number of jobs being processed by the worker at the same time.
+max_concurrent_jobs = 32
+# Max bytes of stdout/stderr captured from a print subprocess (older bytes are dropped).
+process_output_capture_bytes = 8192
+
+# Windows v4 virtual printer driver intake (see docs/V4_DRIVER_ARCHITECTURE.md).
+# Disabled by default. Enable only after the v4 driver and signed filter DLL are installed.
+[pipe]
+enabled = false
+# Per-job named pipe path: <name_prefix>\<job_uuid>
+name_prefix = '\\.\pipe\printdog\spool'
+# Idle disconnect when no bytes flow for this many seconds.
+idle_timeout_secs = 30
+# Reject frames whose PDF payload exceeds this size.
+max_pdf_bytes = 268435456
+# Reject frames whose PrintTicket JSON exceeds this size.
+max_ticket_bytes = 65536
+# When false (default), the acceptor builds an explicit DACL granting access
+# only to LocalSystem, LocalService, BUILTIN\Administrators, and the daemon's
+# own user. This is required for the v4 Render Filter (LocalService) to connect.
+# Set to true to fall back to tokio's default ACL for local dev workflows.
+relax_acl_for_dev = false
+
+[[printers]]
+name = "default"
+driver = "system"
+enabled = true
+
+# Add real printers as needed.
+# [[printers]]
+# name = "office-a"
+# driver = "system"
+# uri = "ipp://printer.local/ipp/print"
+# enabled = true

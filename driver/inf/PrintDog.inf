@@ -1,0 +1,71 @@
+; PrintDog v4 Print Driver Package
+; -------------------------------------------------------------------------
+; This INF declares a v4 print driver that pairs with printdog_filter.dll
+; (Render Filter) and the PrintDog daemon's Named Pipe acceptor.
+;
+; Install (dev):
+;   pnputil /add-driver inf\PrintDog.inf /install
+; Then:
+;   Add-Printer -Name "PrintDog V4" -DriverName "PrintDog Virtual Printer" `
+;               -PortName "PRINTDOGV4PORT"
+;
+; Uninstall:
+;   Remove-Printer -Name "PrintDog V4"
+;   pnputil /delete-driver oem<NN>.inf /uninstall   (find via pnputil /enum-drivers)
+;
+; This INF is the P1 minimum. WHQL-ready signing happens in P4.
+; -------------------------------------------------------------------------
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Printer
+ClassGuid   = {4D36E979-E325-11CE-BFC1-08002BE10318}
+ClassVer    = 4.0
+Provider    = %ProviderName%
+CatalogFile = PrintDog.cat
+DriverVer   = 05/02/2026,1.0.0.0
+
+[Manufacturer]
+%ManufacturerName% = PrintDog,NTamd64.10.0...19041
+
+[PrintDog.NTamd64.10.0...19041]
+%PrintDog.DeviceName% = PrintDog_Inst, {6A877B2D-6C83-4B67-982C-31F0608896D5}
+
+; -- v4 install section ----------------------------------------------------
+[PrintDog_Inst]
+CopyFiles = PrintDog.CopyFiles
+
+; -- File copies -----------------------------------------------------------
+; pdfium.dll is the runtime PDF backend the filter binds to via
+; Pdfium::bind_to_system_library() (see driver/filter/src/pdf/pdfium.rs).
+; It must live in the same directory as printdog_filter.dll so the OS DLL
+; loader resolves it without modifying PATH.
+[PrintDog.CopyFiles]
+printdog_filter.dll
+pdfium.dll
+PrintDog-PDC.xml
+PrintDog-manifest.ini
+PrintDog-pipelineconfig.xml
+
+[DestinationDirs]
+DefaultDestDir = 66000        ; PRINTER_DRIVER_DIRECTORY
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+printdog_filter.dll          = 1
+pdfium.dll                   = 1
+PrintDog-PDC.xml             = 1
+PrintDog-manifest.ini        = 1
+PrintDog-pipelineconfig.xml  = 1
+
+[ControlFlags]
+AlwaysExcludeFromSelect = *
+
+; -- Strings ---------------------------------------------------------------
+[Strings]
+ProviderName         = "PrintDog"
+ManufacturerName     = "PrintDog"
+PrintDog.DeviceName  = "PrintDog Virtual Printer"
+DiskName             = "PrintDog Driver Package"

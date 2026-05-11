@@ -1,0 +1,457 @@
+use crate::config::Config;
+use crate::db::Db;
+use crate::ipp::IppRuntime;
+use crate::models::JobStatus;
+use crate::perf;
+use crate::runtime::LimitGuards;
+use crate::services::{JobService, JobServiceError, LocalFileJobInput, PendingJobUpload};
+use crate::worker::QueueSignal;
+use anyhow::anyhow;
+use axum::body::Body;
+use axum::extract::multipart::MultipartError;
+use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::fs::File;
+use tokio::io::AsyncWriteExt;
+use tower_http::trace::TraceLayer;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Db,
+    pub config: Arc<Config>,
+    pub jobs: JobService,
+    pub ipp: IppRuntime,
+    pub queue_signal: QueueSignal,
+    pub limits: LimitGuards,
+}
+
+pub fn router(state: AppState) -> Router {
+    let body_limit = state.config.server.body_limit_bytes;
+    Router::new()
+        .route("/health", get(health))
+        .route("/printers", get(list_printers))
+        .route("/jobs", post(create_job).get(list_jobs))
+        .route("/jobs/from-path", post(create_job_from_path))
+        .route("/jobs/{id}", get(get_job))
+        .route("/jobs/{id}/events", get(get_job_events))
+        .route("/jobs/{id}/cancel", post(cancel_job))
+        .route("/jobs/{id}/retry", post(retry_job))
+        .route(
+            "/ipp/printdog",
+            get(crate::ipp::probe).post(crate::ipp::handle),
+        )
+        .layer(DefaultBodyLimit::max(body_limit))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+async fn health(State(state): State<AppState>) -> Result<Json<HealthResponse>, ApiError> {
+    Ok(Json(HealthResponse {
+        status: "ok",
+        version: env!("CARGO_PKG_VERSION"),
+        database: state.config.database.driver.clone(),
+        storage: state.config.storage.driver.clone(),
+        print_mode: state.config.print.mode.clone(),
+    }))
+}
+
+async fn list_printers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    let printers = state.db.blocking(|db| db.list_printers()).await?;
+    Ok(Json(json!({ "printers": printers })))
+}
+
+async fn list_jobs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListJobsQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    let status = query
+        .status
+        .as_deref()
+        .map(JobStatus::from_str)
+        .transpose()
+        .map_err(ApiError::bad_request)?;
+    let limit = query.limit.unwrap_or(50);
+    let jobs = state
+        .db
+        .blocking(move |db| db.list_jobs(status, limit))
+        .await?;
+    Ok(Json(json!({ "jobs": jobs })))
+}
+
+async fn get_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    let job = state
+        .db
+        .blocking(move |db| db.get_job(&id))
+        .await
+        .map_err(ApiError::not_found)?;
+    Ok(Json(json!({ "job": job })))
+}
+
+async fn get_job_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    let job_id = id.clone();
+    let events = state
+        .db
+        .blocking(move |db| {
+            db.get_job(&id)?;
+            db.list_events(&job_id)
+        })
+        .await
+        .map_err(ApiError::not_found)?;
+    Ok(Json(json!({ "events": events })))
+}
+
+async fn cancel_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    let job = state.jobs.cancel_job(&id).await?;
+    Ok(Json(json!({ "job": job })))
+}
+
+async fn retry_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    let job = state.jobs.retry_job(&id).await?;
+    state.queue_signal.notify_job_available();
+    Ok(Json(json!({ "job": job })))
+}
+
+async fn create_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let request_started = Instant::now();
+    require_auth(&state, &headers)?;
+    let mut upload = state.jobs.new_upload(idempotency_from_headers(&headers));
+
+    while let Some(mut field) = multipart.next_field().await.map_err(ApiError::multipart)? {
+        let field_name = field.name().unwrap_or_default().to_string();
+        match field_name.as_str() {
+            "file" => {
+                upload.original_filename = field.file_name().map(ToOwned::to_owned);
+                upload.content_type = field.content_type().map(ToOwned::to_owned);
+                write_upload_file(&mut field, &mut upload).await?;
+            }
+            "printer" => {
+                upload.printer = optional_text(field.text().await.map_err(ApiError::multipart)?)
+            }
+            "name" => upload.name = optional_text(field.text().await.map_err(ApiError::multipart)?),
+            "webhook_url" => {
+                upload.webhook_url = optional_text(field.text().await.map_err(ApiError::multipart)?)
+            }
+            "idempotency_key" | "idempotency-key" => {
+                upload.idempotency_key =
+                    optional_text(field.text().await.map_err(ApiError::multipart)?)
+            }
+            _ => {
+                let _ = field.bytes().await;
+            }
+        }
+    }
+
+    let outcome = match state.jobs.create_job(upload).await {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            tracing::warn!(
+                target: "printdog::perf",
+                duration_ms = perf::elapsed_ms(request_started),
+                error = %err,
+                "perf api.create_job"
+            );
+            return Err(err.into());
+        }
+    };
+    if !outcome.idempotent {
+        state.queue_signal.notify_job_available();
+    }
+    tracing::info!(
+        target: "printdog::perf",
+        job_id = %outcome.job.id,
+        printer = %outcome.job.printer,
+        idempotent = outcome.idempotent,
+        size_bytes = outcome.job.size_bytes,
+        duration_ms = perf::elapsed_ms(request_started),
+        "perf api.create_job"
+    );
+    Ok(Json(json!({
+        "job": outcome.job,
+        "idempotent": outcome.idempotent
+    })))
+}
+
+async fn create_job_from_path(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateJobFromPathRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let request_started = Instant::now();
+    require_auth(&state, &headers)?;
+    let input = LocalFileJobInput {
+        path: request.path.into(),
+        printer: request.printer,
+        name: request.name,
+        content_type: request.content_type,
+        idempotency_key: request
+            .idempotency_key
+            .or_else(|| idempotency_from_headers(&headers)),
+        webhook_url: request.webhook_url,
+    };
+
+    let outcome = match state.jobs.create_job_from_local_path(input).await {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            tracing::warn!(
+                target: "printdog::perf",
+                duration_ms = perf::elapsed_ms(request_started),
+                error = %err,
+                "perf api.create_job_from_path"
+            );
+            return Err(err.into());
+        }
+    };
+    if !outcome.idempotent {
+        state.queue_signal.notify_job_available();
+    }
+    tracing::info!(
+        target: "printdog::perf",
+        job_id = %outcome.job.id,
+        printer = %outcome.job.printer,
+        idempotent = outcome.idempotent,
+        size_bytes = outcome.job.size_bytes,
+        duration_ms = perf::elapsed_ms(request_started),
+        "perf api.create_job_from_path"
+    );
+    Ok(Json(json!({
+        "job": outcome.job,
+        "idempotent": outcome.idempotent
+    })))
+}
+
+fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    if !state.config.security.require_auth {
+        return Ok(());
+    }
+
+    let expected = state
+        .config
+        .security
+        .api_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::internal("authentication is not configured"))?;
+
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim);
+    let api_key = headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim);
+
+    if bearer == Some(expected) || api_key == Some(expected) {
+        Ok(())
+    } else {
+        Err(ApiError::unauthorized("missing or invalid API token"))
+    }
+}
+
+async fn write_upload_file(
+    field: &mut axum::extract::multipart::Field<'_>,
+    upload: &mut PendingJobUpload,
+) -> Result<(), ApiError> {
+    let upload_started = Instant::now();
+    if upload.wrote_file {
+        return Err(ApiError::bad_request(anyhow!(
+            "only one file field is allowed"
+        )));
+    }
+
+    if let Some(parent) = upload.tmp_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+
+    let mut file = File::create(&upload.tmp_path).await?;
+    let mut checked_first_chunk = false;
+    while let Some(chunk) = field.chunk().await.map_err(ApiError::multipart)? {
+        if !checked_first_chunk {
+            upload.saw_pdf_header = chunk.starts_with(b"%PDF-");
+            checked_first_chunk = true;
+        }
+        upload.size_bytes += chunk.len() as u64;
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    upload.wrote_file = true;
+    tracing::info!(
+        target: "printdog::perf",
+        job_id = %upload.job_id,
+        size_bytes = upload.size_bytes,
+        duration_ms = perf::elapsed_ms(upload_started),
+        "perf api.upload_file"
+    );
+    Ok(())
+}
+
+fn optional_text(value: String) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn idempotency_from_headers(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("idempotency-key")
+        .or_else(|| headers.get("x-idempotency-key"))
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+#[derive(Debug, Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    version: &'static str,
+    database: String,
+    storage: String,
+    print_mode: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListJobsQuery {
+    status: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateJobFromPathRequest {
+    path: String,
+    printer: String,
+    name: Option<String>,
+    content_type: Option<String>,
+    idempotency_key: Option<String>,
+    webhook_url: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    fn bad_request(error: impl std::fmt::Display) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: error.to_string(),
+        }
+    }
+
+    fn not_found(error: impl std::fmt::Display) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: error.to_string(),
+        }
+    }
+
+    fn unauthorized(error: impl std::fmt::Display) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            message: error.to_string(),
+        }
+    }
+
+    fn internal(error: impl std::fmt::Display) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: error.to_string(),
+        }
+    }
+
+    fn multipart(error: MultipartError) -> Self {
+        Self {
+            status: error.status(),
+            message: error.body_text(),
+        }
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: error.to_string(),
+        }
+    }
+}
+
+impl From<std::io::Error> for ApiError {
+    fn from(error: std::io::Error) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: error.to_string(),
+        }
+    }
+}
+
+impl From<JobServiceError> for ApiError {
+    fn from(error: JobServiceError) -> Self {
+        match error {
+            JobServiceError::BadRequest(message) => Self {
+                status: StatusCode::BAD_REQUEST,
+                message,
+            },
+            JobServiceError::NotFound(message) => Self {
+                status: StatusCode::NOT_FOUND,
+                message,
+            },
+            JobServiceError::Internal(error) => Self {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: error.to_string(),
+            },
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response<Body> {
+        let body = Json(json!({
+            "error": {
+                "message": self.message
+            }
+        }));
+        (self.status, body).into_response()
+    }
+}

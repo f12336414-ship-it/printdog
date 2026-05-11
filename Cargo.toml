@@ -1,0 +1,45 @@
+[workspace]
+members = [".", "crates/printdog-wire", "driver/filter"]
+# `cargo build`/`cargo test` from root excludes the filter to keep daemon
+# CI fast and to allow non-Windows hosts to develop daemon-only. Build the
+# filter explicitly with `cargo build -p printdog-filter`.
+default-members = [".", "crates/printdog-wire"]
+resolver = "2"
+
+[package]
+name = "printdog"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight async print server and CLI"
+publish = false
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["multipart"] }
+chrono = { version = "0.4", features = ["clock", "serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+printdog-wire = { path = "crates/printdog-wire" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "socks", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures-util = "0.3"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "0.8"
+tower-http = { version = "0.6", features = ["trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Windows-only deps used to build an explicit DACL for the v4 Named Pipe.
+# See `src/sources/pipe/acl.rs` and docs/V4_DRIVER_PLAN.md risk R5: the v4
+# Render Filter loaded by `PrintFilterPipelineSvc.exe` runs as `LocalService`
+# and the default pipe ACL would lock it out.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
