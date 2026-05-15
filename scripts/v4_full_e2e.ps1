@@ -1,0 +1,468 @@
+<#
+.SYNOPSIS
+P3-6 v4 真机全功能 e2e（install → 真打印 → 落库校验 → 可选 uninstall）。
+
+.DESCRIPTION
+现有 scripts/e2e.ps1 的 v4 段是 mock filter（写 wire 帧直接进 pipe acceptor），
+不覆盖 spooler → PrintFilterPipelineSvc → 真 filter DLL → pipe → daemon 的真链路。
+本脚本把 P3-3 真机验收时人肉走过的那条链路自动化，配合 -SkipInstall / -CleanupAfter
+让它既能首装首测，也能在日常 dogfood 改完代码后回归。
+
+体例与 p1e4 / p2_2_verify 一致：
+
+  §0 prerequisites         admin / rustc / pdfium.dll / testsigning
+  §1 sanity (optional)     cargo fmt / cargo test --workspace / cargo build --release
+                          （-SkipSanity 全跳；CI 不在这里跑 cargo，预期手动确认过）
+  §2 install               scripts\v4_dev_install.ps1 -SkipBuild -ForceConfig
+                          （-SkipInstall 跳；适合驱动已装好）
+  §3 doctor                C:\printdog\printdog.exe driver doctor 期望 10 OK / 0 FAIL
+                          （admin 才能拿到 testsigning + scheduled task 两项；非 admin 期望 8 OK / 2 SKIP）
+  §4 baseline              GET /jobs?limit=50，记下当前 job id 集合
+  §5 print                 .NET PrintDocument 直接打到 "PrintDog V4"，不动默认打印机；
+                          内容含本次 run 的 marker，方便事后从 metadata.json 反查
+  §6 verify                轮询 /jobs，等到一个不在 baseline 里、status=completed 的 job
+                          （默认超时 90s；可 -PrintTimeoutSec 调整）
+  §7 cleanup (optional)    -CleanupAfter 才跑 v4_dev_uninstall.ps1 -PurgeInstallDir
+                          默认保留装好的 v4 给后续 dogfood 用
+  §8 report                target\p3_6-report-YYYY-MM-DD\P3_6_VERIFY_REPORT.md
+
+每一步独立 log；失败不阻塞后续诊断步骤（除非依赖明确，如 §4-§6 依赖 §3 健康的 daemon）。
+
+.PARAMETER ReportDir
+显式指定报告目录；默认 target\p3_6-report-YYYY-MM-DD。
+
+.PARAMETER PrinterName
+v4 打印机名；默认 "PrintDog V4"（与 v4_dev_install.ps1 默认一致）。
+
+.PARAMETER InstallDir
+v4 daemon 安装目录；默认 C:\printdog（与 v4_dev_install.ps1 默认一致）。
+
+.PARAMETER HealthUrl
+daemon health/jobs endpoint base；默认 http://127.0.0.1:631。
+
+.PARAMETER PrintTimeoutSec
+§6 等新 job 进 completed 的超时秒数；默认 90。
+
+.PARAMETER SkipSanity
+跳过 §1（cargo fmt/test/build）。日常回归改完代码已 cargo test 通过时建议加。
+
+.PARAMETER SkipInstall
+跳过 §2。复跑或驱动已装好时用。
+
+.PARAMETER SkipBuildInInstall
+转发给 v4_dev_install.ps1 的 -SkipBuild（默认会传，保留显式参数以便日后切换）。
+
+.PARAMETER CleanupAfter
+§7 跑 v4_dev_uninstall.ps1 -PurgeInstallDir。默认不跑（保留 v4 给 dogfood）。
+
+.EXAMPLE
+# 首装首测全流程
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v4_full_e2e.ps1
+
+.EXAMPLE
+# 驱动已装，回归改了 filter 之后重新跑 doctor + 真打印
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v4_full_e2e.ps1 -SkipSanity -SkipInstall
+#>
+param(
+    [string]$ReportDir          = "",
+    [string]$PrinterName        = "PrintDog V4",
+    [string]$InstallDir         = "C:\printdog",
+    [string]$HealthUrl          = "http://127.0.0.1:631",
+    [int]$PrintTimeoutSec       = 90,
+    [switch]$SkipSanity,
+    [switch]$SkipInstall,
+    [switch]$SkipBuildInInstall = $true,
+    [switch]$CleanupAfter
+)
+
+$ErrorActionPreference = "Stop"
+Set-StrictMode -Version Latest
+
+# -----------------------------------------------------------------------
+# Setup
+# -----------------------------------------------------------------------
+$Repo = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$Today = (Get-Date).ToString("yyyy-MM-dd")
+if (-not $ReportDir) {
+    $ReportDir = Join-Path $Repo "target\p3_6-report-$Today"
+}
+if (-not (Test-Path $ReportDir)) {
+    New-Item -ItemType Directory -Force -Path $ReportDir | Out-Null
+}
+$ReportDir = (Resolve-Path $ReportDir).Path
+
+$repoTarget = (Resolve-Path (Join-Path $Repo "target")).Path
+if (-not $ReportDir.StartsWith($repoTarget, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Report dir must be under target/. Got: $ReportDir"
+}
+
+$script:Summary = New-Object System.Collections.ArrayList
+function Add-Summary([string]$Section, [string]$Status, [string]$Note = "") {
+    [void]$script:Summary.Add([pscustomobject]@{
+        Section = $Section
+        Status  = $Status
+        Note    = $Note
+    })
+}
+
+function Write-Step([string]$Title) {
+    Write-Host ""
+    Write-Host "============================================================"
+    Write-Host "==> $Title"
+    Write-Host "============================================================"
+}
+
+function Invoke-Logged([string]$LogName, [scriptblock]$Block) {
+    $log = Join-Path $ReportDir $LogName
+    "START $(Get-Date -Format o)" | Out-File -FilePath $log -Encoding utf8
+    try {
+        & $Block 2>&1 | Tee-Object -FilePath $log -Append
+        $ok = ($LASTEXITCODE -eq 0 -or $null -eq $LASTEXITCODE)
+        "END   $(Get-Date -Format o) exit=$LASTEXITCODE" | Out-File -FilePath $log -Append -Encoding utf8
+        return $ok
+    } catch {
+        "EXCEPTION $($_ | Out-String)" | Out-File -FilePath $log -Append -Encoding utf8
+        return $false
+    }
+}
+
+function Resolve-PwshLauncher() {
+    $candidates = @("pwsh.exe", "powershell.exe")
+    foreach ($c in $candidates) {
+        $cmd = Get-Command $c -ErrorAction SilentlyContinue
+        if ($cmd) { return $cmd.Source }
+    }
+    throw "Neither pwsh.exe nor powershell.exe found"
+}
+
+# -----------------------------------------------------------------------
+# §0 prerequisites
+# -----------------------------------------------------------------------
+Write-Step "§0 prerequisites"
+$prereqLog = Join-Path $ReportDir "00_prereq.log"
+$prereq = @()
+$prereq += "report_dir = $ReportDir"
+$prereq += "today = $Today"
+$prereq += "repo = $Repo"
+$prereq += "printer_name = $PrinterName"
+$prereq += "install_dir = $InstallDir"
+$prereq += "health_url = $HealthUrl"
+
+$current = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = [Security.Principal.WindowsPrincipal]::new($current)
+$script:IsAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$prereq += "admin = $script:IsAdmin"
+
+$rustc = Get-Command rustc -ErrorAction SilentlyContinue
+$prereq += "rustc = $($rustc.Source)"
+if ($rustc) { $prereq += "rustc_version = $(& rustc -V 2>&1)" }
+
+$pdfiumRepo = Join-Path $Repo "target\release\pdfium.dll"
+$prereq += "pdfium_dll_present = $(Test-Path $pdfiumRepo) ($pdfiumRepo)"
+
+try {
+    $bcd = & bcdedit /enum '{current}' 2>&1 | Out-String
+    $tsLine = ($bcd -split "`n") | Where-Object { $_ -match "testsigning" } | Select-Object -First 1
+    if ($tsLine) {
+        $prereq += "bcdedit_testsigning = $($tsLine.Trim())"
+    } else {
+        $prereq += "bcdedit_testsigning = (line not found; bcdedit may need admin)"
+    }
+} catch {
+    $prereq += "bcdedit_failed = $($_.Exception.Message)"
+}
+
+$prereq -join "`n" | Out-File -FilePath $prereqLog -Encoding utf8
+
+$prereqStatus = if ($script:IsAdmin) { "OK" } else { "WARN" }
+$prereqNote = if ($script:IsAdmin) {
+    "admin; full doctor + install allowed"
+} else {
+    "non-admin; §2 install will be skipped; doctor will skip 2 checks"
+}
+Add-Summary "§0 prerequisites" $prereqStatus $prereqNote
+
+# -----------------------------------------------------------------------
+# §1 sanity (optional)
+# -----------------------------------------------------------------------
+if ($SkipSanity) {
+    Add-Summary "§1 sanity" "SKIP" "user passed -SkipSanity"
+} else {
+    Write-Step "§1 sanity (cargo fmt / test / build)"
+
+    $fmtOk = Invoke-Logged "01_fmt.log" {
+        Push-Location $Repo
+        try { & cargo fmt --all -- --check } finally { Pop-Location }
+    }
+    Add-Summary "§1.1 cargo fmt --check" $(if ($fmtOk) { "OK" } else { "FAIL" }) "log: 01_fmt.log"
+
+    $testOk = Invoke-Logged "01_cargo_test.log" {
+        Push-Location $Repo
+        try { & cargo test --workspace } finally { Pop-Location }
+    }
+    Add-Summary "§1.2 cargo test --workspace" $(if ($testOk) { "OK" } else { "FAIL" }) "log: 01_cargo_test.log"
+
+    $buildOk = Invoke-Logged "01_cargo_build.log" {
+        Push-Location $Repo
+        try { & cargo build --release -p printdog -p printdog-filter } finally { Pop-Location }
+    }
+    Add-Summary "§1.3 cargo build --release" $(if ($buildOk) { "OK" } else { "FAIL" }) "log: 01_cargo_build.log"
+}
+
+# -----------------------------------------------------------------------
+# §2 install
+# -----------------------------------------------------------------------
+if ($SkipInstall) {
+    Add-Summary "§2 v4_dev_install" "SKIP" "user passed -SkipInstall"
+} elseif (-not $script:IsAdmin) {
+    Add-Summary "§2 v4_dev_install" "SKIP" "no admin (re-run elevated to install)"
+} else {
+    Write-Step "§2 v4_dev_install.ps1"
+
+    $launcher = Resolve-PwshLauncher
+    $installScript = Join-Path $Repo "scripts\v4_dev_install.ps1"
+    $installArgs = @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass",
+        "-File", $installScript,
+        "-PrinterName", $PrinterName,
+        "-InstallDir", $InstallDir,
+        "-ForceConfig"
+    )
+    if ($SkipBuildInInstall) { $installArgs += "-SkipBuild" }
+
+    $installOk = Invoke-Logged "02_v4_install.log" {
+        & $launcher @installArgs
+    }
+    Add-Summary "§2 v4_dev_install.ps1" $(if ($installOk) { "OK" } else { "FAIL" }) "log: 02_v4_install.log"
+
+    if ($installOk) {
+        Invoke-Logged "02_get_printer.log" {
+            & Get-Printer -Name $PrinterName -ErrorAction SilentlyContinue | Format-List *
+        } | Out-Null
+    }
+}
+
+# -----------------------------------------------------------------------
+# §3 doctor
+# -----------------------------------------------------------------------
+Write-Step "§3 driver doctor"
+
+$installedExe = Join-Path $InstallDir "printdog.exe"
+$installedConfig = Join-Path $InstallDir "printdog.toml"
+
+if (-not (Test-Path $installedExe)) {
+    Add-Summary "§3 driver doctor" "FAIL" "missing $installedExe (install did not run or failed)"
+} else {
+    $doctorLog = Join-Path $ReportDir "03_doctor.log"
+    "START $(Get-Date -Format o)" | Out-File -FilePath $doctorLog -Encoding utf8
+    try {
+        $doctorOutput = & $installedExe --config $installedConfig driver doctor 2>&1
+        $doctorOutput | Out-File -FilePath $doctorLog -Append -Encoding utf8
+        $doctorExit = $LASTEXITCODE
+        "END   $(Get-Date -Format o) exit=$doctorExit" | Out-File -FilePath $doctorLog -Append -Encoding utf8
+
+        $joined = $doctorOutput -join "`n"
+        $okCount = ([regex]::Matches($joined, "(?im)^\s*\[OK\]")).Count
+        $failCount = ([regex]::Matches($joined, "(?im)^\s*\[FAIL\]")).Count
+        $skipCount = ([regex]::Matches($joined, "(?im)^\s*\[SKIP\]")).Count
+        $note = "ok=$okCount fail=$failCount skip=$skipCount exit=$doctorExit"
+
+        $expectedOk = if ($script:IsAdmin) { 10 } else { 8 }
+        $status = "FAIL"
+        if ($failCount -eq 0 -and $okCount -ge $expectedOk) { $status = "OK" }
+        elseif ($failCount -eq 0) { $status = "WARN" }
+
+        Add-Summary "§3 driver doctor" $status "$note (expected ok>=$expectedOk)"
+    } catch {
+        "EXCEPTION $($_ | Out-String)" | Out-File -FilePath $doctorLog -Append -Encoding utf8
+        Add-Summary "§3 driver doctor" "FAIL" "exception; see 03_doctor.log"
+    }
+}
+
+# -----------------------------------------------------------------------
+# §4 baseline jobs
+# -----------------------------------------------------------------------
+Write-Step "§4 baseline jobs"
+
+function Get-JobList([string]$BaseUrl) {
+    $url = "$BaseUrl/jobs?limit=50"
+    $resp = Invoke-RestMethod -Uri $url -Method Get -TimeoutSec 10
+    if ($null -ne $resp -and ($resp.PSObject.Properties.Name -contains "jobs")) {
+        return @($resp.jobs)
+    }
+    return @()
+}
+
+$baselineIds = @()
+$baselineOk = $false
+try {
+    $health = Invoke-RestMethod -Uri "$HealthUrl/health" -Method Get -TimeoutSec 5
+    "$($health | ConvertTo-Json -Depth 4)" | Out-File -FilePath (Join-Path $ReportDir "04_health.log") -Encoding utf8
+
+    $baseline = Get-JobList $HealthUrl
+    $baselineIds = @($baseline | ForEach-Object { $_.id })
+    $baseline | ConvertTo-Json -Depth 6 | Out-File -FilePath (Join-Path $ReportDir "04_baseline_jobs.json") -Encoding utf8
+    $baselineOk = $true
+    Add-Summary "§4 baseline jobs" "OK" "$($baselineIds.Count) jobs in baseline"
+} catch {
+    "EXCEPTION $($_ | Out-String)" | Out-File -FilePath (Join-Path $ReportDir "04_baseline_jobs.err") -Encoding utf8
+    Add-Summary "§4 baseline jobs" "FAIL" "daemon /health or /jobs unreachable at $HealthUrl"
+}
+
+# -----------------------------------------------------------------------
+# §5 print via .NET PrintDocument
+# -----------------------------------------------------------------------
+Write-Step "§5 print (.NET PrintDocument → '$PrinterName')"
+
+$marker = "PrintDog V4 e2e $((Get-Date).ToString('o')) $([guid]::NewGuid().ToString('N'))"
+$markerFile = Join-Path $ReportDir "05_marker.txt"
+$marker | Out-File -FilePath $markerFile -Encoding utf8
+
+$printOk = $false
+if (-not $baselineOk) {
+    Add-Summary "§5 .NET PrintDocument" "SKIP" "baseline failed; would not be able to attribute new job"
+} else {
+    $printLog = Join-Path $ReportDir "05_print.log"
+    "START $(Get-Date -Format o) marker=$marker" | Out-File -FilePath $printLog -Encoding utf8
+    try {
+        Add-Type -AssemblyName System.Drawing
+        $doc = New-Object System.Drawing.Printing.PrintDocument
+        $doc.PrinterSettings.PrinterName = $PrinterName
+        if (-not $doc.PrinterSettings.IsValid) {
+            throw "Printer '$PrinterName' is not installed or not valid"
+        }
+
+        $markerCopy = $marker
+        $printPage = [System.Drawing.Printing.PrintPageEventHandler] {
+            param($s, $e)
+            $font = New-Object System.Drawing.Font("Arial", 12)
+            try {
+                $e.Graphics.DrawString("PrintDog V4 — automated e2e probe", $font, [System.Drawing.Brushes]::Black, 50, 50)
+                $e.Graphics.DrawString("Time: $((Get-Date).ToString('o'))", $font, [System.Drawing.Brushes]::Black, 50, 80)
+                $e.Graphics.DrawString("Marker: $markerCopy", $font, [System.Drawing.Brushes]::Black, 50, 110)
+                $e.HasMorePages = $false
+            } finally {
+                $font.Dispose()
+            }
+        }
+        $doc.add_PrintPage($printPage)
+        $doc.DocumentName = "PrintDog V4 e2e probe"
+        $doc.Print()
+        $doc.Dispose()
+        "PRINTED $(Get-Date -Format o)" | Out-File -FilePath $printLog -Append -Encoding utf8
+        $printOk = $true
+        Add-Summary "§5 .NET PrintDocument" "OK" "marker recorded in 05_marker.txt"
+    } catch {
+        "EXCEPTION $($_ | Out-String)" | Out-File -FilePath $printLog -Append -Encoding utf8
+        Add-Summary "§5 .NET PrintDocument" "FAIL" "log: 05_print.log"
+    }
+}
+
+# -----------------------------------------------------------------------
+# §6 verify new job lands as completed
+# -----------------------------------------------------------------------
+Write-Step "§6 verify new job (timeout ${PrintTimeoutSec}s)"
+
+$newJob = $null
+if (-not $printOk) {
+    Add-Summary "§6 verify new job" "SKIP" "§5 did not print"
+} else {
+    $verifyLog = Join-Path $ReportDir "06_verify.log"
+    "START $(Get-Date -Format o)" | Out-File -FilePath $verifyLog -Encoding utf8
+
+    $deadline = (Get-Date).AddSeconds($PrintTimeoutSec)
+    $sawNew = $null
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $current = Get-JobList $HealthUrl
+        } catch {
+            "poll error: $($_.Exception.Message)" | Out-File -FilePath $verifyLog -Append -Encoding utf8
+            Start-Sleep -Milliseconds 1500
+            continue
+        }
+        $candidate = $current | Where-Object { $baselineIds -notcontains $_.id } | Select-Object -First 1
+        if ($candidate) {
+            "saw_new_job $(Get-Date -Format o) id=$($candidate.id) status=$($candidate.status)" |
+                Out-File -FilePath $verifyLog -Append -Encoding utf8
+            if (-not $sawNew) { $sawNew = $candidate }
+            if ($candidate.status -in @("completed", "failed", "canceled")) {
+                $newJob = $candidate
+                break
+            }
+        }
+        Start-Sleep -Milliseconds 1500
+    }
+    "END   $(Get-Date -Format o)" | Out-File -FilePath $verifyLog -Append -Encoding utf8
+
+    if ($newJob -and $newJob.status -eq "completed") {
+        $newJob | ConvertTo-Json -Depth 6 |
+            Out-File -FilePath (Join-Path $ReportDir "06_new_job.json") -Encoding utf8
+        Add-Summary "§6 verify new job" "OK" "id=$($newJob.id) status=completed"
+    } elseif ($newJob) {
+        Add-Summary "§6 verify new job" "FAIL" "id=$($newJob.id) status=$($newJob.status) (expected completed)"
+    } elseif ($sawNew) {
+        Add-Summary "§6 verify new job" "FAIL" "saw id=$($sawNew.id) but did not reach terminal status within ${PrintTimeoutSec}s"
+    } else {
+        Add-Summary "§6 verify new job" "FAIL" "no new job appeared within ${PrintTimeoutSec}s"
+    }
+}
+
+# -----------------------------------------------------------------------
+# §7 cleanup (optional)
+# -----------------------------------------------------------------------
+if ($CleanupAfter) {
+    Write-Step "§7 v4_dev_uninstall (-PurgeInstallDir)"
+    if (-not $script:IsAdmin) {
+        Add-Summary "§7 v4_dev_uninstall" "SKIP" "no admin"
+    } else {
+        $launcher = Resolve-PwshLauncher
+        $uninstallScript = Join-Path $Repo "scripts\v4_dev_uninstall.ps1"
+        $uninstallArgs = @(
+            "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", $uninstallScript,
+            "-PrinterName", $PrinterName,
+            "-InstallDir", $InstallDir,
+            "-PurgeInstallDir"
+        )
+        $uninstallOk = Invoke-Logged "07_v4_uninstall.log" {
+            & $launcher @uninstallArgs
+        }
+        Add-Summary "§7 v4_dev_uninstall" $(if ($uninstallOk) { "OK" } else { "FAIL" }) "log: 07_v4_uninstall.log"
+    }
+} else {
+    Add-Summary "§7 v4_dev_uninstall" "SKIP" "default: keep install (pass -CleanupAfter to remove)"
+}
+
+# -----------------------------------------------------------------------
+# Report
+# -----------------------------------------------------------------------
+$reportPath = Join-Path $ReportDir "P3_6_VERIFY_REPORT.md"
+$lines = @()
+$lines += "# P3-6 v4 Full E2E Verification Report"
+$lines += ""
+$lines += "Generated: $(Get-Date -Format o)"
+$lines += "Repo:      $Repo"
+$lines += "Report:    $ReportDir"
+$lines += "Printer:   $PrinterName"
+$lines += "InstallDir:$InstallDir"
+$lines += "HealthUrl: $HealthUrl"
+$lines += "Admin:     $script:IsAdmin"
+$lines += ""
+$lines += "| Section | Status | Note |"
+$lines += "|---------|--------|------|"
+foreach ($row in $Summary) {
+    $lines += "| $($row.Section) | $($row.Status) | $($row.Note) |"
+}
+$lines += ""
+$lines += "## Marker"
+$lines += ""
+$lines += "Print payload contains the marker below. Cross-check against `$InstallDir\data\files\jobs\<id>\metadata.json` if needed."
+$lines += ""
+$lines += '```'
+$lines += $marker
+$lines += '```'
+$lines | Out-File -FilePath $reportPath -Encoding utf8
+
+Write-Host ""
+Write-Host "==> Report at: $reportPath"
+$Summary | Format-Table -AutoSize

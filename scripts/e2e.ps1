@@ -867,6 +867,14 @@ try {
         Wait-JobStatus $dryConfig $id "completed" 20 | Out-Null
     }
 
+    # NOTE: this segment is the *mock-filter* v4 smoke (PowerShell writes wire
+    # frames straight into the daemon's pipe). It validates the daemon side of
+    # the v4 contract without needing an installed driver. The full
+    # spooler → PrintFilterPipelineSvc → real filter DLL → pipe → daemon path
+    # is exercised by scripts\v4_full_e2e.ps1 (admin-only; install + .NET
+    # PrintDocument + jobs verification + optional uninstall). That script
+    # writes its report to target\p3_6-report-YYYY-MM-DD\ and is not invoked
+    # from here on purpose: it requires admin and touches real driver state.
     Write-Step "v4 pipe intake: mock filter writes a frame, daemon ingests as job"
     $mockFilter = Join-Path $Repo "scripts\v4_mock_filter.ps1"
     Assert (Test-Path $mockFilter) "v4_mock_filter.ps1 exists"
