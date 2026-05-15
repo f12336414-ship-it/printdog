@@ -346,11 +346,11 @@ P1 完成后，**只换 `pdf::stub` 这一处**，把 PassthroughXpsWriter 换�
 | # | 项 | 类型 | 状态 |
 |---|---|---|---|
 | P3-2 | CLI `printdog driver install/uninstall/status`（包装脚本）| 改 | ✅ 已完成（2026-05-02） |
-| P3-3 | 用 Windows Task Scheduler 或 NSSM 把 daemon 注册成开机自启 | 改 | ⏳ 待办 |
-| P3-5 | 健康检查 `printdog driver doctor` | 新增 | ✅ 已完成（9 项） |
-| P3-6 | 完整 e2e 用例（v4 路径全功能）跟现有 e2e.ps1 整合 | 改 | ⏳ 待办 |
+| P3-3 | 用 Windows Task Scheduler 把 daemon 注册成开机自启 | 改 | ✅ 完成（2026-05-16，含 BootTrigger 真机重启验证：boot+22s 自起，无登录会话 /health=ok） |
+| P3-5 | 健康检查 `printdog driver doctor` | 新增 | ✅ 已完成（10 项） |
+| P3-6 | 完整 e2e 用例（v4 路径全功能）跟现有 e2e.ps1 整合 | 改 | ⏳ 代码完成（2026-05-16，scripts/v4_full_e2e.ps1）；待真机首跑验证 |
 | P3-7 | 个人 dogfood：装在自己主力机用 1–2 周，记录碰到的真实问题 | 测试 | ⏳ 待办 |
-| P3-8 | 给自己用的 troubleshooting 备忘（卡住时怎么排错）| 新增 | ⏳ 待办 |
+| P3-8 | 给自己用的 troubleshooting 备忘（卡住时怎么排错）| 新增 | ✅ 完成（2026-05-16，docs/V4_TROUBLESHOOTING.md，11 节） |
 | P3-9 | PrintTicket 真值提取（filter 现在用 default()，影响纸张/份数/方向） | 改 | ✅ paper + orientation 真机绿；copies = v4 by-design deferred（详见 §5.3 2026-05-08 进度） |
 
 ### 6.2 完成定义（个人使用版）
@@ -381,6 +381,20 @@ P1 完成后，**只换 `pdf::stub` 这一处**，把 PassthroughXpsWriter 换�
 2026-05-08 | P3-9-real-2 | 真机验收第二轮（v2 报告 target/p3_9-report-2026-05-08-v2/P3_9_TEST_REPORT.md）：Letter ✅ / Landscape ✅ / 3 copies ❌。证据 `13_copies_print_config.json` 显示 spooler 加载了我们的 ParameterDef 但**静默覆盖**了 MaxValue (我 999 → 出 1) / DisplayName / Mandatory，并自己注入了 Multiple=1。这是 v4 by-design：JobCopiesAllDocuments 是 spooler-managed parameter，PDC ParameterDef 不是合法 override 通道，正路是 JSConstraints (JavaScript)，超出个人使用范围 | ⏳
 2026-05-08 | P3-9-revert | driver/inf/PrintDog-PDC.xml 移除被 spooler 忽略的 ParameterDef，留注释解释为何不再尝试 + 指向 JSConstraints 是未来正路（如果以后真要驱动侧多份）；不影响 paper/orientation 通路；workspace 仍 177 passed | ✅
 2026-05-08 | — | **P3-9 收尾**：paper + orientation 真机已通；copies 按 v4 by-design 标 deferred（实际使用走 spooler re-queue 自动多份，每个作业 copies=1，不影响日常打印体验） | ✅
+2026-05-15 | P3-3 | scripts/v4_dev_install.ps1 末尾追加 daemon staging + scheduled task 段：定位 printdog.exe（dist sibling / target\release）→ stage 到 $InstallDir（默认 C:\printdog，与 legacy install.ps1 同位）→ 写 v4-friendly printdog.toml（pipe.enabled=true / ipp.enabled=false / require_auth=false / server.host=127.0.0.1；仅当不存在或 -ForceConfig）→ 写 run-printdog.ps1 runner → schtasks /Create /XML 注册 SYSTEM BootTrigger 任务（任务名 "PrintDog"，与 legacy 同名以便干净替换）→ /Run 后 30s 等 /health。新参数 -InstallDir / -DaemonTaskName / -SkipDaemonAutoStart / -ForceConfig；helper 函数从 packaging\windows\install.ps1 inline 拷过来不抽共享 | ✅
+2026-05-15 | P3-3 | scripts/v4_dev_uninstall.ps1：在 Printer 卸载前插 §0 daemon task 停 + 删（schtasks /End + /Delete /F + Unregister-ScheduledTask 兜底 + kill 残留 printdog.exe）；新增 -PurgeInstallDir 删 printdog.exe / run-printdog.ps1 / printdog-task.xml（保留 data/files/printdog.toml） | ✅
+2026-05-15 | P3-3 | src/cli/doctor.rs check #10 check_daemon_scheduled_task()：Windows-only schtasks /Query /TN PrintDog /FO LIST /V → parse_schtasks_query_list 抽 Status/Task To Run/Last Run/Last Result → evaluate_daemon_task（Ready/Running/Queued=Ok；Disabled/其他=Fail；Task To Run 不含 printdog.exe/run-printdog.ps1=Fail）；复用 decode_bcdedit_output 兼容 UTF-16 LE 输出；render 总数 9→10；新增 3 个单测（ready / disabled / unknown task-to-run）；workspace 177 → **180 passed** (daemon 43→46) | ✅
+2026-05-15 | — | cargo fmt --all -- --check 干净；cargo test --workspace 180 passed；cargo build --release -p printdog / printdog-filter 通过；scripts/v4_dev_install.ps1 + v4_dev_uninstall.ps1 [Parser]::ParseFile 通过 | ✅
+2026-05-15 | — | **P3-3 代码完成**；剩真机重启验证（按 §12 步骤 3-6：卸载 → 装 → doctor 10 项 OK → 重启 → 不登录直 health → Notepad 打印 → printdog jobs 查落库） | ⏳
+2026-05-15 | P3-3-real-preflight | 按 §12(a) 在 Codex 会话预跑一遍：当前终端 **非管理员**，`scripts\v4_dev_uninstall.ps1 -PurgeInstallDir` 入口即报“must run elevated”；`cargo build --release -p printdog -p printdog-filter` 通过；`scripts\fetch_pdfium.ps1` 确认 `target\release\pdfium.dll` 已就位；`target\release\printdog.exe driver doctor` = **5 OK / 4 FAIL / 1 SKIP**（daemon 未启动、pipe 未创建、scheduled task 未注册）；`C:\printdog` 现存 **2026-04-30** 旧安装，`C:\printdog\printdog.exe` 还**不支持** `driver` 子命令，说明 P3-3 真机安装步骤尚未真正跑过 | ⏳
+2026-05-16 | P3-3-fix | scripts/v4_dev_install.ps1：`Find-Tool` 不再强依赖 x64 host tool（Inf2Cat x86-only 也可用）；`pnputil` Published INF 解析改为 locale-agnostic（按 `oemNN.inf` / `printdog.inf` 值识别，不再依赖中英文标签）；新增 `Test-V4FriendlyDaemonConfig`，若现存 `C:\printdog\printdog.toml` 不满足 `[server].host=127.0.0.1` / `[ipp].enabled=false` / `[pipe].enabled=true` / `[security].require_auth=false`，安装脚本直接 fail 并要求 `-ForceConfig`，不再“警告后假成功” | ✅
+2026-05-16 | P3-3-fix | scripts/v4_dev_uninstall.ps1：`pnputil /enum-drivers` 解析改为 locale-agnostic，且在 `Set-StrictMode` 下固定初始化 `Published/Original/Provider` 键，避免中文系统上 `PropertyNotFoundStrict` | ✅
+2026-05-16 | P3-3-fix | src/config.rs + src/cli/doctor.rs：`ClientConfig.api_url` 默认值改空串，由 normalize 阶段按 `[server]` 推导，修复已安装最小配置缺 `[client]` 时 CLI 误连 `127.0.0.1:8642`；doctor 增加 DriverStore `FileRepository/printdog.inf_*` 下的 `printdog_filter.dll` / `pdfium.dll` 搜索；普通用户连 SYSTEM daemon 的 strict-ACL pipe 返回 `ERROR_ACCESS_DENIED(5)` 时改判 `OK`；scheduled task check：非管理员 `Access denied` 改 `SKIP`，管理员态通过 PowerShell UTF-8 包装 + 中文字段 alias（模式 / 要运行的任务 / 上次运行时间 / 上次结果 / 计划任务状态）后可拿到 10/10 | ✅
+2026-05-16 | P3-3-real-1 | 真机管理员链路实跑：`v4_dev_uninstall.ps1 -PurgeInstallDir` ✅ → `v4_dev_install.ps1 -SkipBuild -ForceConfig` ✅；`C:\printdog\printdog.exe driver doctor` 普通用户态 = **8 OK / 0 FAIL / 2 SKIP**（testsigning + scheduled task 需 admin）；管理员态 = **10 OK / 0 FAIL**；随后用 Notepad `/p` 做真实打印 smoke，`C:\printdog\printdog.exe --config C:\printdog\printdog.toml jobs --limit 5` 看到新 job `job_cb1f927ec0f7460da50dd0e87e7c1b6d`（`2026-05-15T16:32:52Z`，completed，PDF 45,392 B）；默认打印机已恢复回“导出为WPS PDF” | ✅
+2026-05-16 | P3-3-real-2 | **BootTrigger 真机重启验证通过**：OS boot=2026-05-16 00:36:33，`C:\printdog\printdog.exe` 启动时间=00:36:55（boot+22s）；重启后**不登录任何会话**直查 `http://127.0.0.1:631/health` 返回 `status=ok`；登录后再跑 `driver doctor` = **10 OK / 0 FAIL**，scheduled task Status=Running，last_run=00:36:48。**P3-3 全部完成** | ✅
+2026-05-16 | P3-6 | scripts/v4_full_e2e.ps1：admin-only 真机 e2e（§0 prereq / §1 sanity / §2 v4_dev_install / §3 driver doctor / §4 baseline jobs / §5 .NET PrintDocument 直打 PrintDog V4 / §6 轮询 /jobs 等新 job 进 completed / §7 可选 v4_dev_uninstall -PurgeInstallDir / §8 报告归档 target/p3_6-report-YYYY-MM-DD/）；用 .NET PrintDocument（不动默认打印机）触发 spooler→PrintFilterPipelineSvc→真 filter DLL→pipe→daemon 全链路；marker 字符串落到 PDF 内便于事后反查；体例与 p1e4/p2_2_verify 一致；通过 [Parser]::ParseFile 语法检查。scripts/e2e.ps1 v4 段加注释指向 v4_full_e2e.ps1（admin 风险大，主流程默认不调） | ✅ |
+2026-05-16 | — | **P3-6 代码完成**；剩真机首跑（管理员 PowerShell 跑 scripts\v4_full_e2e.ps1，期望 §3 doctor 10 OK + §6 新 job completed） | ⏳
+2026-05-16 | P3-8 | docs/V4_TROUBLESHOOTING.md：11 节自用 cheatsheet — driver doctor 10 项判读表 / 链路图 / v4-friendly 配置 invariant / testsigning 修复 / filter 日志位置 + XPS dump + PDF backend 切换 env / scheduled task 排查 / pipe ACL 错误码表 / 打印卡住按链路逐节排 / PDF 内容不对（含历史 piecewise + ticket parser bug 记忆）/ 一键复位 4 档破坏性 / 常用命令速查 | ✅
 ```
 
 ---
@@ -466,18 +480,24 @@ filter 跑 24h soak test，`vmmap` 抓 baseline + 1h + 24h 三个时点对比
 > 这一节给"瞄一眼就知道现在到哪了"用。
 
 ```text
-当前阶段： P0 / P1 / **P2 全部结案**；**P3-9 收尾**：paper + orientation 真机两轮跑通（Letter / A4 / Landscape 全绿，metadata.json 持久化生效）；copies 标 deferred（v4 spooler-managed，PDC ParameterDef 不是合法 override 通道，要改得写 JSConstraints，超出个人使用范围）。下一步进 P3-3 daemon 开机自启。
-当前焦点： P3-3 daemon 开机自启（参考 packaging/windows/install.ps1 的 SYSTEM scheduled task 模式给 v4 路径加同等装机入口；doctor 加一项 scheduled-task 自检）。
-最近一次更新： 2026-05-08（P3-9 v2 报告 target/p3_9-report-2026-05-08-v2/P3_9_TEST_REPORT.md：Letter ✅ / Landscape ✅ / copies ❌ by v4 design，已回滚 PDC ParameterDef；workspace 仍 177 passed）
+当前阶段： P0 / P1 / **P2 全部结案**；**P3-9 收尾**（paper + orientation 真机绿；copies by v4 design deferred）；**P3-3 完全结案**（含 2026-05-16 BootTrigger 真机重启验证：OS boot+22s 自起，无登录直查 /health=ok，doctor 10/10）。P3 自用 dogfood 主线只剩 P3-6（v4 e2e 整合）/ P3-7（dogfood 时间窗）/ P3-8（troubleshooting 备忘）。
+当前焦点： **P3-6 真机首跑验证**（仅剩真机首跑，代码就绪）；P3-8 已完成。P3-7 dogfood 是时间窗，不在 Codex 会话内能完成。
+最近一次更新： 2026-05-16（P3-6 落码完成 + P3-8 cheatsheet 完成；P3 主线代码侧只剩 P3-6 真机首跑）
 下一步动作：
-  (a) **P3-3 daemon 开机自启**（已在 packaging/windows/install.ps1 实现 scheduled task 注册，需要复用到 v4 路径）：
-      1) 把 install.ps1 里的 scheduled task 注册逻辑抽出共用，或在 v4_dev_install.ps1 装完驱动后再多注册一个 task 把 daemon 起来
-      2) `printdog driver doctor` 加一项「daemon scheduled task 注册」自检
-      3) 装完之后重启电脑，看 daemon 是否自动起来；调一份打印验证端到端
-  (b) （可选）P3-6 v4 路径 e2e 整合 / P3-8 troubleshooting 备忘 — 等 P3-3 之后
-  (b) **P3-3 daemon 开机自启**：参考现有 packaging/windows/install.ps1 的 SYSTEM 计划任务模式，给 v4 路径加同等装机入口（或复用 install.ps1）；让 doctor 加一项"daemon scheduled task 注册"自检。
-  (c) **P3-6 v4 路径 e2e 整合**：scripts/e2e.ps1 现有 v4 pipe smoke 是 mock filter 路径；加一段（可选）真打印机调用，串联 v4_dev_install → 打开任意应用打印 → 校验 daemon 落库 → 卸载。
-  (d) （可选）P2-3 留尾收口：把这次抓到的 piecewise 真实 XPS（脱敏后）放到 driver/filter/tests/fixtures/ 做 regression 固定，避免后续重构时 piecewise 重组被悄悄改回去。
+  (a) **P3-6 真机首跑**（admin PowerShell）：
+      ```
+      powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v4_full_e2e.ps1 -SkipSanity
+      ```
+      期望：§3 doctor 10 OK / 0 FAIL；§6 新 job status=completed；报告落 target\p3_6-report-2026-05-16\。
+      回归复跑（驱动已装）：再加 -SkipInstall。
+      要清场：再加 -CleanupAfter（执行 v4_dev_uninstall -PurgeInstallDir）。
+  (b) **P3-8 troubleshooting 备忘**：给自己用的“卡住时怎么排错”单页 cheatsheet，列：
+      - `driver doctor` 10 项判读
+      - testsigning 被 Windows 安全更新冲掉的恢复（bcdedit + 重装）
+      - filter 日志位置 `%ProgramData%\PrintDog\filter\filter-YYYY-MM-DD`
+      - pipe 连接被拒（access denied / pipe not found）
+      - scheduled task 不 Run 的常见原因（电池策略 / 用户上下文 / TaskRun 路径漂移）
+  (c) P3-7 dogfood：跑 1-2 周自用，碰到的问题按 P3-8 模板回灌
 阻塞： 无
 项目范围（2026-05-07 调整）： 个人使用；P4（EV / WHQL / 公开 beta）+ P5 GA 已 deferred；
   装机永久走 dev cert + testsigning + scripts\v4_dev_install.ps1；主线终点 = P3 自用 dogfood 稳定
@@ -545,9 +565,29 @@ P2-3-F 关键产出（piecewise OPC interleaved parts，2026-05-07 第三轮收�
   - driver/filter/src/xps/page_extract.rs BTreeMap<(doc, page), logical_path> + read_archive_entry 抽字节，单文件/分片统一通路
   - 真机验证：v3 报告 target/p2_3-report-2026-05-07-v3/P2_3_RERUN_REPORT.md（Chrome JPEG / WPS docx 全绿）
   - 测试：filter crate 96 passed（含 11 条 piecewise 用例覆盖 fonts / images / fpage / page_count）
+P3-3 关键产出（daemon 开机自启，2026-05-15）：
+  - scripts/v4_dev_install.ps1   末尾追加 "Daemon staging + scheduled task" 段（约 280 行）：
+                                  helper 函数（Write-Utf8NoBomFile / Test-DaemonTaskExists /
+                                  Stop-DaemonTask / Remove-DaemonTask / New-DaemonRunnerScript /
+                                  New-DaemonConfig / New-DaemonTaskXml / Register-DaemonTask /
+                                  Start-DaemonAndWait / Test-HealthEndpoint）从 packaging\windows\install.ps1
+                                  inline 拷过来，不抽共享脚本（legacy install.ps1 已废弃，共享价值低）；
+                                  新参数 -InstallDir(C:\printdog) / -DaemonTaskName(PrintDog) /
+                                  -SkipDaemonAutoStart / -ForceConfig
+  - scripts/v4_dev_uninstall.ps1 §0 daemon task stop+delete + kill 残留 printdog.exe；
+                                  -PurgeInstallDir 删 staged binary/runner（保留 data/files/config）
+  - src/cli/doctor.rs            check #10 check_daemon_scheduled_task → schtasks /Query /FO LIST /V
+                                  + parse_schtasks_query_list + evaluate_daemon_task；3 个新单测；
+                                  render 总数 9→10；复用 decode_bcdedit_output 兼容 UTF-16 LE
+  - 测试：cargo test --workspace **180 passed** (daemon 43→46, filter 116, wire 18)
+P3-3 锁定的契约：
+  - Scheduled task name = "PrintDog"（与 legacy install.ps1 同名，用以干净替换）
+  - InstallDir = C:\printdog（默认；可 -InstallDir 覆盖）
+  - v4 daemon config 关键 invariant：[pipe].enabled = true；[ipp].enabled = false；
+    [server].host = 127.0.0.1；[security].require_auth = false（个人 loopback）
+  - doctor check #10 用 `schtasks.exe /Query /TN PrintDog /FO LIST /V` 探活
 仍待办（外部依赖 / 后续阶段）：
-  - PrintTicket 真值提取（com_filter.rs:147 现仍 default()）→ P3-9
-  - daemon 开机自启 → P3-3
+  - **P3-3 真机重启验证**（见 §12 步骤 a；纯用户操作）
   - v4 路径 e2e 与 scripts/e2e.ps1 整合 → P3-6
   - （可选）piecewise 真实 XPS fixture 固化做 regression
   - ~~EV 证书申请~~（永久 deferred）

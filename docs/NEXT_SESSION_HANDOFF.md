@@ -1,6 +1,6 @@
 # PrintDog 项目交接文档
 
-更新时间：2026-05-07（P1-E4 真机手测全绿 + P2-2 PdfiumWriter wire-up 完成）
+更新时间：2026-05-16（P3-3 已完成，含 BootTrigger 真机重启验证：boot+22s 自起，无登录直查 /health=ok，doctor 10/10；下一步 P3-6 v4 路径 e2e 整合）
 
 这份文档给下一次新会话使用。新会话开始时，先让 Codex 读取本文件，再读取 `docs/PERFORMANCE_LOGS.md`，即可接上当前进度。
 
@@ -492,13 +492,30 @@ C:\printdog\printdog.exe --config C:\printdog\printdog.toml jobs --limit 20
    - 实施计划与进度日志：`docs/V4_DRIVER_PLAN.md`
    - **P1-E4 手测报告归档**：`target/p1e4-report-2026-05-06/P1_E4_TEST_REPORT.md`（2026-05-07 全绿）
    - 接手方式：先读 `V4_DRIVER_PLAN.md` 的 §0/§1/§12，找到当前阶段，从该阶段的"进度日志"最新一条往下推。
-   - **当前阶段（2026-05-07）**：
-     - P0 Daemon 侧地基 ✅ 完成
-     - P1 Filter 骨架 ✅ 代码全部完成 + ✅ P1-E4 真机手测全绿
-     - **P2-2 PdfiumWriter wire-up ✅ 代码完成**（PdfBackend env 选择器 + filter::run 重构 + INF 携带 pdfium.dll + fetch_pdfium.ps1 + v4_dev_install.ps1 强校验）
-     - **P2-2 真机验证 ⏳ 待办**：装 pdfium.dll 后 Notepad → PrintDog V4 → 检查生成 PDF 合法
-     - P2-3 XPS→PDF 内容映射 ❌ 未起头（文字/矢量/图像/CJK 字体子集）
-   - 测试基线：`cargo test --workspace` = **82 passed** (daemon 37 + filter 27 + wire 18)
+   - **当前阶段（2026-05-15）**：见 `V4_DRIVER_PLAN.md` §12（这里只列主线里程碑，避免两处状态分歧）
+     - P0 Daemon 地基 ✅；P1 Filter 骨架 ✅（含 P1-E4 真机绿）
+     - P2-2 PdfiumWriter wire-up ✅；P2-3 XPS→PDF 内容映射 ✅（三轮真机绿，含 piecewise OPC）
+     - P3-9 PrintTicket 真值提取 ✅（paper + orientation 真机两轮绿；copies by v4 design deferred）
+     - **P3-3 daemon 开机自启 ✅ 完成（2026-05-16，含真机重启验证）**：
+       v4_dev_install.ps1 含 SYSTEM BootTrigger task；v4_dev_uninstall.ps1 stop+delete；
+       doctor 第 10 项自检；中文 Windows + 既有旧安装兼容；
+       实跑结果：fresh uninstall/install（`-ForceConfig`）成功；driver doctor 管理员态 = **10 OK / 0 FAIL**；
+       Notepad `/p` 真打印生成 job `job_cb1f927ec0f7460da50dd0e87e7c1b6d`（completed，45,392 B）；
+       **BootTrigger 重启验证通过**：OS boot=2026-05-16 00:36:33，daemon 启动=00:36:55（boot+22s），
+       无登录会话直查 `/health` = `status=ok`，doctor scheduled task Status=Running；
+       默认打印机已恢复回“导出为WPS PDF”
+      - **P3-6 v4 路径 e2e 整合 ✅ 代码完成（2026-05-16）**：新增 `scripts\v4_full_e2e.ps1`
+        （admin-only）：install → driver doctor=10 OK → .NET PrintDocument 真打印（不动默认打印机）→
+        轮询 `/jobs` 等新 job=completed → 可选 uninstall；体例与 p2_2_verify 一致；报告落
+        `target\p3_6-report-YYYY-MM-DD\P3_6_VERIFY_REPORT.md`。
+        `scripts\e2e.ps1` 主流程不调它（admin + 触碰真驱动状态，注释说明指向）。
+        **剩真机首跑**（详见 `V4_DRIVER_PLAN.md` §12(a)）
+      - **P3-8 自用 troubleshooting 备忘 ✅ 完成（2026-05-16）**：`docs/V4_TROUBLESHOOTING.md`
+        11 节 cheatsheet：driver doctor 10 项判读 + 链路图 + 配置 invariant + testsigning 修复 +
+        filter 日志 + XPS dump env + PDF backend 切换 + scheduled task 排查 + pipe ACL 错误码 +
+        卡住按链路排 + PDF 内容不对（含 piecewise / ticket parser 历史 bug 记忆） + 4 档一键复位 +
+        常用命令速查
+   - 测试基线：`cargo test --workspace` = **181 passed** (daemon 47 + filter 116 + wire 18)
    - 关键产出（截至 P2-2）：
      - `crates/printdog-wire/`              wire 协议共享 crate
      - `driver/filter/`                     Rust cdylib（windows 0.58 + windows-implement + pdfium-render 0.8）

@@ -1,0 +1,281 @@
+# PrintDog V4 — 自用排错备忘
+
+个人 dogfood 时卡住先查这页。流程：跑 `driver doctor` → 看哪一项 FAIL → 在
+下面找对应症状 → 跟着"先试"动作走。出现新模式就回灌到这里。
+
+适用范围：v4 路径（PrintDog V4 打印机 + filter DLL + daemon over named pipe）。
+旧 IPP 路径排错请看 `docs/WINDOWS_PRODUCTION_TEST.md`。
+
+---
+
+## 1. 一行总览：`driver doctor` 10 项
+
+```powershell
+C:\printdog\printdog.exe driver doctor
+```
+
+| # | 检查 | OK 含义 | FAIL 时先试 |
+|---|------|---------|-------------|
+| 1 | daemon /health reachable | daemon 在 127.0.0.1:631 响应 | `schtasks /Run /TN PrintDog`；看 `C:\printdog\logs\printdog.log` |
+| 2 | daemon /health config_sane | daemon 报的 print_mode + DB 路径合理 | 看 `C:\printdog\printdog.toml` 是不是 v4-friendly（见 §3） |
+| 3 | `[pipe].enabled = true` 在配置里 | daemon 启用了 v4 pipe acceptor | `-ForceConfig` 重装：`v4_dev_install.ps1 -SkipBuild -ForceConfig` |
+| 4 | pipe 真的在 listen | `\\.\pipe\printdog\spool\v1` 存在且能连 | 1+2+3 通了它一般也通；不通就重启 daemon |
+| 5 | driver INF 已 `pnputil` 安装 | `pnputil /enum-drivers` 里有 printdog.inf | `v4_dev_install.ps1`；testsigning 没开会被静默拒 |
+| 6 | "PrintDog V4" 打印机已注册 | `Get-Printer -Name "PrintDog V4"` 可见 | 重跑安装；如端口冲突先 `Remove-Printer` |
+| 7 | `printdog_filter.dll` 存在 | spool\drivers\x64\3 或 DriverStore 找到 | INF CopyFiles 没成功；重跑安装 |
+| 8 | `pdfium.dll` 存在 | 同 #7 路径 | `scripts/fetch_pdfium.ps1`；缺它打印会失败但 doctor 之外几乎无症状 |
+| 9 | testsigning ON | `bcdedit` 显示 testsigning=Yes | 见 §4 |
+| 10 | scheduled task `PrintDog` 已注册 + Running/Ready | `schtasks /Query /TN PrintDog /V` | 见 §6 |
+
+非管理员态跑 doctor，#9 和 #10 会 SKIP（bcdedit / schtasks 拒访问），属正常，**不是 FAIL**。
+
+---
+
+## 2. 真链路触达路径速记
+
+```
+应用 .Print()
+  → Spooler (PrintFilterPipelineSvc.exe) 加载 printdog_filter.dll
+    → filter 读 XPS spool 流 → render 到 PDF（pdfium-render）
+      → 连 \\.\pipe\printdog\spool\v1（NamedPipe，wire v1 帧）
+        → daemon (printdog.exe, SYSTEM, BootTrigger task)
+          → 落盘 C:\printdog\data\files\jobs\<id>\
+            → SQLite jobs 表 → worker 处理 → completed
+```
+
+任何一节断了都体现成应用打印"转圈"或"已发送但 PrintDog 里没 job"。
+排查顺序总是顺着这条链从源头往下看。
+
+---
+
+## 3. v4-friendly daemon 配置 invariant
+
+`C:\printdog\printdog.toml` 必须满足：
+
+```toml
+[server]
+host = "127.0.0.1"      # 只 loopback，不上 LAN
+port = 631
+
+[ipp]
+enabled = false         # v4 路径不需要 IPP，关掉避免端口与逻辑冲突
+
+[pipe]
+enabled = true          # 这就是 v4 入口
+
+[security]
+require_auth = false    # 个人 loopback；要 token 就改 true 但 v4_dev_install 不写 token
+```
+
+只要 daemon 配置漂走，driver doctor #2 / #3 会 FAIL。最稳的修法是
+`v4_dev_install.ps1 -ForceConfig` 重写一次。
+
+---
+
+## 4. testsigning 被 Windows 安全更新冲掉
+
+**症状**：原本能打的某天突然打印没反应；doctor #9 FAIL；
+事件查看器里 PrintFilterPipelineSvc 报 "驱动数字签名验证失败"。
+
+**修复**（管理员 PowerShell）：
+
+```powershell
+bcdedit /set testsigning on
+shutdown /r /t 0
+```
+
+重启后再跑 `driver doctor` 应看到 #9 OK。如果 Windows 又冲掉（罕见但发生过），
+重装一次 v4_dev_install.ps1 触发自签 cert 重写 + signtool 重签。
+
+延伸：bitlocker 启用机器上每次改 BCD 都可能弹恢复密钥提示，事先备好。
+
+---
+
+## 5. filter 日志在哪 + 怎么开 verbose
+
+**日切文件日志**：
+
+```
+%ProgramData%\PrintDog\filter\filter-YYYY-MM-DD
+```
+
+由 `driver/filter/src/core/tracing_init.rs` 写入；filter DLL 被 spooler 每次
+加载都会触发 lazy init，重复加载幂等。
+
+**OutputDebugString 实时流**：跑 `DebugView`（Sysinternals）以 admin 启动，
+勾上 "Capture Global Win32"，搜 "PRINTDOG" 即可。
+
+**XPS dump**（看 spooler 给 filter 喂的原始 XPS）：
+
+```powershell
+[Environment]::SetEnvironmentVariable("PRINTDOG_FILTER_DUMP_XPS_DIR", "C:\printdog\xps-dump", "Machine")
+# 重启 spooler 让 filter 重读环境变量
+Restart-Service Spooler
+# 之后每次打印都会落 C:\printdog\xps-dump\xps-<job_uuid>.xps
+```
+
+dump 完记得删环境变量，会一直涨。
+
+**PDF backend 切换**（pdfium 出问题时回退到 stub 透传 XPS 排除渲染问题）：
+
+```powershell
+[Environment]::SetEnvironmentVariable("PRINTDOG_FILTER_PDF_BACKEND", "stub", "Machine")
+Restart-Service Spooler
+```
+
+值：`auto`（默认）/ `pdfium`（强制）/ `stub`（透传 XPS）/ `passthrough`（同 stub）。
+
+---
+
+## 6. scheduled task `PrintDog` 不工作
+
+**症状**：开机后 `/health` 不响应；doctor #1+#10 FAIL；登录后手动起 daemon 又
+好使。
+
+**先看 task 状态**：
+
+```powershell
+schtasks /Query /TN PrintDog /FO LIST /V
+```
+
+关注几行：
+- `Status` / `计划任务状态` — 期望 Ready 或 Running，不能是 Disabled / Could not start
+- `Task To Run` / `要运行的任务` — 期望含 `printdog.exe` 或 `run-printdog.ps1`
+- `Last Result` / `上次结果` — 0 才是 OK，非 0 看 task 日志
+
+**常见原因**：
+
+- 笔记本电池策略：v4_dev_install.ps1 用 XML 注册时已显式关 "仅在交流电时" 和
+  电池阈值；如有人手改过，重跑 `v4_dev_install.ps1 -ForceConfig` 还原。
+- 用户上下文漂走（task 跑成当前用户而非 SYSTEM）：`Run as` 字段不是
+  `NT AUTHORITY\SYSTEM` 就重装。
+- 路径漂走（`InstallDir` 没指 C:\printdog）：用 `-PurgeInstallDir` 卸了再装。
+- BootTrigger 在登录前不触发：原生 Windows 行为，trigger 类型必须是 boot 而非
+  logon，安装脚本已用 boot。
+
+**手动复位**：
+
+```powershell
+schtasks /End /TN PrintDog
+schtasks /Run /TN PrintDog
+schtasks /Query /TN PrintDog /FO LIST /V  # 看 Last Run / Last Result
+```
+
+---
+
+## 7. pipe 连接被拒
+
+**症状**：应用打印"已发送"但 PrintDog 里看不到 job；filter 日志（§5）报
+`pipe connect failed: ERROR_ACCESS_DENIED(5)` 或 `ERROR_FILE_NOT_FOUND(2)`。
+
+| 错误 | 意思 | 修法 |
+|---|---|---|
+| ERROR_FILE_NOT_FOUND(2) | pipe 没在 listen | daemon 没起；doctor #1/#4 应同时 FAIL |
+| ERROR_ACCESS_DENIED(5) | pipe 在但 ACL 拒了 | 见下 |
+
+ACL 默认放行：`LocalSystem` / `LocalService` / `BUILTIN\Administrators` / 当前登录
+用户。filter 由 PrintFilterPipelineSvc 拉起，跑 `LocalSystem` 或
+`LocalService`（视应用沙箱），上面都覆盖了。
+
+**例外**：daemon 由非 SYSTEM 起（开发环境直跑 `cargo run`），当前用户 ACL 才生效，
+此时如果 filter 是 SYSTEM 拉起 → daemon 是普通用户 → SYSTEM 写到普通用户拥有的
+pipe 反而被拒。dev 模式可加 `[pipe].relax_acl_for_dev = true` opt-out。
+
+**普通用户 CLI 探活 pipe 返回 ERROR_ACCESS_DENIED(5) 是预期**：daemon 跑 SYSTEM、
+strict ACL 默认不放普通用户读，doctor #4 在这条路径上把 5 当作 OK 处理。
+
+---
+
+## 8. 打印没反应 / 应用卡住"已发送"
+
+按链路顺序排：
+
+1. **应用 → spooler**：`Get-PrintJob -PrinterName "PrintDog V4"` 看队列里是否有
+   job 卡住。卡 spool 的话 `Stop-Service Spooler; Remove-Item
+   C:\Windows\System32\spool\PRINTERS\* -Force; Start-Service Spooler`。
+2. **spooler → filter**：事件查看器 → Windows 日志 → 系统，搜
+   "PrintFilterPipelineSvc"。报"无法加载筛选器 DLL"= testsigning / 签名 / DLL
+   缺失（doctor #7/#9）。
+3. **filter → pipe**：看 §5 filter 日志。
+4. **pipe → daemon**：daemon 日志 `C:\printdog\logs\printdog.log`，搜
+   `perf pipe.connection` / `perf pipe.read_frame`。无 entries 就是 filter 没连
+   上（#7）。
+5. **daemon → DB**：`C:\printdog\printdog.exe --config C:\printdog\printdog.toml jobs --limit 10`
+   看 status。卡 `Received`/`Stored` 说明 worker 没起；卡 `failed` 看
+   `printdog.exe ... job <id>` 的 error 字段。
+
+---
+
+## 9. PDF 内容不对（CJK 乱码 / 图片缺失 / 版面错位）
+
+先用 §5 的 `PRINTDOG_FILTER_DUMP_XPS_DIR` 抓原始 XPS 包，再用
+`PRINTDOG_FILTER_PDF_BACKEND=stub` 让 filter 把 XPS 直接当 payload 投递，对比：
+
+- stub 也错 → spooler 给的 XPS 本身就错（应用层问题）
+- stub 对 / pdfium 错 → 是 P2-3 的 XPS→PDF 映射 bug，把 dump 出来的 `.xps`
+  加进 filter crate 的测试 fixture 复现
+
+历史已知坑（已修，留作记忆）：
+
+- 真实 spooler XPS 包用 piecewise OPC parts（`[N].piece` + `[N].last.piece`），
+  早期解析器只识别整 part，已通过 `opc.rs::read_pieces` 拼回（P2-3-F）
+- 真实 PrintTicket 把 PageMediaSize 放在
+  `<Feature><Option><ScoredProperty MediaSizeWidth>`，而非
+  `<ParameterInit>`，旧 parser 漏读 → Letter 总变 A4（P3-9-fix-1 已修）
+- ODTTF 字体跨 piece 反混淆，前 32 字节 XOR 必须在拼回整 part 后再做
+  （P2-3-F 已覆盖）
+
+---
+
+## 10. 一键复位（最后手段）
+
+按破坏性从弱到强：
+
+```powershell
+# 软复位：重启 daemon
+schtasks /End /TN PrintDog
+schtasks /Run /TN PrintDog
+
+# 中复位：保留 data 重装驱动 + daemon
+.\scripts\v4_dev_uninstall.ps1
+.\scripts\v4_dev_install.ps1 -SkipBuild -ForceConfig
+
+# 硬复位：连同 staging 一起清掉，保留 data\files + printdog.toml
+.\scripts\v4_dev_uninstall.ps1 -PurgeInstallDir
+.\scripts\v4_dev_install.ps1 -SkipBuild -ForceConfig
+
+# 全清：连 C:\printdog 一起删（会丢历史 job 文件 + 配置）
+.\scripts\v4_dev_uninstall.ps1 -PurgeInstallDir
+Remove-Item C:\printdog -Recurse -Force
+.\scripts\v4_dev_install.ps1 -ForceConfig
+```
+
+复位后第一件事就是 `driver doctor` 看 10/10。
+
+---
+
+## 11. 常用命令速查
+
+```powershell
+# 服务态
+C:\printdog\printdog.exe driver doctor
+Invoke-RestMethod http://127.0.0.1:631/health
+schtasks /Query /TN PrintDog /FO LIST /V
+Get-Printer -Name "PrintDog V4" | Format-List *
+pnputil /enum-drivers | findstr /i printdog
+
+# 日志
+Get-Content C:\printdog\logs\printdog.log -Tail 200
+Get-Content "$env:ProgramData\PrintDog\filter\filter-$(Get-Date -Format yyyy-MM-dd)" -Tail 200
+
+# job 数据
+C:\printdog\printdog.exe --config C:\printdog\printdog.toml jobs --limit 20
+Get-ChildItem C:\printdog\data\files\jobs -Recurse -File | Sort-Object LastWriteTime -Desc | Select-Object -First 5
+
+# 真机 e2e 自检（admin）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v4_full_e2e.ps1 -SkipSanity -SkipInstall
+
+# 状态全清重装（admin）
+.\scripts\v4_dev_uninstall.ps1 -PurgeInstallDir
+.\scripts\v4_dev_install.ps1 -SkipBuild -ForceConfig
+```
