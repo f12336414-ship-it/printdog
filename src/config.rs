@@ -771,7 +771,7 @@ fn default_webhook_batch_size() -> usize {
 }
 
 fn default_api_url() -> String {
-    "http://127.0.0.1:8642".to_string()
+    String::new()
 }
 
 fn default_retention_days() -> i64 {

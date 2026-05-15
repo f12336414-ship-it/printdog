@@ -174,6 +174,11 @@ pub async fn run(
     // signing the OS refuses to load printdog_filter.dll)
     report.push(check_testsigning().await);
 
+    // 10 — daemon scheduled task is registered and ready. Without it the
+    // v4 driver is installed but printdog.exe never runs at boot, so any
+    // print job stalls on a dead pipe.
+    report.push(check_daemon_scheduled_task().await);
+
     if args.json {
         println!("{}", report.render_json());
     } else {
@@ -339,6 +344,10 @@ async fn check_pipe_listening(config: &DaemonConfig) -> Diagnostic {
                 Diagnostic::Fail(
                     "pipe not created — daemon not started or [pipe].enabled = false".to_string(),
                 )
+            } else if err.raw_os_error() == Some(5) {
+                Diagnostic::Ok(format!(
+                    "Named pipe {pipe_name} exists but denies the current user (expected when daemon runs as SYSTEM with strict ACL)"
+                ))
             } else {
                 Diagnostic::Fail(format!("pipe connect failed: {err}"))
             }
@@ -462,7 +471,7 @@ fn filter_dll_candidates(name: &str) -> Vec<PathBuf> {
     // pdfium.dll share this destination (DefaultDestDir = 66000).
     if cfg!(windows) {
         if let Ok(windir) = std::env::var("WINDIR") {
-            let installed = PathBuf::from(windir)
+            let installed = PathBuf::from(&windir)
                 .join("System32")
                 .join("spool")
                 .join("drivers")
@@ -470,6 +479,20 @@ fn filter_dll_candidates(name: &str) -> Vec<PathBuf> {
                 .join("3")
                 .join(name);
             paths.push(installed);
+
+            let driver_store = PathBuf::from(&windir)
+                .join("System32")
+                .join("DriverStore")
+                .join("FileRepository");
+            if let Ok(entries) = std::fs::read_dir(driver_store) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let dir_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if path.is_dir() && dir_name.starts_with("printdog.inf_") {
+                        paths.push(path.join(name));
+                    }
+                }
+            }
         }
     }
 
@@ -543,6 +566,171 @@ async fn check_testsigning() -> Diagnostic {
 #[cfg(not(windows))]
 async fn check_testsigning() -> Diagnostic {
     Diagnostic::Skipped("testsigning check skipped (Windows only)".to_string())
+}
+
+#[cfg(windows)]
+async fn check_daemon_scheduled_task() -> Diagnostic {
+    // /FO LIST /V gives one key:value per line, which is by far the
+    // easiest to parse robustly across locales. We still pay the
+    // UTF-16-LE cost on some locales, same as bcdedit.
+    let output = tokio::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); schtasks.exe /Query /TN PrintDog /FO LIST /V",
+        ])
+        .output()
+        .await;
+
+    let bytes = match output {
+        Ok(out) if out.status.success() => out.stdout,
+        Ok(out) => {
+            let stderr = decode_bcdedit_output(&out.stderr);
+            let stdout = decode_bcdedit_output(&out.stdout);
+            let combined = if stderr.trim().is_empty() {
+                stdout
+            } else if stdout.trim().is_empty() {
+                stderr
+            } else {
+                format!("{stderr}\n{stdout}")
+            };
+            if combined.to_ascii_lowercase().contains("access is denied") {
+                return Diagnostic::Skipped(
+                    "Scheduled task check skipped (schtasks access denied without admin)"
+                        .to_string(),
+                );
+            }
+            // Non-zero exit is otherwise the canonical "task not found" signal.
+            return Diagnostic::Fail(
+                "Scheduled task \"PrintDog\" not registered — run `pwsh scripts\\v4_dev_install.ps1` to register the daemon auto-start task"
+                    .to_string(),
+            );
+        }
+        Err(err) => {
+            return Diagnostic::Fail(format!("Failed to run schtasks.exe: {err}"));
+        }
+    };
+
+    let text = decode_bcdedit_output(&bytes);
+    let parsed = parse_schtasks_query_list(&text);
+    evaluate_daemon_task(&parsed)
+}
+
+#[cfg(not(windows))]
+async fn check_daemon_scheduled_task() -> Diagnostic {
+    Diagnostic::Skipped("Scheduled task check skipped (Windows only)".to_string())
+}
+
+/// Fields we care about from `schtasks /Query /FO LIST /V`. Everything is
+/// Optional because schtasks output varies by locale and Windows build;
+/// the caller decides what's required.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DaemonTaskStatus {
+    status: Option<String>,
+    scheduled_task_state: Option<String>,
+    task_to_run: Option<String>,
+    last_run_time: Option<String>,
+    last_result: Option<String>,
+}
+
+fn parse_schtasks_query_list(text: &str) -> DaemonTaskStatus {
+    let mut out = DaemonTaskStatus::default();
+    for raw in text.lines() {
+        let line = raw.trim_start();
+        if let Some(rest) = strip_any_field(line, &["Status:", "模式:"]) {
+            out.status = Some(rest.to_string());
+        } else if let Some(rest) =
+            strip_any_field(line, &["Scheduled Task State:", "计划任务状态:"])
+        {
+            out.scheduled_task_state = Some(rest.to_string());
+        } else if let Some(rest) = strip_any_field(line, &["Task To Run:", "要运行的任务:"]) {
+            out.task_to_run = Some(rest.to_string());
+        } else if let Some(rest) =
+            strip_any_field(line, &["Last Run Time:", "上次运行时间:"])
+        {
+            out.last_run_time = Some(rest.to_string());
+        } else if let Some(rest) = strip_any_field(line, &["Last Result:", "上次结果:"]) {
+            out.last_result = Some(rest.to_string());
+        }
+    }
+    out
+}
+
+fn strip_any_field<'a>(line: &'a str, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| strip_field(line, key))
+}
+
+fn strip_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let lower_line = line.to_ascii_lowercase();
+    let lower_key = key.to_ascii_lowercase();
+    if lower_line.starts_with(&lower_key) {
+        Some(line[key.len()..].trim())
+    } else {
+        None
+    }
+}
+
+fn evaluate_daemon_task(parsed: &DaemonTaskStatus) -> Diagnostic {
+    let status = match parsed.status.as_deref() {
+        Some(s) => s,
+        None => {
+            return Diagnostic::Fail(
+                "schtasks output had no Status line — schtasks.exe locale mismatch?".to_string(),
+            );
+        }
+    };
+
+    let status_lower = status.to_ascii_lowercase();
+    let task_state = parsed
+        .scheduled_task_state
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if status_lower.contains("disabled")
+        || status.contains("已禁用")
+        || task_state.contains("disabled")
+        || parsed
+            .scheduled_task_state
+            .as_deref()
+            .unwrap_or("")
+            .contains("已禁用")
+    {
+        return Diagnostic::Fail(format!(
+            "Scheduled task \"PrintDog\" status = {status} — enable with `schtasks /Change /TN PrintDog /ENABLE`"
+        ));
+    }
+    // "Ready" and "Running" are both healthy. "Queued" means it's about
+    // to run; treat as OK with a hint. Anything else (e.g. "Could not
+    // start") is a fail.
+    if !(status_lower.contains("ready")
+        || status_lower.contains("running")
+        || status_lower.contains("queued")
+        || status.contains("就绪")
+        || status.contains("正在运行")
+        || status.contains("已排队"))
+    {
+        return Diagnostic::Fail(format!(
+            "Scheduled task \"PrintDog\" status = {status} (expected Ready / Running)"
+        ));
+    }
+
+    let task_to_run = parsed.task_to_run.as_deref().unwrap_or("");
+    let task_lower = task_to_run.to_ascii_lowercase();
+    if !(task_lower.contains("printdog.exe") || task_lower.contains("run-printdog.ps1")) {
+        return Diagnostic::Fail(format!(
+            "Scheduled task \"PrintDog\" Task To Run = '{task_to_run}' does not look like the daemon runner — re-run `pwsh scripts\\v4_dev_install.ps1`"
+        ));
+    }
+
+    let mut summary = format!("Scheduled task \"PrintDog\" registered, status = {status}");
+    if let Some(last) = parsed.last_run_time.as_deref() {
+        summary.push_str(&format!(", last_run = {last}"));
+    }
+    if let Some(result) = parsed.last_result.as_deref() {
+        summary.push_str(&format!(", last_result = {result}"));
+    }
+    Diagnostic::Ok(summary)
 }
 
 /// Decode bcdedit output: it's typically UTF-16-LE with a BOM, but
@@ -701,5 +889,109 @@ identifier              {current}
         assert!(text.contains("[FAIL"));
         assert!(text.contains("Summary: 1 OK, 1 FAIL"));
         assert!(text.contains("v4_dev_install.ps1"));
+    }
+
+    #[test]
+    fn parses_schtasks_query_output_ready() {
+        // Realistic /FO LIST /V slice from a freshly v4_dev_install.ps1
+        // registered task. Trailing fields like Schedule / Days are
+        // intentionally absent — we only need the four we parse.
+        let text = "
+HostName:                       FOO
+TaskName:                       \\PrintDog
+Status:                         Ready
+Last Run Time:                  5/15/2026 9:00:00 AM
+Last Result:                    0
+Task To Run:                    powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"C:\\printdog\\run-printdog.ps1\"
+Start In:                       C:\\printdog
+Run As User:                    SYSTEM
+";
+        let parsed = parse_schtasks_query_list(text);
+        assert_eq!(parsed.status.as_deref(), Some("Ready"));
+        assert_eq!(parsed.scheduled_task_state, None);
+        assert_eq!(parsed.last_result.as_deref(), Some("0"));
+        assert!(
+            parsed
+                .task_to_run
+                .as_deref()
+                .unwrap_or("")
+                .contains("run-printdog.ps1")
+        );
+        match evaluate_daemon_task(&parsed) {
+            Diagnostic::Ok(msg) => {
+                assert!(msg.contains("Ready"));
+                assert!(msg.contains("last_run"));
+                assert!(msg.contains("last_result = 0"));
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_schtasks_query_output_disabled() {
+        let text = "
+TaskName:                       \\PrintDog
+Status:                         Disabled
+Task To Run:                    powershell.exe -File C:\\printdog\\run-printdog.ps1
+";
+        let parsed = parse_schtasks_query_list(text);
+        assert_eq!(parsed.status.as_deref(), Some("Disabled"));
+        match evaluate_daemon_task(&parsed) {
+            Diagnostic::Fail(msg) => {
+                assert!(msg.to_ascii_lowercase().contains("disabled"));
+                assert!(msg.contains("/ENABLE"));
+            }
+            other => panic!("expected Fail, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_schtasks_query_output_running_zh_cn() {
+        let text = "
+任务名:                             \\PrintDog
+模式:                               正在运行
+上次运行时间:                       2026-5-16 0:27:09
+上次结果:                           267009
+要运行的任务:                       powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"C:\\printdog\\run-printdog.ps1\"
+计划任务状态:                       已启用
+";
+        let parsed = parse_schtasks_query_list(text);
+        assert_eq!(parsed.status.as_deref(), Some("正在运行"));
+        assert_eq!(parsed.scheduled_task_state.as_deref(), Some("已启用"));
+        assert_eq!(parsed.last_result.as_deref(), Some("267009"));
+        assert!(
+            parsed
+                .task_to_run
+                .as_deref()
+                .unwrap_or("")
+                .contains("run-printdog.ps1")
+        );
+        match evaluate_daemon_task(&parsed) {
+            Diagnostic::Ok(msg) => {
+                assert!(msg.contains("正在运行"));
+                assert!(msg.contains("last_result = 267009"));
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn evaluate_rejects_unknown_task_to_run() {
+        // Status is fine but Task To Run points at something other than
+        // our runner — could be a name collision with another product.
+        let parsed = DaemonTaskStatus {
+            status: Some("Ready".into()),
+            scheduled_task_state: None,
+            task_to_run: Some("C:\\Other\\thing.exe".into()),
+            last_run_time: None,
+            last_result: None,
+        };
+        match evaluate_daemon_task(&parsed) {
+            Diagnostic::Fail(msg) => {
+                assert!(msg.contains("Task To Run"));
+                assert!(msg.contains("does not look like the daemon runner"));
+            }
+            other => panic!("expected Fail, got {other:?}"),
+        }
     }
 }
