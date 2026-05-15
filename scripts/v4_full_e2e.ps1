@@ -262,9 +262,22 @@ if (-not (Test-Path $installedExe)) {
         "END   $(Get-Date -Format o) exit=$doctorExit" | Out-File -FilePath $doctorLog -Append -Encoding utf8
 
         $joined = $doctorOutput -join "`n"
-        $okCount = ([regex]::Matches($joined, "(?im)^\s*\[OK\]")).Count
-        $failCount = ([regex]::Matches($joined, "(?im)^\s*\[FAIL\]")).Count
-        $skipCount = ([regex]::Matches($joined, "(?im)^\s*\[SKIP\]")).Count
+        # doctor renders tags with `[{:<4}] message`, so OK shows as "[OK  ]" but
+        # FAIL / SKIP have no trailing pad. Match the tag with optional inner
+        # whitespace so all three are counted.
+        $okCount   = ([regex]::Matches($joined, "(?im)^\s*\[OK\s*\]")).Count
+        $failCount = ([regex]::Matches($joined, "(?im)^\s*\[FAIL\s*\]")).Count
+        $skipCount = ([regex]::Matches($joined, "(?im)^\s*\[SKIP\s*\]")).Count
+        # Fall back to the trailing summary line if the per-line scan misses for
+        # some reason (e.g. unexpected locale wrapping); it's emitted by the
+        # same render code so it can't disagree with the tag count above.
+        $summaryMatch = [regex]::Match($joined, "(?im)^\s*Summary:\s*(\d+)\s+OK,\s*(\d+)\s+FAIL")
+        if ($summaryMatch.Success) {
+            $sumOk = [int]$summaryMatch.Groups[1].Value
+            $sumFail = [int]$summaryMatch.Groups[2].Value
+            if ($okCount -lt $sumOk) { $okCount = $sumOk }
+            if ($failCount -lt $sumFail) { $failCount = $sumFail }
+        }
         $note = "ok=$okCount fail=$failCount skip=$skipCount exit=$doctorExit"
 
         $expectedOk = if ($script:IsAdmin) { 10 } else { 8 }
@@ -319,6 +332,8 @@ $markerFile = Join-Path $ReportDir "05_marker.txt"
 $marker | Out-File -FilePath $markerFile -Encoding utf8
 
 $printOk = $false
+$printPageFiredFile = Join-Path $ReportDir "05_printpage_fired.txt"
+$printQueueLog = Join-Path $ReportDir "05_print_queue.log"
 if (-not $baselineOk) {
     Add-Summary "§5 .NET PrintDocument" "SKIP" "baseline failed; would not be able to attribute new job"
 } else {
@@ -331,15 +346,31 @@ if (-not $baselineOk) {
         if (-not $doc.PrinterSettings.IsValid) {
             throw "Printer '$PrinterName' is not installed or not valid"
         }
+        # Force the synchronous controller; the default in a Windows Forms host
+        # is PrintControllerWithStatusDialog which can drop the page if no
+        # dialog parent exists. StandardPrintController is fine for headless.
+        $doc.PrintController = New-Object System.Drawing.Printing.StandardPrintController
 
-        $markerCopy = $marker
+        # Put state where the handler can see it. PowerShell scriptblock
+        # delegates capture the enclosing scope (the script), so $script:*
+        # references survive the cross-thread invocation .NET does for
+        # PrintPage. Also: use a side-effect file as positive proof the
+        # handler actually fired — first-run debugging showed PRINTED logged
+        # but no frame ever reached the daemon, and we need to disambiguate
+        # "handler never fired (empty job)" from "filter / pipe broke".
+        $script:PrintMarker = $marker
+        $script:PrintFiredFile = $printPageFiredFile
+
         $printPage = [System.Drawing.Printing.PrintPageEventHandler] {
             param($s, $e)
+            try {
+                "FIRED $(Get-Date -Format o)" | Out-File -FilePath $script:PrintFiredFile -Encoding utf8 -Append
+            } catch {}
             $font = New-Object System.Drawing.Font("Arial", 12)
             try {
                 $e.Graphics.DrawString("PrintDog V4 — automated e2e probe", $font, [System.Drawing.Brushes]::Black, 50, 50)
                 $e.Graphics.DrawString("Time: $((Get-Date).ToString('o'))", $font, [System.Drawing.Brushes]::Black, 50, 80)
-                $e.Graphics.DrawString("Marker: $markerCopy", $font, [System.Drawing.Brushes]::Black, 50, 110)
+                $e.Graphics.DrawString("Marker: $($script:PrintMarker)", $font, [System.Drawing.Brushes]::Black, 50, 110)
                 $e.HasMorePages = $false
             } finally {
                 $font.Dispose()
@@ -351,7 +382,31 @@ if (-not $baselineOk) {
         $doc.Dispose()
         "PRINTED $(Get-Date -Format o)" | Out-File -FilePath $printLog -Append -Encoding utf8
         $printOk = $true
-        Add-Summary "§5 .NET PrintDocument" "OK" "marker recorded in 05_marker.txt"
+
+        $fired = Test-Path $printPageFiredFile
+        $note = if ($fired) {
+            "marker in 05_marker.txt; PrintPage fired (05_printpage_fired.txt)"
+        } else {
+            "marker in 05_marker.txt; WARN PrintPage NEVER fired — job was empty"
+        }
+        Add-Summary "§5 .NET PrintDocument" "OK" $note
+
+        # Snapshot the spooler queue immediately — a job stuck here (Error /
+        # Paused / Spooling) means the issue is between PrintDocument and the
+        # filter pipeline. An empty queue means the spooler already handed it
+        # off (success path), so any failure must be downstream.
+        try {
+            $queueRows = Get-PrintJob -PrinterName $PrinterName -ErrorAction SilentlyContinue
+            if ($queueRows) {
+                $queueRows | Format-List * | Out-File -FilePath $printQueueLog -Encoding utf8
+            } else {
+                "(no jobs in spooler queue for $PrinterName at $(Get-Date -Format o))" |
+                    Out-File -FilePath $printQueueLog -Encoding utf8
+            }
+        } catch {
+            "Get-PrintJob threw: $($_.Exception.Message)" |
+                Out-File -FilePath $printQueueLog -Encoding utf8
+        }
     } catch {
         "EXCEPTION $($_ | Out-String)" | Out-File -FilePath $printLog -Append -Encoding utf8
         Add-Summary "§5 .NET PrintDocument" "FAIL" "log: 05_print.log"
@@ -398,12 +453,80 @@ if (-not $printOk) {
         $newJob | ConvertTo-Json -Depth 6 |
             Out-File -FilePath (Join-Path $ReportDir "06_new_job.json") -Encoding utf8
         Add-Summary "§6 verify new job" "OK" "id=$($newJob.id) status=completed"
-    } elseif ($newJob) {
-        Add-Summary "§6 verify new job" "FAIL" "id=$($newJob.id) status=$($newJob.status) (expected completed)"
-    } elseif ($sawNew) {
-        Add-Summary "§6 verify new job" "FAIL" "saw id=$($sawNew.id) but did not reach terminal status within ${PrintTimeoutSec}s"
     } else {
-        Add-Summary "§6 verify new job" "FAIL" "no new job appeared within ${PrintTimeoutSec}s"
+        # Anything other than a clean completed job means the link was broken.
+        # Snapshot every node along the chain so the next investigation
+        # doesn't need a second run to figure out where it broke.
+        $fired = Test-Path $printPageFiredFile
+        $diagDir = Join-Path $ReportDir "06_diag"
+        New-Item -ItemType Directory -Force -Path $diagDir | Out-Null
+
+        try {
+            Get-PrintJob -PrinterName $PrinterName -ErrorAction SilentlyContinue |
+                Format-List * | Out-File -FilePath (Join-Path $diagDir "print_queue.log") -Encoding utf8
+        } catch {
+            "Get-PrintJob: $($_.Exception.Message)" |
+                Out-File -FilePath (Join-Path $diagDir "print_queue.log") -Encoding utf8
+        }
+
+        try {
+            $filterDir = Join-Path $env:ProgramData "PrintDog\filter"
+            if (Test-Path $filterDir) {
+                $latest = Get-ChildItem $filterDir -Filter "filter-*" -ErrorAction SilentlyContinue |
+                    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                if ($latest) {
+                    Copy-Item $latest.FullName (Join-Path $diagDir "filter_log_tail.log")
+                    Get-Content $latest.FullName -Tail 200 |
+                        Out-File -FilePath (Join-Path $diagDir "filter_log_tail200.log") -Encoding utf8
+                } else {
+                    "(no filter-* logs under $filterDir — filter DLL never loaded)" |
+                        Out-File -FilePath (Join-Path $diagDir "filter_log_tail.log") -Encoding utf8
+                }
+            } else {
+                "($filterDir does not exist)" |
+                    Out-File -FilePath (Join-Path $diagDir "filter_log_tail.log") -Encoding utf8
+            }
+        } catch {
+            "filter log dump threw: $($_.Exception.Message)" |
+                Out-File -FilePath (Join-Path $diagDir "filter_log_tail.log") -Encoding utf8
+        }
+
+        try {
+            $daemonLog = Join-Path $InstallDir "logs\printdog.log"
+            if (Test-Path $daemonLog) {
+                Get-Content $daemonLog -Tail 200 |
+                    Out-File -FilePath (Join-Path $diagDir "daemon_log_tail200.log") -Encoding utf8
+            } else {
+                "($daemonLog missing)" |
+                    Out-File -FilePath (Join-Path $diagDir "daemon_log_tail200.log") -Encoding utf8
+            }
+        } catch {
+            "daemon log dump threw: $($_.Exception.Message)" |
+                Out-File -FilePath (Join-Path $diagDir "daemon_log_tail200.log") -Encoding utf8
+        }
+
+        try {
+            Get-WinEvent -ProviderName "Microsoft-Windows-PrintService" -MaxEvents 50 -ErrorAction SilentlyContinue |
+                Format-List TimeCreated, Id, LevelDisplayName, Message |
+                Out-File -FilePath (Join-Path $diagDir "printservice_events.log") -Encoding utf8
+        } catch {
+            "Get-WinEvent PrintService: $($_.Exception.Message)" |
+                Out-File -FilePath (Join-Path $diagDir "printservice_events.log") -Encoding utf8
+        }
+
+        $hint = if (-not $fired) {
+            "PrintPage NEVER fired — empty job; .NET delegate didn't run"
+        } else {
+            "PrintPage fired but daemon saw nothing — break is between spooler and pipe; see 06_diag/"
+        }
+
+        if ($newJob) {
+            Add-Summary "§6 verify new job" "FAIL" "id=$($newJob.id) status=$($newJob.status) (expected completed). $hint"
+        } elseif ($sawNew) {
+            Add-Summary "§6 verify new job" "FAIL" "saw id=$($sawNew.id) but did not reach terminal status within ${PrintTimeoutSec}s. $hint"
+        } else {
+            Add-Summary "§6 verify new job" "FAIL" "no new job appeared within ${PrintTimeoutSec}s. $hint"
+        }
     }
 }
 
