@@ -470,19 +470,39 @@ if (-not $printOk) {
         }
 
         try {
+            # tracing-appender's DAILY rotation appends `.YYYY-MM-DD` to the
+            # prefix (e.g. `filter.2026-05-16`), so an earlier "filter-*" glob
+            # silently missed them. Look at every file in the directory and
+            # pick the most recently modified one; if none match the prefix,
+            # we still record what *is* there so the report doesn't lie about
+            # the filter being silent when it might just be a glob mismatch.
             $filterDir = Join-Path $env:ProgramData "PrintDog\filter"
+            $listingPath = Join-Path $diagDir "filter_log_dir_listing.log"
             if (Test-Path $filterDir) {
-                $latest = Get-ChildItem $filterDir -Filter "filter-*" -ErrorAction SilentlyContinue |
-                    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                $entries = Get-ChildItem $filterDir -Force -ErrorAction SilentlyContinue
+                if ($entries) {
+                    $entries | Format-Table FullName, Length, LastWriteTime -AutoSize |
+                        Out-File -FilePath $listingPath -Encoding utf8
+                } else {
+                    "(directory exists but is empty)" |
+                        Out-File -FilePath $listingPath -Encoding utf8
+                }
+
+                $latest = $entries |
+                    Where-Object { $_.PSIsContainer -eq $false } |
+                    Sort-Object LastWriteTime -Descending |
+                    Select-Object -First 1
                 if ($latest) {
-                    Copy-Item $latest.FullName (Join-Path $diagDir "filter_log_tail.log")
-                    Get-Content $latest.FullName -Tail 200 |
+                    Copy-Item $latest.FullName (Join-Path $diagDir "filter_log_tail.log") -ErrorAction SilentlyContinue
+                    Get-Content $latest.FullName -Tail 200 -ErrorAction SilentlyContinue |
                         Out-File -FilePath (Join-Path $diagDir "filter_log_tail200.log") -Encoding utf8
                 } else {
-                    "(no filter-* logs under $filterDir — filter DLL never loaded)" |
+                    "(no log files under $filterDir — see filter_log_dir_listing.log)" |
                         Out-File -FilePath (Join-Path $diagDir "filter_log_tail.log") -Encoding utf8
                 }
             } else {
+                "($filterDir does not exist — tracing_init never reached the file-sink branch)" |
+                    Out-File -FilePath $listingPath -Encoding utf8
                 "($filterDir does not exist)" |
                     Out-File -FilePath (Join-Path $diagDir "filter_log_tail.log") -Encoding utf8
             }
