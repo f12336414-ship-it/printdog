@@ -96,7 +96,7 @@ shutdown /r /t 0
 **日切文件日志**：
 
 ```
-%ProgramData%\PrintDog\filter\filter-YYYY-MM-DD
+%ProgramData%\PrintDog\filter\filter.YYYY-MM-DD
 ```
 
 由 `driver/filter/src/core/tracing_init.rs` 写入；filter DLL 被 spooler 每次
@@ -227,6 +227,46 @@ strict ACL 默认不放普通用户读，doctor #4 在这条路径上把 5 当�
 
 ---
 
+## 9.5 spool 队列卡 Error/Retained 挡住新 job（P3-6 首跑踩过）
+
+**指纹三件套**（同时出现就是这个）：
+
+1. `Get-PrintJob -PrinterName "PrintDog V4"` 看到 Position 1 一条 `JobStatus = Error, Printing, Retained`
+2. filter 日志（`%ProgramData%\PrintDog\filter\filter.YYYY-MM-DD`）只有
+   ```
+   DllGetClassObject
+   ClassFactory::CreateInstance
+   ```
+   两行就断了，没有 `InitializeFilter received pipeline interfaces`
+3. daemon 日志反复出现 `pipe connection failed ... frame: io error: early eof, duration_ms=0`
+
+**原因**：v4 filter 给 daemon 写完 wire 帧（业务侧 job 已落库），但**没有**给 spooler
+回 `IPrintWriteStream` 输出。spooler 视角这个 spool 文件没产出 → 进 Error/Retained →
+每隔十几分钟 retry。retry 会加载 filter DLL 走到 `CreateInstance`，但因为没有
+attach 输入流，spooler 不会调 `InitializeFilter`，filter 自己看不到出错就静默退出。
+新提交的测试 job 在队列里排 Position 2 永远轮不到。
+
+**排错动作**：
+
+```powershell
+# 软清：常规 Remove-PrintJob 能清掉的就清掉
+Get-PrintJob -PrinterName "PrintDog V4" | Remove-PrintJob
+
+# 软清清不掉 Error/Retained → 硬复位（影响所有打印机）
+Stop-Service Spooler -Force
+Remove-Item C:\Windows\System32\spool\PRINTERS\*.shd, C:\Windows\System32\spool\PRINTERS\*.spl -Force
+Start-Service Spooler
+```
+
+**预防**：`scripts\v4_full_e2e.ps1` 默认在 §0.5 自动做这件事；要保留卡住 job 手动
+诊断时加 `-KeepStaleQueue`。
+
+P3 后续阶段把 filter 改成显式 `RequestWriter` + 写空 `IPrintWriteStream` + `Close`，
+spooler 收到才会把 spool 文件标 completed → 不再产生 Error/Retained 残留。这条
+issue 修掉后本节就只剩"勘探"价值。
+
+---
+
 ## 10. 一键复位（最后手段）
 
 按破坏性从弱到强：
@@ -266,7 +306,7 @@ pnputil /enum-drivers | findstr /i printdog
 
 # 日志
 Get-Content C:\printdog\logs\printdog.log -Tail 200
-Get-Content "$env:ProgramData\PrintDog\filter\filter-$(Get-Date -Format yyyy-MM-dd)" -Tail 200
+Get-Content "$env:ProgramData\PrintDog\filter\filter.$(Get-Date -Format yyyy-MM-dd)" -Tail 200
 
 # job 数据
 C:\printdog\printdog.exe --config C:\printdog\printdog.toml jobs --limit 20

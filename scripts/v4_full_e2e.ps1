@@ -11,6 +11,9 @@ P3-6 v4 真机全功能 e2e（install → 真打印 → 落库校验 → 可选 
 体例与 p1e4 / p2_2_verify 一致：
 
   §0 prerequisites         admin / rustc / pdfium.dll / testsigning
+  §0.5 purge stale queue   Remove-PrintJob + spooler bounce if Error/Retained remains
+                          （default ON, -KeepStaleQueue to opt out；上一次跑残留的
+                          Error/Retained 会卡在 Position 1，挡住后续测试 job）
   §1 sanity (optional)     cargo fmt / cargo test --workspace / cargo build --release
                           （-SkipSanity 全跳；CI 不在这里跑 cargo，预期手动确认过）
   §2 install               scripts\v4_dev_install.ps1 -SkipBuild -ForceConfig
@@ -55,6 +58,12 @@ daemon health/jobs endpoint base；默认 http://127.0.0.1:631。
 .PARAMETER CleanupAfter
 §7 跑 v4_dev_uninstall.ps1 -PurgeInstallDir。默认不跑（保留 v4 给 dogfood）。
 
+.PARAMETER KeepStaleQueue
+跳过 §0.5 stale queue 清理。默认会清是因为上一次跑残留的 Error/Retained job 会卡
+在 Position 1 让 spooler 永远在那个 retry 循环里出不来，新提交的 e2e probe 就被
+queue 在 Position 2 永远跑不到 — 现象是 filter 只打到 ClassFactory::CreateInstance
+就再无后续 log。需要保留卡住的 job 手动验证时再加这个开关。
+
 .EXAMPLE
 # 首装首测全流程
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v4_full_e2e.ps1
@@ -72,7 +81,8 @@ param(
     [switch]$SkipSanity,
     [switch]$SkipInstall,
     [switch]$SkipBuildInInstall = $true,
-    [switch]$CleanupAfter
+    [switch]$CleanupAfter,
+    [switch]$KeepStaleQueue
 )
 
 $ErrorActionPreference = "Stop"
@@ -181,6 +191,148 @@ $prereqNote = if ($script:IsAdmin) {
     "non-admin; §2 install will be skipped; doctor will skip 2 checks"
 }
 Add-Summary "§0 prerequisites" $prereqStatus $prereqNote
+
+# -----------------------------------------------------------------------
+# §0.5 purge stale queue
+#
+# Why this exists: P3-6 first real-machine run got blocked because a
+# successful job from a prior session left a spool entry in
+# `Error, Printing, Retained` at queue position 1. The v4 filter wrote a
+# valid frame to the daemon (job landed in SQLite), but it never wrote the
+# spooler-facing IPrintWriteStream output that the v4 pipeline expects,
+# so the spooler kept the spool file Retained and tried to retry it forever.
+# Every retry loaded the DLL, called ClassFactory::CreateInstance, then
+# the spooler aborted the retry before InitializeFilter (no input stream
+# attached to a stale retained job). Any newly-submitted test print queued
+# behind it and never ran. Symptom: filter log only shows
+#   DllGetClassObject
+#   ClassFactory::CreateInstance
+# with nothing after, and the daemon sees no new frame.
+#
+# Fix: before every run, drop any pre-existing jobs on $PrinterName. Try
+# the polite Remove-PrintJob first; if Error/Retained entries survive that,
+# bounce the spooler service and delete %WINDIR%\System32\spool\PRINTERS\*
+# (only safe on a dev box — that path is global to all printers).
+# -----------------------------------------------------------------------
+if ($KeepStaleQueue) {
+    Add-Summary "§0.5 purge stale queue" "SKIP" "user passed -KeepStaleQueue"
+} elseif (-not $script:IsAdmin) {
+    Add-Summary "§0.5 purge stale queue" "SKIP" "no admin (Remove-PrintJob + spooler bounce need admin)"
+} else {
+    Write-Step "§0.5 purge stale queue"
+    $purgeLog = Join-Path $ReportDir "00_5_queue_purge.log"
+    "START $(Get-Date -Format o) printer=$PrinterName" | Out-File -FilePath $purgeLog -Encoding utf8
+
+    function Get-V4QueueRows {
+        try {
+            $rows = Get-PrintJob -PrinterName $PrinterName -ErrorAction SilentlyContinue
+            return @($rows)
+        } catch {
+            return @()
+        }
+    }
+
+    $before = Get-V4QueueRows
+    "before_count=$($before.Count)" | Out-File -FilePath $purgeLog -Append -Encoding utf8
+    if ($before.Count -gt 0) {
+        $before | Format-List Id, JobStatus, DocumentName, SubmittedTime, Size |
+            Out-File -FilePath $purgeLog -Append -Encoding utf8
+    }
+
+    $purgedSoft = $false
+    $purgedHard = $false
+
+    if ($before.Count -gt 0) {
+        # Soft purge: Remove-PrintJob per row. This works for Normal /
+        # Spooling but routinely fails for Error/Retained (spooler refuses
+        # to drop a retained job that's still in retry). Swallow errors so
+        # the loop runs to completion.
+        foreach ($row in $before) {
+            try {
+                Remove-PrintJob -PrinterName $PrinterName -ID $row.Id -ErrorAction Stop
+                "remove_print_job id=$($row.Id) ok" | Out-File -FilePath $purgeLog -Append -Encoding utf8
+            } catch {
+                "remove_print_job id=$($row.Id) failed: $($_.Exception.Message)" |
+                    Out-File -FilePath $purgeLog -Append -Encoding utf8
+            }
+        }
+        Start-Sleep -Seconds 3
+
+        $afterSoft = Get-V4QueueRows
+        "after_soft_count=$($afterSoft.Count)" | Out-File -FilePath $purgeLog -Append -Encoding utf8
+        if ($afterSoft.Count -gt 0) {
+            $afterSoft | Format-List Id, JobStatus, DocumentName, SubmittedTime, Size |
+                Out-File -FilePath $purgeLog -Append -Encoding utf8
+        }
+        $purgedSoft = ($afterSoft.Count -eq 0)
+
+        if (-not $purgedSoft) {
+            # Hard reset: bounce spooler and wipe the global queue dir.
+            # Affects every printer on this box. Acceptable on a dev VM but
+            # callers can opt out via -KeepStaleQueue.
+            "hard_reset starting (Stop-Service Spooler -Force; wipe PRINTERS\*.shd/*.spl; Start-Service Spooler)" |
+                Out-File -FilePath $purgeLog -Append -Encoding utf8
+            try {
+                Stop-Service Spooler -Force -ErrorAction Stop
+                # Wait for full stop so the file handles release.
+                $deadline = (Get-Date).AddSeconds(15)
+                while ((Get-Date) -lt $deadline) {
+                    $svc = Get-Service Spooler
+                    if ($svc.Status -eq "Stopped") { break }
+                    Start-Sleep -Milliseconds 250
+                }
+
+                $spoolDir = Join-Path $env:WINDIR "System32\spool\PRINTERS"
+                if (Test-Path $spoolDir) {
+                    Get-ChildItem $spoolDir -Include *.shd, *.spl -Force -ErrorAction SilentlyContinue |
+                        ForEach-Object {
+                            try {
+                                Remove-Item $_.FullName -Force -ErrorAction Stop
+                                "wiped $($_.FullName)" | Out-File -FilePath $purgeLog -Append -Encoding utf8
+                            } catch {
+                                "wipe failed $($_.FullName): $($_.Exception.Message)" |
+                                    Out-File -FilePath $purgeLog -Append -Encoding utf8
+                            }
+                        }
+                }
+
+                Start-Service Spooler
+                # Wait for spooler to start serving and for filter pipeline
+                # service dependencies to come back.
+                $deadline = (Get-Date).AddSeconds(15)
+                while ((Get-Date) -lt $deadline) {
+                    $svc = Get-Service Spooler
+                    if ($svc.Status -eq "Running") { break }
+                    Start-Sleep -Milliseconds 250
+                }
+                Start-Sleep -Seconds 2
+
+                $afterHard = Get-V4QueueRows
+                "after_hard_count=$($afterHard.Count)" | Out-File -FilePath $purgeLog -Append -Encoding utf8
+                if ($afterHard.Count -gt 0) {
+                    $afterHard | Format-List Id, JobStatus, DocumentName, SubmittedTime, Size |
+                        Out-File -FilePath $purgeLog -Append -Encoding utf8
+                }
+                $purgedHard = ($afterHard.Count -eq 0)
+            } catch {
+                "hard_reset exception: $($_ | Out-String)" |
+                    Out-File -FilePath $purgeLog -Append -Encoding utf8
+            }
+        }
+    }
+
+    "END   $(Get-Date -Format o)" | Out-File -FilePath $purgeLog -Append -Encoding utf8
+
+    if ($before.Count -eq 0) {
+        Add-Summary "§0.5 purge stale queue" "OK" "queue empty; nothing to purge"
+    } elseif ($purgedSoft) {
+        Add-Summary "§0.5 purge stale queue" "OK" "$($before.Count) job(s) removed via Remove-PrintJob"
+    } elseif ($purgedHard) {
+        Add-Summary "§0.5 purge stale queue" "OK" "$($before.Count) job(s) removed (required spooler bounce)"
+    } else {
+        Add-Summary "§0.5 purge stale queue" "FAIL" "could not drain queue; see 00_5_queue_purge.log"
+    }
+}
 
 # -----------------------------------------------------------------------
 # §1 sanity (optional)
