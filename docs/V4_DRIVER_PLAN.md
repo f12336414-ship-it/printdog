@@ -348,7 +348,7 @@ P1 完成后，**只换 `pdf::stub` 这一处**，把 PassthroughXpsWriter 换�
 | P3-2 | CLI `printdog driver install/uninstall/status`（包装脚本）| 改 | ✅ 已完成（2026-05-02） |
 | P3-3 | 用 Windows Task Scheduler 把 daemon 注册成开机自启 | 改 | ✅ 完成（2026-05-16，含 BootTrigger 真机重启验证：boot+22s 自起，无登录会话 /health=ok） |
 | P3-5 | 健康检查 `printdog driver doctor` | 新增 | ✅ 已完成（10 项） |
-| P3-6 | 完整 e2e 用例（v4 路径全功能）跟现有 e2e.ps1 整合 | 改 | ⏳ 代码完成（2026-05-16，scripts/v4_full_e2e.ps1）；待真机首跑验证 |
+| P3-6 | 完整 e2e 用例（v4 路径全功能）跟现有 e2e.ps1 整合 | 改 | ✅ 完成（2026-05-19，scripts/v4_full_e2e.ps1 -SkipSanity -SkipInstall：§0-§6 全绿，§6 新 job `job_c120156057af4ea8969cc90843bb1c89` status=completed） |
 | P3-7 | 个人 dogfood：装在自己主力机用 1–2 周，记录碰到的真实问题 | 测试 | ⏳ 待办 |
 | P3-8 | 给自己用的 troubleshooting 备忘（卡住时怎么排错）| 新增 | ✅ 完成（2026-05-16，docs/V4_TROUBLESHOOTING.md，11 节） |
 | P3-9 | PrintTicket 真值提取（filter 现在用 default()，影响纸张/份数/方向） | 改 | ✅ paper + orientation 真机绿；copies = v4 by-design deferred（详见 §5.3 2026-05-08 进度） |
@@ -395,6 +395,7 @@ P1 完成后，**只换 `pdf::stub` 这一处**，把 PassthroughXpsWriter 换�
 2026-05-16 | P3-6 | scripts/v4_full_e2e.ps1：admin-only 真机 e2e（§0 prereq / §1 sanity / §2 v4_dev_install / §3 driver doctor / §4 baseline jobs / §5 .NET PrintDocument 直打 PrintDog V4 / §6 轮询 /jobs 等新 job 进 completed / §7 可选 v4_dev_uninstall -PurgeInstallDir / §8 报告归档 target/p3_6-report-YYYY-MM-DD/）；用 .NET PrintDocument（不动默认打印机）触发 spooler→PrintFilterPipelineSvc→真 filter DLL→pipe→daemon 全链路；marker 字符串落到 PDF 内便于事后反查；体例与 p1e4/p2_2_verify 一致；通过 [Parser]::ParseFile 语法检查。scripts/e2e.ps1 v4 段加注释指向 v4_full_e2e.ps1（admin 风险大，主流程默认不调） | ✅ |
 2026-05-16 | — | **P3-6 代码完成**；剩真机首跑（管理员 PowerShell 跑 scripts\v4_full_e2e.ps1，期望 §3 doctor 10 OK + §6 新 job completed） | ⏳
 2026-05-16 | P3-8 | docs/V4_TROUBLESHOOTING.md：11 节自用 cheatsheet — driver doctor 10 项判读表 / 链路图 / v4-friendly 配置 invariant / testsigning 修复 / filter 日志位置 + XPS dump + PDF backend 切换 env / scheduled task 排查 / pipe ACL 错误码表 / 打印卡住按链路逐节排 / PDF 内容不对（含历史 piecewise + ticket parser bug 记忆）/ 一键复位 4 档破坏性 / 常用命令速查 | ✅
+2026-05-19 | P3-6-real-1 | **P3-6 真机首跑闭环**。scripts/v4_full_e2e.ps1 加 §0.5 purge stale queue（Remove-PrintJob → fallback spooler bounce + 清 %WINDIR%\System32\spool\PRINTERS\*）+ -KeepStaleQueue 开关，应对 v4 filter 没写 IPrintWriteStream 导致的 Error,Retained 残留 spool 卡 Position 1（第一次跑踩到的坑：filter 日志只到 ClassFactory::CreateInstance，新 job 永远轮不到）。docs/V4_TROUBLESHOOTING.md 加 §9.5 fingerprint + 修 §5/§11 filter.YYYY-MM-DD 文件名（点不是横杠）。真机验证（admin PowerShell -SkipSanity -SkipInstall）：§0.5 OK (before_count=0 队列自然空)、§3 doctor 10/0/0、§4 baseline 14 jobs、§5 .NET PrintPage fired、§6 verify OK id=job_c120156057af4ea8969cc90843bb1c89 status=completed attempts=1 (created→completed=2ms)，target/p3_6-report-2026-05-19/。后续 task #7：driver/filter/src/com_filter.rs::run_filter_pipeline 增加 RequestWriter + 写空 IPrintWriteStream + Close，从根本上让 spooler 不再 Retain spool（§0.5 在那之前作 safety net 留着） | ✅
 ```
 
 ---
@@ -480,24 +481,17 @@ filter 跑 24h soak test，`vmmap` 抓 baseline + 1h + 24h 三个时点对比
 > 这一节给"瞄一眼就知道现在到哪了"用。
 
 ```text
-当前阶段： P0 / P1 / **P2 全部结案**；**P3-9 收尾**（paper + orientation 真机绿；copies by v4 design deferred）；**P3-3 完全结案**（含 2026-05-16 BootTrigger 真机重启验证：OS boot+22s 自起，无登录直查 /health=ok，doctor 10/10）。P3 自用 dogfood 主线只剩 P3-6（v4 e2e 整合）/ P3-7（dogfood 时间窗）/ P3-8（troubleshooting 备忘）。
-当前焦点： **P3-6 真机首跑验证**（仅剩真机首跑，代码就绪）；P3-8 已完成。P3-7 dogfood 是时间窗，不在 Codex 会话内能完成。
-最近一次更新： 2026-05-16（P3-6 落码完成 + P3-8 cheatsheet 完成；P3 主线代码侧只剩 P3-6 真机首跑）
+当前阶段： P0 / P1 / **P2 全部结案**；**P3-9 收尾**（paper + orientation 真机绿；copies by v4 design deferred）；**P3-3 完全结案**（含 2026-05-16 BootTrigger 真机重启验证：OS boot+22s 自起，无登录直查 /health=ok，doctor 10/10）；**P3-6 完全结案**（2026-05-19 真机首跑全绿：§3 doctor 10/0/0 + §6 新 job status=completed）；P3-8 troubleshooting 备忘完成。P3 自用 dogfood 主线只剩 P3-7（dogfood 时间窗）。
+当前焦点： **P3-7 dogfood 时间窗**（跑 1-2 周自用，新坑按 P3-8 模板回灌 docs/V4_TROUBLESHOOTING.md）。代码侧后续可选：让 filter 写 IPrintWriteStream 让 spooler 不再 Retain spool（在 §0.5 安全网兜底下，这是优化而非阻塞）。
+最近一次更新： 2026-05-19（P3-6 真机首跑全绿：scripts/v4_full_e2e.ps1 -SkipSanity -SkipInstall §0-§6 全绿，§6 新 job job_c120156057af4ea8969cc90843bb1c89 status=completed）
 下一步动作：
-  (a) **P3-6 真机首跑**（admin PowerShell）：
-      ```
-      powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v4_full_e2e.ps1 -SkipSanity
-      ```
-      期望：§3 doctor 10 OK / 0 FAIL；§6 新 job status=completed；报告落 target\p3_6-report-2026-05-16\。
-      回归复跑（驱动已装）：再加 -SkipInstall。
-      要清场：再加 -CleanupAfter（执行 v4_dev_uninstall -PurgeInstallDir）。
-  (b) **P3-8 troubleshooting 备忘**：给自己用的“卡住时怎么排错”单页 cheatsheet，列：
-      - `driver doctor` 10 项判读
-      - testsigning 被 Windows 安全更新冲掉的恢复（bcdedit + 重装）
-      - filter 日志位置 `%ProgramData%\PrintDog\filter\filter-YYYY-MM-DD`
-      - pipe 连接被拒（access denied / pipe not found）
-      - scheduled task 不 Run 的常见原因（电池策略 / 用户上下文 / TaskRun 路径漂移）
-  (c) P3-7 dogfood：跑 1-2 周自用，碰到的问题按 P3-8 模板回灌
+  (a) **P3-7 dogfood**：装好的 PrintDog V4 用于日常打印 1-2 周。每碰到一个新坑：
+      - 用 `scripts\v4_full_e2e.ps1 -SkipSanity -SkipInstall` 试跑看是否复现
+      - 抓 `06_diag/` 三件套：filter_log_tail200.log / daemon_log_tail200.log / print_queue.log
+      - 修完之后按 docs/V4_TROUBLESHOOTING.md 体例补一节
+  (b) **(可选) filter 写 IPrintWriteStream**：driver/filter/src/com_filter.rs::run_filter_pipeline
+      加 RequestWriter + 写空 IPrintWriteStream + Close。修完跑 §0.5 应每次 before_count=0
+      不再需要 spooler bounce 兜底。任务 #7 已挂。
 阻塞： 无
 项目范围（2026-05-07 调整）： 个人使用；P4（EV / WHQL / 公开 beta）+ P5 GA 已 deferred；
   装机永久走 dev cert + testsigning + scripts\v4_dev_install.ps1；主线终点 = P3 自用 dogfood 稳定

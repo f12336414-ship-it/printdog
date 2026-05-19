@@ -232,7 +232,7 @@ if ($KeepStaleQueue) {
         }
     }
 
-    $before = Get-V4QueueRows
+    $before = @(Get-V4QueueRows)
     "before_count=$($before.Count)" | Out-File -FilePath $purgeLog -Append -Encoding utf8
     if ($before.Count -gt 0) {
         $before | Format-List Id, JobStatus, DocumentName, SubmittedTime, Size |
@@ -258,7 +258,7 @@ if ($KeepStaleQueue) {
         }
         Start-Sleep -Seconds 3
 
-        $afterSoft = Get-V4QueueRows
+        $afterSoft = @(Get-V4QueueRows)
         "after_soft_count=$($afterSoft.Count)" | Out-File -FilePath $purgeLog -Append -Encoding utf8
         if ($afterSoft.Count -gt 0) {
             $afterSoft | Format-List Id, JobStatus, DocumentName, SubmittedTime, Size |
@@ -307,7 +307,7 @@ if ($KeepStaleQueue) {
                 }
                 Start-Sleep -Seconds 2
 
-                $afterHard = Get-V4QueueRows
+                $afterHard = @(Get-V4QueueRows)
                 "after_hard_count=$($afterHard.Count)" | Out-File -FilePath $purgeLog -Append -Encoding utf8
                 if ($afterHard.Count -gt 0) {
                     $afterHard | Format-List Id, JobStatus, DocumentName, SubmittedTime, Size |

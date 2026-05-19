@@ -1,6 +1,6 @@
 # PrintDog 项目交接文档
 
-更新时间：2026-05-16（P3-3 已完成，含 BootTrigger 真机重启验证：boot+22s 自起，无登录直查 /health=ok，doctor 10/10；下一步 P3-6 v4 路径 e2e 整合）
+更新时间：2026-05-19（P3-6 真机首跑闭环：scripts/v4_full_e2e.ps1 -SkipSanity -SkipInstall §0-§6 全绿，§6 新 job `job_c120156057af4ea8969cc90843bb1c89` status=completed；P3 主线代码侧只剩 P3-7 dogfood 时间窗）
 
 这份文档给下一次新会话使用。新会话开始时，先让 Codex 读取本文件，再读取 `docs/PERFORMANCE_LOGS.md`，即可接上当前进度。
 
@@ -504,12 +504,14 @@ C:\printdog\printdog.exe --config C:\printdog\printdog.toml jobs --limit 20
        **BootTrigger 重启验证通过**：OS boot=2026-05-16 00:36:33，daemon 启动=00:36:55（boot+22s），
        无登录会话直查 `/health` = `status=ok`，doctor scheduled task Status=Running；
        默认打印机已恢复回“导出为WPS PDF”
-      - **P3-6 v4 路径 e2e 整合 ✅ 代码完成（2026-05-16）**：新增 `scripts\v4_full_e2e.ps1`
-        （admin-only）：install → driver doctor=10 OK → .NET PrintDocument 真打印（不动默认打印机）→
-        轮询 `/jobs` 等新 job=completed → 可选 uninstall；体例与 p2_2_verify 一致；报告落
-        `target\p3_6-report-YYYY-MM-DD\P3_6_VERIFY_REPORT.md`。
-        `scripts\e2e.ps1` 主流程不调它（admin + 触碰真驱动状态，注释说明指向）。
-        **剩真机首跑**（详见 `V4_DRIVER_PLAN.md` §12(a)）
+      - **P3-6 v4 路径 e2e 整合 ✅ 完成（2026-05-19 真机首跑全绿）**：`scripts\v4_full_e2e.ps1`
+        （admin-only）：§0 prereq / §0.5 purge stale queue（Remove-PrintJob + 兜底 spooler bounce，
+        应对 v4 filter 没回 IPrintWriteStream 导致的 Error,Retained spool 残留卡 Position 1，详见
+        docs/V4_TROUBLESHOOTING.md §9.5）/ §1 sanity / §2 install / §3 driver doctor=10 OK / §4 baseline
+        / §5 .NET PrintDocument 真打印（不动默认打印机）/ §6 轮询 `/jobs` 等 completed / §7 可选 uninstall。
+        报告落 `target\p3_6-report-YYYY-MM-DD\P3_6_VERIFY_REPORT.md`。2026-05-19 真机首跑（admin
+        PowerShell -SkipSanity -SkipInstall）§0-§6 全绿，§6 新 job `job_c120156057af4ea8969cc90843bb1c89`
+        status=completed attempts=1 created→completed=2ms（target/p3_6-report-2026-05-19/）
       - **P3-8 自用 troubleshooting 备忘 ✅ 完成（2026-05-16）**：`docs/V4_TROUBLESHOOTING.md`
         11 节 cheatsheet：driver doctor 10 项判读 + 链路图 + 配置 invariant + testsigning 修复 +
         filter 日志 + XPS dump env + PDF backend 切换 + scheduled task 排查 + pipe ACL 错误码 +
