@@ -10,16 +10,17 @@
 $env:RUST_LOG = "printdog=info,tower_http=warn"
 ```
 
-安装包运行时日志通常在：
+服务运行时日志按天滚动写在（文件名带日期后缀）：
 
 ```text
-C:\printdog\logs\printdog.log
+C:\printdog\logs\printdog.log.<date>
 ```
 
-筛选性能日志：
+筛选性能日志（取最新一个日志文件）：
 
 ```powershell
-Get-Content C:\printdog\logs\printdog.log -Tail 500 |
+Get-Content (Get-ChildItem C:\printdog\logs\printdog.log* |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1) -Tail 500 |
   Select-String "perf "
 ```
 

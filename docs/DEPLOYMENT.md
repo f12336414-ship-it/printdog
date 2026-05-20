@@ -265,15 +265,33 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now printdog
 ```
 
-## Windows 服务建议
+## Windows 服务
 
-V1 没有内置 Windows Service 安装器。生产环境可使用 NSSM 或 Windows Task Scheduler 启动：
+printdog 内置 Windows 服务安装器，`printdog service` 子命令直接对接 Windows
+服务控制管理器（SCM），无需 NSSM 或计划任务：
 
 ```powershell
-.\printdog.exe serve --config .\printdog.toml
+printdog.exe service install --config C:\printdog\printdog.toml
+printdog.exe service start
+printdog.exe service status
+printdog.exe service restart
+printdog.exe service stop
+printdog.exe service uninstall
 ```
 
-请确保运行账号有以下权限：
+`service install` 注册的服务名为 `PrintDog`：开机自启（Automatic）、以
+LocalSystem 账户运行、依赖 Print Spooler、崩溃后自动重启。`install --config`
+写入的是配置文件的绝对路径，服务以 system32 为默认工作目录也能找到它。
+
+`packaging/windows/install.ps1` 和 `scripts/v4_dev_install.ps1` 两条安装脚本
+都会自动调用 `service install` + `service start`，无需手动执行上面的命令。
+
+配置不支持热加载：改完 `printdog.toml` 后，`printdog.exe service restart`
+干净停再起、重新读取配置即可生效。
+
+服务模式没有控制台，运行日志按天滚动写到 `<安装目录>\logs\printdog.log.<date>`。
+
+请确保运行账号（默认 LocalSystem）有以下权限：
 
 - 读取 `printdog.toml`
 - 读写 `data/`

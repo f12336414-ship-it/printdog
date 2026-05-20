@@ -7,14 +7,14 @@
 - PrintDog 会安装到 `C:\printdog`
 - Windows 会出现名为 `PrintDog` 的打印机
 - 打印机驱动使用 Windows 内置的 `Microsoft IPP Class Driver`
-- PrintDog 会以计划任务 `PrintDog` 开机自启
+- PrintDog 会以 Windows 服务 `PrintDog` 开机自启（依赖 Print Spooler，崩溃自动重启）
 - 默认使用 `dry-run` 模式，只接收、入库、保存打印流，不会转发到真实物理打印机
 
 ## 包内文件
 
 - `printdog.exe`：PrintDog 服务端和命令行工具。
-- `install.ps1`：一键安装脚本，包含权限提升、预检查、备份、回滚、计划任务、防火墙和虚拟打印机创建。
-- `uninstall.ps1`：卸载脚本，默认保留数据，可选择删除数据。
+- `install.ps1`：一键安装脚本，包含权限提升、预检查、备份、回滚、Windows 服务注册、防火墙和虚拟打印机创建。
+- `uninstall.ps1`：一键卸载脚本，默认彻底清理（含数据目录），可加 `-KeepData` 保留数据。
 - `print-test.ps1`：真实调用 Windows 打印系统发送测试页，并等待 PrintDog job 完成。
 - `default-printer-bench.ps1`：临时切换默认打印机到 PrintDog，批量测量 Windows 默认打印链路耗时，并输出 CSV。
 - `printdog.example.toml`：配置示例。
@@ -80,15 +80,16 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 - 检查并尽量启用 Windows Internet Printing Client。
 - 检查端口是否被占用。
 - 创建 `C:\printdog` 目录结构。
-- 备份旧的 `printdog.exe`、`printdog.toml`、`run-printdog.ps1`。
+- 备份旧的 `printdog.exe`、`printdog.toml`。
 - 复制新的 `printdog.exe`。
 - 生成或保留配置文件。
 - 前台启动一次 PrintDog 做健康自检，提前发现配置错误、运行库缺失、权限问题或端口问题。
-- 注册计划任务 `PrintDog`。
+- 注册并启动 Windows 服务 `PrintDog`（开机自启，依赖 Print Spooler）。
+- 如检测到旧版部署遗留的 `PrintDog` 计划任务，自动迁移并删除它。
 - 添加 Windows 防火墙入站规则。
-- 启动 PrintDog 并检查 `/health`。
+- 检查服务 `/health`。
 - 添加 Windows IPP 虚拟打印机，并对旧系统自动尝试多种兼容添加方式。
-- 失败时尽量回滚已创建的任务、打印机、防火墙规则和文件。
+- 失败时尽量回滚已创建的服务、打印机、防火墙规则和文件。
 
 安装日志会写到安装包目录下：
 
@@ -96,10 +97,10 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 logs/install-*.log
 ```
 
-PrintDog 运行日志会写到：
+PrintDog 服务运行日志按天滚动写到（文件名带日期后缀）：
 
 ```text
-C:\printdog\logs\printdog.log
+C:\printdog\logs\printdog.log.<date>
 ```
 
 ## 打印测试
@@ -161,13 +162,19 @@ allowed_roots = ["C:/printdog/inbox"]
 
 PrintDog 会拒绝读取白名单目录之外的路径。
 
-## 查看任务和日志
+## 查看服务和日志
 
-查看计划任务：
+查看 Windows 服务：
 
 ```powershell
-Get-ScheduledTask -TaskName "PrintDog"
-Get-ScheduledTaskInfo -TaskName "PrintDog"
+Get-Service -Name "PrintDog"
+C:\printdog\printdog.exe service status
+```
+
+改完 `printdog.toml` 后，重启服务即可让新配置生效（不支持热加载）：
+
+```powershell
+C:\printdog\printdog.exe service restart
 ```
 
 查看服务健康状态：
@@ -176,10 +183,11 @@ Get-ScheduledTaskInfo -TaskName "PrintDog"
 Invoke-RestMethod http://127.0.0.1:631/health
 ```
 
-查看最近日志：
+查看最近日志（文件按天滚动，取最新一个）：
 
 ```powershell
-Get-Content C:\printdog\logs\printdog.log -Tail 100
+Get-Content (Get-ChildItem C:\printdog\logs\printdog.log* |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1) -Tail 100
 ```
 
 查看最近任务：
@@ -190,25 +198,28 @@ C:\printdog\printdog.exe --config C:\printdog\printdog.toml jobs --limit 5
 
 ## 卸载
 
-卸载但保留数据和配置：
+一键彻底卸载（默认删除 `C:\printdog` 下的所有数据）：
 
 ```powershell
 .\uninstall.ps1
 ```
 
-彻底卸载，并删除 `C:\printdog`：
+卸载但保留数据和配置：
 
 ```powershell
-.\uninstall.ps1 -RemoveData
+.\uninstall.ps1 -KeepData
 ```
 
 卸载脚本默认会：
 
-- 停止并删除计划任务。
+- 停止并删除 Windows 服务 `PrintDog`。
+- 删除旧版部署遗留的 `PrintDog` 计划任务（若存在）。
 - 停止当前安装目录下的 `printdog.exe` 进程。
 - 删除 Windows 打印机。
 - 删除 PrintDog 防火墙规则。
-- 默认保留 `C:\printdog` 下的数据、配置和日志。
+- 删除 `PRINTDOG_CONFIG` 机器环境变量。
+- 删除 `C:\printdog` 和 `%ProgramData%\printdog`（含数据库、抓包文件、日志、配置）。
+  加 `-KeepData` 可保留这两个目录。
 
 ## 常见问题
 
@@ -231,7 +242,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -KeepServiceOnPrinterFail
 ```powershell
 Invoke-RestMethod http://127.0.0.1:631/health
 Get-NetTCPConnection -LocalPort 631
-Get-Content C:\printdog\logs\printdog.log -Tail 100
+Get-Content (Get-ChildItem C:\printdog\logs\printdog.log* |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1) -Tail 100
 ```
 
 常见原因：
@@ -258,10 +270,10 @@ Windows 会缓存 WSD/IPP 设备身份。测试环境频繁重装时可以：
 
 ```text
 logs/install-*.log
-C:\printdog\logs\printdog.log
+C:\printdog\logs\printdog.log.<date>
 ```
 
-如果失败点在 `Starting PrintDog` 或 `Verifying PrintDog startup`，新版脚本会在日志里输出任务状态、进程、端口监听和 stdout/stderr。常见原因：
+如果失败点在 `Starting PrintDog` 或 `Verifying PrintDog startup`，新版脚本会在日志里输出服务状态、进程、端口监听和 stdout/stderr。常见原因：
 
 - 旧的 `C:\printdog\printdog.toml` 被保留，但里面的路径、端口或配置已经不适合当前机器。
 - 631 端口被系统组件或安全软件占用，但没有被常规端口检测识别出来。

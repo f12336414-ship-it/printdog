@@ -22,7 +22,8 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
-$TaskName = "PrintDog"
+$ServiceName = "PrintDog"
+$LegacyTaskName = "PrintDog"
 $FirewallRulePrefix = "PrintDog IPP"
 $UriPath = "/ipp/printdog"
 $ScriptPath = $MyInvocation.MyCommand.Path
@@ -33,20 +34,18 @@ $PortWasSpecified = $MyInvocation.BoundParameters.ContainsKey("Port")
 $PrinterNameWasSpecified = $MyInvocation.BoundParameters.ContainsKey("PrinterName")
 
 $State = [ordered]@{
-    CreatedTask = $false
-    ReplacedTask = $false
-    ExistingTaskXml = $null
-    StartedTask = $false
-    StoppedExistingTask = $false
+    CreatedService = $false
+    StartedService = $false
+    StoppedExistingService = $false
+    LegacyTaskXml = $null
+    RemovedLegacyTask = $false
     CreatedFirewallRuleNames = New-Object System.Collections.Generic.List[string]
     CreatedPrinterPortNames = New-Object System.Collections.Generic.List[string]
     AddedPrinter = $false
     RemovedExistingPrinter = $false
     ExeBackup = $null
     ConfigBackup = $null
-    RunnerBackup = $null
     CreatedConfig = $false
-    CreatedRunner = $false
 }
 
 function Test-IsAdmin {
@@ -145,10 +144,6 @@ function Write-Utf8NoBomFile([string]$Path, [string]$Content) {
     [System.IO.File]::WriteAllText($Path, $Content, $encoding)
 }
 
-function Write-Utf16File([string]$Path, [string]$Content) {
-    [System.IO.File]::WriteAllText($Path, $Content, [System.Text.Encoding]::Unicode)
-}
-
 function Test-CommandExists([string]$Name) {
     return $null -ne (Get-Command $Name -ErrorAction SilentlyContinue)
 }
@@ -226,38 +221,43 @@ function Get-PrintDogProcessDetails {
     }) -join "`n"
 }
 
-function Get-PrintDogTaskDetails {
-    $schtasksOutput = & schtasks.exe /Query /TN $TaskName /V /FO LIST 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0) {
-        $schtasksOutput = "Scheduled task '$TaskName' was not found by schtasks.exe."
+function Get-PrintDogServiceDetails {
+    try {
+        $svc = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction Stop
+    } catch {
+        $svc = $null
     }
-
-    if (Test-CommandExists "Get-ScheduledTask") {
-        $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-        if (-not $task) {
-            return $schtasksOutput
-        }
-        $info = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction SilentlyContinue
-        if ($info) {
-            return "Task state=$($task.State) last_result=$($info.LastTaskResult) last_run=$($info.LastRunTime) next_run=$($info.NextRunTime)`n`nschtasks:`n$schTasksOutput"
-        }
-        return "Task state=$($task.State)`n`nschtasks:`n$schTasksOutput"
+    if (-not $svc) {
+        return "Windows service '$ServiceName' is not installed."
     }
+    return "Service state=$($svc.State) start_mode=$($svc.StartMode) exit_code=$($svc.ExitCode) pid=$($svc.ProcessId)`nbinPath=$($svc.PathName)"
+}
 
-    return $schtasksOutput
+function Get-LatestServiceLog {
+    # The service logs through tracing-appender's daily roller, so the file on
+    # disk is printdog.log.<date>, not a fixed printdog.log.
+    $logDir = Join-Path $InstallDir "logs"
+    if (-not (Test-Path $logDir)) {
+        return $null
+    }
+    return Get-ChildItem -Path $logDir -Filter "printdog.log*" -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1 -ExpandProperty FullName
 }
 
 function Get-StartupDiagnostics {
-    $logPath = Join-Path $InstallDir "logs\printdog.log"
-    $runnerPath = Join-Path $InstallDir "run-printdog.ps1"
+    $logPath = Get-LatestServiceLog
     $configPath = Join-Path $InstallDir "printdog.toml"
     $out = New-Object System.Collections.Generic.List[string]
-    $out.Add("Task:`n$(Get-PrintDogTaskDetails)") | Out-Null
+    $out.Add("Service:`n$(Get-PrintDogServiceDetails)") | Out-Null
     $out.Add("Processes:`n$(Get-PrintDogProcessDetails)") | Out-Null
     $out.Add("Port $Port listeners:`n$(Get-PortListenerDetails $Port)") | Out-Null
-    $out.Add("Runner: $runnerPath exists=$(Test-Path $runnerPath)") | Out-Null
     $out.Add("Config: $configPath exists=$(Test-Path $configPath)") | Out-Null
-    $out.Add("Recent printdog.log:`n$(Get-RecentFileText $logPath 120)") | Out-Null
+    if ($logPath) {
+        $out.Add("Recent printdog.log:`n$(Get-RecentFileText $logPath 120)") | Out-Null
+    } else {
+        $out.Add("Recent printdog.log:`n<no printdog.log* under $(Join-Path $InstallDir 'logs')>") | Out-Null
+    }
     return $out -join "`n`n"
 }
 
@@ -384,7 +384,7 @@ function Assert-Preflight {
         throw "InstallDir is too short or unsafe: $InstallDir"
     }
 
-    foreach ($commandName in @("powershell.exe", "schtasks.exe", "rundll32.exe")) {
+    foreach ($commandName in @("powershell.exe", "rundll32.exe", "sc.exe")) {
         if (-not (Get-Command $commandName -ErrorAction SilentlyContinue)) {
             throw "Required Windows command is missing: $commandName"
         }
@@ -397,9 +397,6 @@ function Assert-Preflight {
     }
     if (-not (Test-CommandExists "Remove-Printer")) {
         Write-Info "Remove-Printer is not available; installer will use printui.dll printer removal fallback."
-    }
-    if (-not (Test-CommandExists "Get-ScheduledTask")) {
-        Write-Info "ScheduledTasks PowerShell module is not available; installer will use schtasks.exe fallback."
     }
     if ((-not $SkipFirewall) -and (-not (Test-CommandExists "New-NetFirewallRule"))) {
         Write-Info "NetSecurity PowerShell module is not available; installer will use netsh firewall fallback."
@@ -427,62 +424,72 @@ function Assert-Preflight {
     Write-Info "Preflight passed."
 }
 
-function Test-PrintDogTaskExists {
-    if (Test-CommandExists "Get-ScheduledTask") {
-        return $null -ne (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)
-    }
+function Get-PrintDogService {
+    return Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+}
 
-    & schtasks.exe /Query /TN $TaskName > $null 2>&1
+# --- Legacy scheduled task (pre-service deployments) --------------------
+# Older installs ran printdog.exe from a "PrintDog" scheduled task. The
+# installer migrates those to a Windows service: the task is exported (so a
+# failed install can restore it) and then removed so the two don't both
+# launch printdog.exe at boot and fight over the port.
+
+function Test-LegacyTaskExists {
+    if (Test-CommandExists "Get-ScheduledTask") {
+        return $null -ne (Get-ScheduledTask -TaskName $LegacyTaskName -ErrorAction SilentlyContinue)
+    }
+    & schtasks.exe /Query /TN $LegacyTaskName > $null 2>&1
     return $LASTEXITCODE -eq 0
 }
 
-function Stop-PrintDogTask {
-    & schtasks.exe /End /TN $TaskName > $null 2>&1
-    if (Test-CommandExists "Stop-ScheduledTask") {
-        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    }
-}
-
-function Start-PrintDogTask {
-    Invoke-ExternalCommand "schtasks.exe" @("/Run", "/TN", $TaskName) "Failed to start scheduled task"
-}
-
-function Remove-PrintDogTask {
-    & schtasks.exe /Delete /TN $TaskName /F > $null 2>&1
-    if (Test-CommandExists "Unregister-ScheduledTask") {
-        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
-    }
-}
-
-function Export-PrintDogTaskXml {
+function Export-LegacyTaskXml {
     if (Test-CommandExists "Export-ScheduledTask") {
-        return Export-ScheduledTask -TaskName $TaskName
+        return Export-ScheduledTask -TaskName $LegacyTaskName -ErrorAction SilentlyContinue
     }
-
-    $output = & schtasks.exe /Query /TN $TaskName /XML 2>$null
+    $output = & schtasks.exe /Query /TN $LegacyTaskName /XML 2>$null
     if ($LASTEXITCODE -eq 0) {
         return ($output | Out-String)
     }
     return $null
 }
 
-function Restore-PrintDogTask([string]$Xml) {
+function Remove-LegacyTask {
+    & schtasks.exe /End /TN $LegacyTaskName > $null 2>&1
+    & schtasks.exe /Delete /TN $LegacyTaskName /F > $null 2>&1
+    if (Test-CommandExists "Unregister-ScheduledTask") {
+        Unregister-ScheduledTask -TaskName $LegacyTaskName -Confirm:$false -ErrorAction SilentlyContinue
+    }
+}
+
+function Restore-LegacyTask([string]$Xml) {
     if (-not $Xml) {
         return
     }
-
     if (Test-CommandExists "Register-ScheduledTask") {
-        Register-ScheduledTask -TaskName $TaskName -Xml $Xml -Force | Out-Null
+        Register-ScheduledTask -TaskName $LegacyTaskName -Xml $Xml -Force | Out-Null
         return
     }
-
     $tmp = Join-Path $env:TEMP ("printdog-task-" + [guid]::NewGuid().ToString() + ".xml")
     try {
         Write-Utf8NoBomFile $tmp $Xml
-        Invoke-ExternalCommand "schtasks.exe" @("/Create", "/TN", $TaskName, "/XML", $tmp, "/F") "Failed to restore scheduled task"
+        & schtasks.exe /Create /TN $LegacyTaskName /XML $tmp /F > $null 2>&1
     } finally {
         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
     }
+}
+
+function Remove-LegacyTaskForMigration {
+    if (-not (Test-LegacyTaskExists)) {
+        return
+    }
+    Write-Info "Found legacy '$LegacyTaskName' scheduled task; migrating to a Windows service."
+    try {
+        $State.LegacyTaskXml = Export-LegacyTaskXml
+    } catch {
+        Write-Info "Could not export legacy scheduled task: $($_.Exception.Message)"
+    }
+    Remove-LegacyTask
+    $State.RemovedLegacyTask = $true
 }
 
 function Get-PrintDogProcesses([string]$ExePath) {
@@ -497,17 +504,26 @@ function Get-PrintDogProcesses([string]$ExePath) {
 
 function Stop-ExistingPrintDog {
     $installExe = Join-Path $InstallDir "printdog.exe"
-    if (Test-PrintDogTaskExists) {
+
+    # Stop the service first so it releases the lock on printdog.exe before
+    # the installer overwrites the binary.
+    $svc = Get-PrintDogService
+    if ($svc -and $svc.Status -ne "Stopped") {
+        Write-Info "Stopping existing '$ServiceName' service."
         try {
-            $State.ExistingTaskXml = Export-PrintDogTaskXml
+            Stop-Service -Name $ServiceName -Force -ErrorAction Stop
         } catch {
-            Write-Info "Could not export existing scheduled task: $($_.Exception.Message)"
+            Write-Info "Stop-Service reported: $($_.Exception.Message)"
         }
-        Stop-PrintDogTask
-        $State.StoppedExistingTask = $true
-        Start-Sleep -Seconds 1
+        $State.StoppedExistingService = $true
     }
 
+    # A legacy scheduled-task deployment may still have printdog.exe running.
+    if (Test-LegacyTaskExists) {
+        & schtasks.exe /End /TN $LegacyTaskName > $null 2>&1
+    }
+
+    Start-Sleep -Seconds 1
     Get-PrintDogProcesses $installExe |
         ForEach-Object {
             Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
@@ -591,105 +607,27 @@ enabled = true
     Write-Utf8NoBomFile $ConfigPath $config
 }
 
-function Write-RunnerScript([string]$RunnerPath) {
-    $script = @"
-`$ErrorActionPreference = "Stop"
-`$Root = "$InstallDir"
-`$env:RUST_LOG = "printdog=info,tower_http=info"
-Set-Location `$Root
-New-Item -ItemType Directory -Force -Path "`$Root\logs" | Out-Null
-& "`$Root\printdog.exe" serve --config "`$Root\printdog.toml" >> "`$Root\logs\printdog.log" 2>&1
-"@
-    Write-Utf8NoBomFile $RunnerPath $script
-}
-
-function Escape-XmlText([string]$Value) {
-    return [System.Security.SecurityElement]::Escape($Value)
-}
-
-function New-PrintDogTaskXml([string]$RunnerPath) {
-    $runner = Escape-XmlText $RunnerPath
-    $workingDir = Escape-XmlText $InstallDir
-    return @"
-<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Description>PrintDog IPP virtual printer server</Description>
-  </RegistrationInfo>
-  <Principals>
-    <Principal id="Author">
-      <UserId>S-1-5-18</UserId>
-      <RunLevel>HighestAvailable</RunLevel>
-    </Principal>
-  </Principals>
-  <Settings>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <IdleSettings>
-      <Duration>PT10M</Duration>
-      <WaitTimeout>PT1H</WaitTimeout>
-      <StopOnIdleEnd>false</StopOnIdleEnd>
-      <RestartOnIdle>false</RestartOnIdle>
-    </IdleSettings>
-    <UseUnifiedSchedulingEngine>true</UseUnifiedSchedulingEngine>
-  </Settings>
-  <Triggers>
-    <BootTrigger />
-  </Triggers>
-  <Actions Context="Author">
-    <Exec>
-      <Command>powershell.exe</Command>
-      <Arguments>-NoProfile -ExecutionPolicy Bypass -File "$runner"</Arguments>
-      <WorkingDirectory>$workingDir</WorkingDirectory>
-    </Exec>
-  </Actions>
-</Task>
-"@
-}
-
-function Register-PrintDogTask([string]$RunnerPath) {
-    if (Test-PrintDogTaskExists) {
-        Remove-PrintDogTask
-        $State.ReplacedTask = $true
+function Install-PrintDogService([string]$ExePath, [string]$ConfigPath) {
+    # `printdog service install` opens the SCM, drops any prior PrintDog
+    # service, and registers an autostart service (LocalSystem, depends on
+    # Spooler, crash-restart) whose binPath carries the absolute --config.
+    $output = Invoke-ExternalCommand $ExePath @("service", "install", "--config", $ConfigPath) "Failed to install the PrintDog service"
+    $State.CreatedService = $true
+    $text = ($output | Out-String).Trim()
+    if ($text) {
+        Write-Info $text
     }
+}
 
-    $taskXmlPath = Join-Path $InstallDir "printdog-task.xml"
-    try {
-        Write-Utf16File $taskXmlPath (New-PrintDogTaskXml $RunnerPath)
-        Invoke-ExternalCommand "schtasks.exe" @("/Create", "/TN", $TaskName, "/XML", $taskXmlPath, "/F") "Failed to register scheduled task from XML"
-    } catch {
-        if (-not (Test-CommandExists "Register-ScheduledTask")) {
-            throw
-        }
-
-        Write-Info "schtasks.exe XML registration failed; trying ScheduledTasks module: $($_.Exception.Message)"
-        $action = New-ScheduledTaskAction `
-            -Execute "powershell.exe" `
-            -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$RunnerPath`"" `
-            -WorkingDirectory $InstallDir
-        $trigger = New-ScheduledTaskTrigger -AtStartup
-        $principal = New-ScheduledTaskPrincipal `
-            -UserId "NT AUTHORITY\SYSTEM" `
-            -LogonType ServiceAccount `
-            -RunLevel Highest
-        $settings = New-ScheduledTaskSettingsSet `
-            -AllowStartIfOnBatteries `
-            -DontStopIfGoingOnBatteries `
-            -MultipleInstances IgnoreNew
-
-        Register-ScheduledTask `
-            -TaskName $TaskName `
-            -Action $action `
-            -Trigger $trigger `
-            -Principal $principal `
-            -Settings $settings `
-            -Description "PrintDog IPP virtual printer server" `
-            -Force | Out-Null
-    } finally {
-        Remove-Item -LiteralPath $taskXmlPath -Force -ErrorAction SilentlyContinue
+function Start-PrintDogService([string]$ExePath) {
+    # `printdog service start` blocks until the SCM reports Running, which
+    # the service only does after the HTTP listener is bound.
+    $output = Invoke-ExternalCommand $ExePath @("service", "start") "Failed to start the PrintDog service"
+    $State.StartedService = $true
+    $text = ($output | Out-String).Trim()
+    if ($text) {
+        Write-Info $text
     }
-    $State.CreatedTask = $true
 }
 
 function Ensure-FirewallRule {
@@ -1162,7 +1100,7 @@ function Write-InstallInfo([string]$Path) {
   "port": $Port,
   "health_url": "http://127.0.0.1:$Port/health",
   "ipp_path": "$UriPath",
-  "task_name": "$TaskName",
+  "service_name": "$ServiceName",
   "installed_at": "$installedAt"
 }
 "@
@@ -1185,20 +1123,22 @@ function Invoke-Rollback {
     }
 
     try {
-        if ($State.CreatedTask) {
-            Stop-PrintDogTask
-            Remove-PrintDogTask
-            Write-Info "Removed scheduled task created by installer."
-        }
-        if ($State.ExistingTaskXml) {
-            Restore-PrintDogTask $State.ExistingTaskXml
-            if ($State.StoppedExistingTask) {
-                Start-PrintDogTask
+        if ($State.CreatedService) {
+            $rollbackExe = Join-Path $InstallDir "printdog.exe"
+            if (Test-Path $rollbackExe) {
+                & $rollbackExe service uninstall 2>&1 | Out-Null
+            } else {
+                & sc.exe stop $ServiceName > $null 2>&1
+                & sc.exe delete $ServiceName > $null 2>&1
             }
-            Write-Info "Restored previous scheduled task."
+            Write-Info "Removed PrintDog service created by installer."
+        }
+        if ($State.LegacyTaskXml) {
+            Restore-LegacyTask $State.LegacyTaskXml
+            Write-Info "Restored the previous '$LegacyTaskName' scheduled task."
         }
     } catch {
-        Write-Info "Scheduled task rollback failed: $($_.Exception.Message)"
+        Write-Info "Service rollback failed: $($_.Exception.Message)"
     }
 
     foreach ($ruleName in $State.CreatedFirewallRuleNames) {
@@ -1231,7 +1171,6 @@ function Invoke-Rollback {
     try {
         Restore-FileBackup $State.ExeBackup (Join-Path $InstallDir "printdog.exe")
         Restore-FileBackup $State.ConfigBackup (Join-Path $InstallDir "printdog.toml")
-        Restore-FileBackup $State.RunnerBackup (Join-Path $InstallDir "run-printdog.ps1")
     } catch {
         Write-Info "File rollback failed: $($_.Exception.Message)"
     }
@@ -1259,7 +1198,7 @@ try {
     }
 
     $configPath = Join-Path $InstallDir "printdog.toml"
-    $runnerPath = Join-Path $InstallDir "run-printdog.ps1"
+    $installExe = Join-Path $InstallDir "printdog.exe"
     $backupDir = Join-Path $InstallDir "backups"
 
     if ((Test-Path $configPath) -and -not $ForceConfig) {
@@ -1281,12 +1220,11 @@ try {
     Test-PortAvailable $Port
 
     Write-Step "Backing up existing files"
-    $State.ExeBackup = Backup-FileIfExists (Join-Path $InstallDir "printdog.exe") $backupDir
+    $State.ExeBackup = Backup-FileIfExists $installExe $backupDir
     $State.ConfigBackup = Backup-FileIfExists $configPath $backupDir
-    $State.RunnerBackup = Backup-FileIfExists $runnerPath $backupDir
 
     Write-Step "Installing binary"
-    Copy-Item -LiteralPath $sourceExe -Destination (Join-Path $InstallDir "printdog.exe") -Force
+    Copy-Item -LiteralPath $sourceExe -Destination $installExe -Force
 
     Write-Step "Writing configuration"
     if ((Test-Path $configPath) -and -not $ForceConfig) {
@@ -1297,19 +1235,17 @@ try {
         $State.CreatedConfig = $true
     }
 
-    Test-PrintDogForegroundStartup (Join-Path $InstallDir "printdog.exe") $configPath
+    Test-PrintDogForegroundStartup $installExe $configPath
 
-    Write-Step "Writing runner and scheduled task"
-    Write-RunnerScript $runnerPath
-    $State.CreatedRunner = $true
-    Register-PrintDogTask $runnerPath
+    Write-Step "Installing Windows service"
+    Remove-LegacyTaskForMigration
+    Install-PrintDogService $installExe $configPath
 
     Write-Step "Configuring firewall"
     Ensure-FirewallRule
 
     Write-Step "Starting PrintDog"
-    Start-PrintDogTask
-    $State.StartedTask = $true
+    Start-PrintDogService $installExe
     Wait-Health
     Write-Info "Health check passed."
 
@@ -1331,7 +1267,7 @@ try {
     Write-Step "Install complete"
     Write-Host "InstallDir: $InstallDir"
     Write-Host "Config:     $configPath"
-    Write-Host "Logs:       $(Join-Path $InstallDir "logs\printdog.log")"
+    Write-Host "Logs:       $(Join-Path $InstallDir "logs")\printdog.log.<date>"
     Write-Host "Health:     http://127.0.0.1:$Port/health"
     Write-Host "Printer:    $PrinterName"
     Write-Host ""

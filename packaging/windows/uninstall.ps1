@@ -1,7 +1,7 @@
 param(
     [string]$InstallDir = "C:\printdog",
     [string]$PrinterName = "",
-    [switch]$RemoveData,
+    [switch]$KeepData,
     [switch]$SkipPrinter,
     [switch]$SkipFirewall,
     [switch]$NoSelfElevate
@@ -10,8 +10,16 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
-$TaskName = "PrintDog"
+# sc.exe reports status via exit codes we inspect ourselves; stop PowerShell
+# 7.3+ from turning a non-zero native exit into a terminating error.
+if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -Scope Global -ErrorAction SilentlyContinue) {
+    $PSNativeCommandUseErrorActionPreference = $false
+}
+
+$ServiceName = "PrintDog"
+$LegacyTaskName = "PrintDog"
 $FirewallRulePrefix = "PrintDog IPP"
+$EnvVarName = "PRINTDOG_CONFIG"
 $PackageRoot = Split-Path -Parent $PSCommandPath
 $TranscriptStarted = $false
 
@@ -90,7 +98,7 @@ function Assert-SafeInstallDir([string]$Path) {
         throw "Refusing to remove drive root: $full"
     }
     if ((Split-Path -Leaf $full) -ne "printdog") {
-        throw "RemoveData is allowed only for a directory named 'printdog'. Refusing: $full"
+        throw "Refusing to remove a directory not named 'printdog': $full"
     }
     return $full
 }
@@ -122,6 +130,59 @@ function Remove-InternetPrinterPortIfUnused([string]$PortName) {
     }
 }
 
+function Remove-PrintDogService([string]$ExePath) {
+    if (-not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
+        Write-Host "Service not installed: $ServiceName"
+        return
+    }
+
+    # Prefer the bundled binary: `service uninstall` stops then deletes the
+    # service and exits 0 even when it was already gone.
+    if (Test-Path $ExePath) {
+        try {
+            & $ExePath service uninstall
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "Removed service: $ServiceName"
+                return
+            }
+            Write-Host "printdog.exe service uninstall exited $LASTEXITCODE; falling back to sc.exe"
+        } catch {
+            Write-Host "printdog.exe service uninstall failed: $($_.Exception.Message); falling back to sc.exe"
+        }
+    }
+
+    try { & sc.exe stop $ServiceName | Out-Null } catch {}
+    Start-Sleep -Seconds 1
+    try { & sc.exe delete $ServiceName | Out-Null } catch {}
+
+    if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
+        Write-Host "Service still present after removal attempt: $ServiceName"
+    } else {
+        Write-Host "Removed service: $ServiceName"
+    }
+}
+
+function Remove-LegacyScheduledTask {
+    $task = Get-ScheduledTask -TaskName $LegacyTaskName -ErrorAction SilentlyContinue
+    if ($task) {
+        Stop-ScheduledTask -TaskName $LegacyTaskName -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $LegacyTaskName -Confirm:$false
+        Write-Host "Removed legacy scheduled task: $LegacyTaskName"
+    } else {
+        Write-Host "Legacy scheduled task not found: $LegacyTaskName"
+    }
+}
+
+function Remove-PrintDogDir([string]$Path, [string]$Label) {
+    if (-not (Test-Path $Path)) {
+        Write-Host "${Label} not found: $Path"
+        return
+    }
+    $full = Assert-SafeInstallDir $Path
+    Remove-Item -LiteralPath $full -Recurse -Force
+    Write-Host "Removed ${Label}: $full"
+}
+
 Restart-ElevatedIfNeeded
 
 try {
@@ -134,19 +195,15 @@ try {
     if ($PrinterName.Trim().Length -eq 0) {
         $PrinterName = Get-ConfigString $configPath "printer_name" "PrintDog"
     }
-
-    Write-Step "Stopping scheduled task"
-    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    if ($task) {
-        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
-        Write-Host "Removed scheduled task: $TaskName"
-    } else {
-        Write-Host "Scheduled task not found: $TaskName"
-    }
-
-    Write-Step "Stopping running printdog processes"
     $installExe = Join-Path $InstallDir "printdog.exe"
+
+    Write-Step "Removing Windows service"
+    Remove-PrintDogService $installExe
+
+    Write-Step "Removing legacy scheduled task"
+    Remove-LegacyScheduledTask
+
+    Write-Step "Stopping leftover printdog processes"
     Get-CimInstance Win32_Process -Filter "name='printdog.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.ExecutablePath -eq $installExe } |
         ForEach-Object {
@@ -182,17 +239,22 @@ try {
         Write-Host "Removed firewall rules matching '$FirewallRulePrefix*'"
     }
 
-    if ($RemoveData) {
-        Write-Step "Removing install directory and data"
-        $fullInstallDir = Assert-SafeInstallDir $InstallDir
-        if (Test-Path $fullInstallDir) {
-            Remove-Item -LiteralPath $fullInstallDir -Recurse -Force
-            Write-Host "Removed: $fullInstallDir"
-        }
+    Write-Step "Removing PRINTDOG_CONFIG environment variable"
+    if ([Environment]::GetEnvironmentVariable($EnvVarName, "Machine")) {
+        [Environment]::SetEnvironmentVariable($EnvVarName, $null, "Machine")
+        Write-Host "Removed machine environment variable: $EnvVarName"
     } else {
+        Write-Host "Machine environment variable not set: $EnvVarName"
+    }
+
+    if ($KeepData) {
         Write-Step "Keeping data"
-        Write-Host "Data and config were kept under: $InstallDir"
-        Write-Host "Use -RemoveData to remove the install directory."
+        Write-Host "Install directory and data were kept under: $InstallDir"
+        Write-Host "Re-run without -KeepData to remove all data."
+    } else {
+        Write-Step "Removing install directory and data"
+        Remove-PrintDogDir $InstallDir "install directory"
+        Remove-PrintDogDir (Join-Path $env:ProgramData "printdog") "ProgramData directory"
     }
 
     Write-Step "Uninstall complete"

@@ -16,7 +16,7 @@ C:\printdog\printdog.exe driver doctor
 
 | # | 检查 | OK 含义 | FAIL 时先试 |
 |---|------|---------|-------------|
-| 1 | daemon /health reachable | daemon 在 127.0.0.1:631 响应 | `schtasks /Run /TN PrintDog`；看 `C:\printdog\logs\printdog.log` |
+| 1 | daemon /health reachable | daemon 在 127.0.0.1:631 响应 | `printdog.exe service start`；看 `C:\printdog\logs\printdog.log.<date>` |
 | 2 | daemon /health config_sane | daemon 报的 print_mode + DB 路径合理 | 看 `C:\printdog\printdog.toml` 是不是 v4-friendly（见 §3） |
 | 3 | `[pipe].enabled = true` 在配置里 | daemon 启用了 v4 pipe acceptor | `-ForceConfig` 重装：`v4_dev_install.ps1 -SkipBuild -ForceConfig` |
 | 4 | pipe 真的在 listen | `\\.\pipe\printdog\spool\v1` 存在且能连 | 1+2+3 通了它一般也通；不通就重启 daemon |
@@ -25,9 +25,10 @@ C:\printdog\printdog.exe driver doctor
 | 7 | `printdog_filter.dll` 存在 | spool\drivers\x64\3 或 DriverStore 找到 | INF CopyFiles 没成功；重跑安装 |
 | 8 | `pdfium.dll` 存在 | 同 #7 路径 | `scripts/fetch_pdfium.ps1`；缺它打印会失败但 doctor 之外几乎无症状 |
 | 9 | testsigning ON | `bcdedit` 显示 testsigning=Yes | 见 §4 |
-| 10 | scheduled task `PrintDog` 已注册 + Running/Ready | `schtasks /Query /TN PrintDog /V` | 见 §6 |
+| 10 | Windows 服务 `PrintDog` 已注册 + Running | `Get-Service PrintDog` / `printdog.exe service status` | 见 §6 |
 
-非管理员态跑 doctor，#9 和 #10 会 SKIP（bcdedit / schtasks 拒访问），属正常，**不是 FAIL**。
+非管理员态跑 doctor，只有 #9 会 SKIP（bcdedit 拒访问），属正常，**不是 FAIL**。
+#10 走 CIM 查询服务元数据，非管理员也能拿到结果（OK/FAIL，不 SKIP）。
 
 ---
 
@@ -140,38 +141,41 @@ Restart-Service Spooler
 
 ---
 
-## 6. scheduled task `PrintDog` 不工作
+## 6. Windows 服务 `PrintDog` 不工作
 
 **症状**：开机后 `/health` 不响应；doctor #1+#10 FAIL；登录后手动起 daemon 又
 好使。
 
-**先看 task 状态**：
+**先看服务状态**：
 
 ```powershell
-schtasks /Query /TN PrintDog /FO LIST /V
+printdog.exe service status
+Get-CimInstance Win32_Service -Filter "Name='PrintDog'" |
+    Format-List Name,State,StartMode,ExitCode,PathName
 ```
 
-关注几行：
-- `Status` / `计划任务状态` — 期望 Ready 或 Running，不能是 Disabled / Could not start
-- `Task To Run` / `要运行的任务` — 期望含 `printdog.exe` 或 `run-printdog.ps1`
-- `Last Result` / `上次结果` — 0 才是 OK，非 0 看 task 日志
+关注几项：
+- `State` — 期望 Running，不能是 Stopped
+- `StartMode` — 期望 Auto（开机自启）
+- `PathName` — 期望含 `C:\printdog\printdog.exe service run --config ...`
+- `ExitCode` — 0 才是 OK，非 0 看 `C:\printdog\logs\printdog.log.<date>`
 
 **常见原因**：
 
-- 笔记本电池策略：v4_dev_install.ps1 用 XML 注册时已显式关 "仅在交流电时" 和
-  电池阈值；如有人手改过，重跑 `v4_dev_install.ps1 -ForceConfig` 还原。
-- 用户上下文漂走（task 跑成当前用户而非 SYSTEM）：`Run as` 字段不是
-  `NT AUTHORITY\SYSTEM` 就重装。
-- 路径漂走（`InstallDir` 没指 C:\printdog）：用 `-PurgeInstallDir` 卸了再装。
-- BootTrigger 在登录前不触发：原生 Windows 行为，trigger 类型必须是 boot 而非
-  logon，安装脚本已用 boot。
+- 服务依赖 Print Spooler：若 Spooler 没起，PrintDog 也起不来。先
+  `Start-Service Spooler`。
+- 路径漂走（`InstallDir` 没指 C:\printdog，或换了 binary 位置）：重跑
+  `v4_dev_install.ps1` 让它用新路径重装服务。
+- `--config` 指向的 `printdog.toml` 缺失或非法：服务起不来，日志里有 load 错误。
+- 改完 `printdog.toml` 没生效：配置不热加载，需 `printdog.exe service restart`。
 
 **手动复位**：
 
 ```powershell
-schtasks /End /TN PrintDog
-schtasks /Run /TN PrintDog
-schtasks /Query /TN PrintDog /FO LIST /V  # 看 Last Run / Last Result
+printdog.exe service restart
+printdog.exe service status
+Get-Content (Get-ChildItem C:\printdog\logs\printdog.log* |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1) -Tail 100
 ```
 
 ---
@@ -210,7 +214,7 @@ strict ACL 默认不放普通用户读，doctor #4 在这条路径上把 5 当�
    "PrintFilterPipelineSvc"。报"无法加载筛选器 DLL"= testsigning / 签名 / DLL
    缺失（doctor #7/#9）。
 3. **filter → pipe**：看 §5 filter 日志。
-4. **pipe → daemon**：daemon 日志 `C:\printdog\logs\printdog.log`，搜
+4. **pipe → daemon**：daemon 日志 `C:\printdog\logs\printdog.log.<date>`，搜
    `perf pipe.connection` / `perf pipe.read_frame`。无 entries 就是 filter 没连
    上（#7）。
 5. **daemon → DB**：`C:\printdog\printdog.exe --config C:\printdog\printdog.toml jobs --limit 10`
@@ -288,21 +292,15 @@ completed → 不再产生 Error/Retained 残留。装上含此修复的 filter 
 按破坏性从弱到强：
 
 ```powershell
-# 软复位：重启 daemon
-schtasks /End /TN PrintDog
-schtasks /Run /TN PrintDog
+# 软复位：重启服务
+printdog.exe service restart
 
 # 中复位：保留 data 重装驱动 + daemon
-.\scripts\v4_dev_uninstall.ps1
-.\scripts\v4_dev_install.ps1 -SkipBuild -ForceConfig
-
-# 硬复位：连同 staging 一起清掉，保留 data\files + printdog.toml
-.\scripts\v4_dev_uninstall.ps1 -PurgeInstallDir
+.\scripts\v4_dev_uninstall.ps1 -KeepData
 .\scripts\v4_dev_install.ps1 -SkipBuild -ForceConfig
 
 # 全清：连 C:\printdog 一起删（会丢历史 job 文件 + 配置）
-.\scripts\v4_dev_uninstall.ps1 -PurgeInstallDir
-Remove-Item C:\printdog -Recurse -Force
+.\scripts\v4_dev_uninstall.ps1
 .\scripts\v4_dev_install.ps1 -ForceConfig
 ```
 
@@ -316,12 +314,13 @@ Remove-Item C:\printdog -Recurse -Force
 # 服务态
 C:\printdog\printdog.exe driver doctor
 Invoke-RestMethod http://127.0.0.1:631/health
-schtasks /Query /TN PrintDog /FO LIST /V
+C:\printdog\printdog.exe service status
 Get-Printer -Name "PrintDog V4" | Format-List *
 pnputil /enum-drivers | findstr /i printdog
 
-# 日志
-Get-Content C:\printdog\logs\printdog.log -Tail 200
+# 日志（服务日志按天滚动，取最新一个）
+Get-Content (Get-ChildItem C:\printdog\logs\printdog.log* |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1) -Tail 200
 Get-Content "$env:ProgramData\PrintDog\filter\filter.$(Get-Date -Format yyyy-MM-dd)" -Tail 200
 
 # job 数据
@@ -332,6 +331,6 @@ Get-ChildItem C:\printdog\data\files\jobs -Recurse -File | Sort-Object LastWrite
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v4_full_e2e.ps1 -SkipSanity -SkipInstall
 
 # 状态全清重装（admin）
-.\scripts\v4_dev_uninstall.ps1 -PurgeInstallDir
+.\scripts\v4_dev_uninstall.ps1
 .\scripts\v4_dev_install.ps1 -SkipBuild -ForceConfig
 ```

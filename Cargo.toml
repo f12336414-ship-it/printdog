@@ -30,6 +30,7 @@ tower-http = { version = "0.6", features = ["trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+tracing-appender = "0.2.5"
 
 # Windows-only deps used to build an explicit DACL for the v4 Named Pipe.
 # See `src/sources/pipe/acl.rs` and docs/V4_DRIVER_PLAN.md risk R5: the v4
@@ -43,3 +44,4 @@ windows = { version = "0.58", features = [
     "Win32_System_SystemServices",
     "Win32_System_Threading",
 ] }
+windows-service = "0.8.1"

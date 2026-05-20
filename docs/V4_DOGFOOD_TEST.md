@@ -19,7 +19,7 @@
 | T1 | 驱动 + daemon 能装上 | `v4_dev_install.ps1` 无报错结束 |
 | T2 | 自检全绿 | `driver doctor` = 10 OK / 0 FAIL（管理员态） |
 | T3 | 真打印链路通 | `v4_full_e2e.ps1` §0–§6 全绿，§6 新 job `status=completed` |
-| T4 | 开机自启 | 重启后未登录即可访问 `/health`，scheduled task 在 Running |
+| T4 | 开机自启 | 重启后未登录即可访问 `/health`，Windows 服务 `PrintDog` 在 Running |
 | T5 | 队列不残留（task #7 根因修复验证）| 每次打印后 `Get-PrintJob` 为空；e2e §0.5 恒 `before_count=0` |
 | T6 | 日常可用 | 1–2 周日常打印无崩溃、PDF 内容正确（含纸张/方向） |
 
@@ -102,7 +102,7 @@ target\dist\printdog-v4-deploy\   （+ 同名 .zip）
 **第 2 步 · 在目标机安装**：把 `printdog-v4-deploy\` 文件夹（或解压 zip）
 整个拷到目标机任意位置，双击里面的 `INSTALL.cmd`。它走 `v4_deploy.ps1`
 自动 UAC 提权 → 安装 → 冒烟自测，全程只用 Windows 自带工具
-（`pnputil` / `bcdedit` / `schtasks` / `Add-Printer`），**目标机不需要 WDK**。
+（`pnputil` / `bcdedit` / `Add-Printer` + SCM 服务注册），**目标机不需要 WDK**。
 
 > 注意：目标机**仍然需要**开测试签名模式并重启一次——证书是自签的，不是
 > WHQL/EV。本流程只消除 WDK 依赖，不消除测试签名。首次双击 `INSTALL.cmd`
@@ -123,7 +123,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v4_dev_install.ps1
 `v4_dev_install.ps1` 做的事：编译 filter → 暂存驱动文件 → inf2cat 生成 cat →
 自签证书并装进 TrustedPublisher/Root → 签名 DLL+cat → 开 test signing →
 `pnputil` 装驱动 → `Add-Printer "PrintDog V4"` → 暂存 daemon 并注册开机自启
-计划任务 `PrintDog`。
+Windows 服务 `PrintDog`。
 
 - 安装目录默认 `C:\printdog`；配置默认 `C:\printdog\printdog.toml`。
 - `-ForceConfig` 会覆盖旧 `printdog.toml`。想保留手改过的配置就去掉它。
@@ -172,8 +172,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v4_full_e2e.ps1 -S
 C:\printdog\printdog.exe --config C:\printdog\printdog.toml driver doctor
 ```
 
-**验收 T2**：管理员态期望 `10 OK / 0 FAIL`；非管理员态期望 `8 OK / 2 SKIP`
-（test signing + scheduled task 两项需要管理员才能查）。
+**验收 T2**：管理员态期望 `10 OK / 0 FAIL`；非管理员态期望 `9 OK / 1 SKIP`
+（只有 test signing 那项需要管理员才能查；服务状态走 CIM 查询，非管理员也能拿到）。
 
 ---
 
@@ -186,11 +186,11 @@ C:\printdog\printdog.exe --config C:\printdog\printdog.toml driver doctor
 2. 重启后**先不要登录**（或刚进桌面立刻操作），打开 PowerShell：
    ```powershell
    Invoke-RestMethod http://127.0.0.1:631/health
-   Get-ScheduledTask -TaskName PrintDog | Select-Object TaskName,State
+   Get-Service -Name PrintDog | Select-Object Name,Status,StartType
    ```
 
-**验收 T4**：`/health` 返回 `status=ok`；scheduled task `State=Running`。
-（daemon 由 SYSTEM 计划任务 BootTrigger 拉起，无需登录会话。）
+**验收 T4**：`/health` 返回 `status=ok`；服务 `Status=Running`。
+（daemon 由 Windows 服务自启拉起，依赖 Spooler，无需登录会话。）
 
 ---
 
@@ -283,8 +283,9 @@ Get-ChildItem D:\PrintDogLogs -Recurse
 逐节排查。最常用的几条：
 
 ```powershell
-# daemon 日志
-Get-Content C:\printdog\logs\printdog.log -Tail 100
+# daemon 日志（服务日志按天滚动，取最新一个）
+Get-Content (Get-ChildItem C:\printdog\logs\printdog.log* |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1) -Tail 100
 
 # filter 日志（filter-<pid>.<日期>.log；配了 [capture] log_dir 则在那个目录）
 Get-Content (Get-ChildItem "$env:ProgramData\PrintDog\filter\filter-*.log" |
@@ -323,5 +324,6 @@ cd D:\gitSelfPro\printdog
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v4_dev_uninstall.ps1
 ```
 
-加 `-PurgeInstallDir` 连 `C:\printdog` 一起删；加 `-DisableTestSigning`
-关掉 test signing（需重启）。
+默认就是一键彻底卸载（含服务、驱动、打印机、测试证书、`C:\printdog` 数据目录），
+脚本会自动 UAC 提权。加 `-KeepData` 保留 `C:\printdog`；加 `-KeepTestCert`
+保留测试证书；加 `-DisableTestSigning` 关掉 test signing（需重启）。

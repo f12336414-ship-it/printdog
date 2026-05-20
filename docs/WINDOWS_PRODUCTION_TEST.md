@@ -18,7 +18,7 @@
 生产运行机器只需要：
 
 - Windows 10/11 或 Windows Server，启用 Print Spooler 和 Internet Printing Client
-- 管理员 PowerShell，用于添加打印机、防火墙规则、计划任务
+- 管理员 PowerShell，用于添加打印机、防火墙规则、注册 Windows 服务
 - `printdog.exe`
 - `printdog.toml`
 - 一个可持久化目录，例如 `C:\printdog`
@@ -394,59 +394,41 @@ Invoke-RestMethod `
 
 ## 8. 配置开机自启
 
-printdog 当前是普通控制台程序，生产上推荐先用 Windows Task Scheduler 托管。
-
-创建启动脚本 `C:\printdog\run-printdog.ps1`：
-
-```powershell
-$Root = "C:\printdog"
-$env:RUST_LOG = "printdog=info,tower_http=info"
-Set-Location $Root
-
-New-Item -ItemType Directory -Force -Path "$Root\logs" | Out-Null
-
-& "$Root\printdog.exe" serve --config "$Root\printdog.toml" *>> "$Root\logs\printdog.log"
-```
-
-注册计划任务：
+printdog 内置 Windows 服务安装器。`install.ps1` 已经自动注册并启动了服务，
+无需手动配置。若要手动管理，用 `printdog service` 子命令：
 
 ```powershell
 $Root = "C:\printdog"
 
-$Action = New-ScheduledTaskAction `
-  -Execute "powershell.exe" `
-  -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$Root\run-printdog.ps1`"" `
-  -WorkingDirectory $Root
+# 注册服务（开机自启、LocalSystem、依赖 Spooler、崩溃自动重启）
+& "$Root\printdog.exe" service install --config "$Root\printdog.toml"
 
-$Trigger = New-ScheduledTaskTrigger -AtStartup
-$Principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -RunLevel Highest
-
-Register-ScheduledTask `
-  -TaskName "PrintDog" `
-  -Action $Action `
-  -Trigger $Trigger `
-  -Principal $Principal `
-  -Description "PrintDog IPP virtual printer server" `
-  -Force
-
-Start-ScheduledTask -TaskName "PrintDog"
+# 启动 / 停止 / 重启 / 查状态
+& "$Root\printdog.exe" service start
+& "$Root\printdog.exe" service status
+& "$Root\printdog.exe" service restart
+& "$Root\printdog.exe" service stop
 ```
 
-检查任务：
+服务名为 `PrintDog`。改完 `printdog.toml` 后，配置不会热加载，执行
+`printdog.exe service restart` 干净停再起、重新读取配置即可生效。
+
+检查服务：
 
 ```powershell
-Get-ScheduledTask -TaskName "PrintDog"
-Get-ScheduledTaskInfo -TaskName "PrintDog"
+Get-Service -Name "PrintDog" | Select-Object Name,Status,StartType
 Invoke-RestMethod http://127.0.0.1:631/health
 ```
 
-查看日志：
+查看日志（服务日志按天滚动，取最新一个）：
 
 ```powershell
-Get-Content C:\printdog\logs\printdog.log -Tail 100
+Get-Content (Get-ChildItem C:\printdog\logs\printdog.log* |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1) -Tail 100
 ```
 
-如果后续要调用用户态打印机或网络共享资源，不建议直接用 `SYSTEM` 账号，需要改成有对应权限的服务账号。
+服务默认以 `LocalSystem` 运行。如果后续要调用用户态打印机或网络共享资源，
+不建议直接用 `SYSTEM` 账号，需要改成有对应权限的服务账号。
 
 ## 9. COM 组件联调
 
@@ -576,14 +558,14 @@ C:\printdog\files
 
 ### Starting PrintDog 阶段 health 超时
 
-如果安装日志停在 `Starting PrintDog`，并持续出现 `/health` 超时，通常不是打印机问题，而是 PrintDog 服务没有真正启动。新版安装脚本会先执行 `Verifying PrintDog startup` 前台自检，再注册计划任务；如果失败，会在安装日志中输出：
+如果安装日志停在 `Starting PrintDog`，并持续出现 `/health` 超时，通常不是打印机问题，而是 PrintDog 服务没有真正启动。新版安装脚本会先执行 `Verifying PrintDog startup` 前台自检，再注册 Windows 服务；如果失败，会在安装日志中输出：
 
-- 计划任务状态和 last result
+- 服务状态、start mode 和 exit code
 - `printdog.exe` 进程列表
 - 当前端口监听情况
 - `startup-check.out.log`
 - `startup-check.err.log`
-- `C:\printdog\logs\printdog.log`
+- `C:\printdog\logs\printdog.log.<date>`
 
 现场优先检查：
 
@@ -591,14 +573,15 @@ C:\printdog\files
 C:\printdog\printdog.exe --help
 C:\printdog\printdog.exe serve --config C:\printdog\printdog.toml
 Get-Content C:\printdog\logs\startup-check.err.log -Tail 100
-Get-Content C:\printdog\logs\printdog.log -Tail 100
+Get-Content (Get-ChildItem C:\printdog\logs\printdog.log* |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1) -Tail 100
 ```
 
 常见原因：
 
 - 旧的 `C:\printdog\printdog.toml` 被保留，里面的端口、数据库路径或存储路径不适合当前机器。
 - 安全软件或系统策略阻止 `printdog.exe` 运行。
-- 当前运行账号或计划任务账号无法读写配置里的目录。
+- 当前运行账号或服务账号无法读写配置里的目录。
 - 二进制缺少运行库。新安装包会使用静态 CRT 构建，降低这种风险。
 
 如果可以覆盖旧配置，直接重试：
@@ -616,7 +599,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Port 8631 -ForceConfig -
 ```powershell
 Invoke-RestMethod http://127.0.0.1:631/health
 Get-NetTCPConnection -LocalPort 631
-Get-Content C:\printdog\logs\printdog.log -Tail 100
+Get-Content (Get-ChildItem C:\printdog\logs\printdog.log* |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1) -Tail 100
 ```
 
 处理：

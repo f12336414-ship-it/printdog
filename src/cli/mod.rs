@@ -75,6 +75,8 @@ pub enum Commands {
     Health,
     /// V4 driver lifecycle helpers (doctor today; install/uninstall/status in P3).
     Driver(DriverArgs),
+    /// Manage the printdog Windows service (install/start/stop/restart/...).
+    Service(ServiceArgs),
 }
 
 #[derive(Debug, Args)]
@@ -100,6 +102,31 @@ pub struct DriverScriptArgs {
     /// Extra args forwarded to the underlying PowerShell script (after `--`).
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub extra: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ServiceArgs {
+    #[command(subcommand)]
+    pub command: ServiceCommand,
+}
+
+#[derive(Debug, Subcommand, Clone, Copy)]
+pub enum ServiceCommand {
+    /// SCM entry point — runs the service control dispatcher (used internally).
+    #[command(hide = true)]
+    Run,
+    /// Install the printdog Windows service (autostart, depends on Spooler).
+    Install,
+    /// Stop and remove the printdog Windows service.
+    Uninstall,
+    /// Start the printdog Windows service.
+    Start,
+    /// Stop the printdog Windows service.
+    Stop,
+    /// Restart the service — config edits in printdog.toml take effect here.
+    Restart,
+    /// Show the printdog Windows service state.
+    Status,
 }
 
 pub async fn run_client(
@@ -230,6 +257,23 @@ pub async fn run_client(
                 Ok(())
             }
         },
+        Commands::Service(args) => run_service_command(args, config_path),
+    }
+}
+
+/// Dispatch a `printdog service <subcommand>`. Service management is a
+/// synchronous Windows-only operation; on other platforms it is rejected.
+fn run_service_command(args: ServiceArgs, config_path: Option<&std::path::Path>) -> Result<()> {
+    #[cfg(windows)]
+    {
+        crate::service::run_command(args.command, config_path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (args, config_path);
+        Err(anyhow!(
+            "`printdog service` manages a Windows service and is only available on Windows"
+        ))
     }
 }
 
@@ -504,5 +548,21 @@ mod tests {
     fn existing_health_subcommand_still_parses() {
         let cli = Cli::try_parse_from(["printdog", "health"]).expect("parse");
         assert!(matches!(cli.command, Some(Commands::Health)));
+    }
+
+    #[test]
+    fn parses_service_subcommands() {
+        let install =
+            Cli::try_parse_from(["printdog", "service", "install"]).expect("parse install");
+        match install.command.expect("subcommand") {
+            Commands::Service(args) => assert!(matches!(args.command, ServiceCommand::Install)),
+            other => panic!("expected Service(Install), got {other:?}"),
+        }
+        let restart =
+            Cli::try_parse_from(["printdog", "service", "restart"]).expect("parse restart");
+        match restart.command.expect("subcommand") {
+            Commands::Service(args) => assert!(matches!(args.command, ServiceCommand::Restart)),
+            other => panic!("expected Service(Restart), got {other:?}"),
+        }
     }
 }

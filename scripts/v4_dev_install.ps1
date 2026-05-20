@@ -39,22 +39,17 @@ Don't enable test signing mode. Useful if it's already on or you're
 running in a VM with secure boot off.
 
 .PARAMETER InstallDir
-Where the daemon binary, config, runner script, and logs live. Default
-C:\printdog matches packaging\windows\install.ps1 so a single install
-location works whether the host came from the legacy IPP path or v4.
+Where the daemon binary, config, and logs live. Default C:\printdog
+matches packaging\windows\install.ps1 so a single install location works
+whether the host came from the legacy IPP path or v4.
 
 .PARAMETER SkipDaemonAutoStart
-Skip the entire daemon staging + scheduled task block. The driver is
+Skip the entire daemon staging + Windows service block. The driver is
 still installed; the user manages `printdog serve` by hand.
 
 .PARAMETER ForceConfig
 Overwrite an existing $InstallDir\printdog.toml. Default off so a
 re-run of v4_dev_install.ps1 doesn't wipe a hand-edited config.
-
-.PARAMETER DaemonTaskName
-Scheduled task name. Defaults to "PrintDog"; reused intentionally with
-packaging\windows\install.ps1 so installing v4 cleanly replaces any
-legacy IPP task that registered the same name.
 
 .PARAMETER PreSigned
 Install from a pre-signed package: skip inf2cat + signtool and import the
@@ -68,7 +63,6 @@ param(
     [string]$DriverName    = "PrintDog Virtual Printer",
     [string]$PortName      = "PRINTDOGV4PORT",
     [string]$InstallDir    = "C:\printdog",
-    [string]$DaemonTaskName = "PrintDog",
     [switch]$SkipBuild,
     [switch]$SkipTestSigning,
     [switch]$SkipDaemonAutoStart,
@@ -78,6 +72,13 @@ param(
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
+
+# The Windows service name is fixed in the printdog binary (service.rs
+# SERVICE_NAME). The legacy auto-start scheduled task used the same name;
+# it is removed on install so a task and the service don't both launch
+# the daemon at boot.
+$ServiceName    = "PrintDog"
+$LegacyTaskName = "PrintDog"
 
 # -----------------------------------------------------------------------
 # Pre-flight
@@ -476,20 +477,20 @@ foreach ($oldInf in @(Get-PrintDogPublishedInfs)) {
 }
 
 # -----------------------------------------------------------------------
-# 8. Daemon staging + scheduled task (auto-start on boot)
+# 8. Daemon staging + Windows service (auto-start on boot)
 # -----------------------------------------------------------------------
 # Without this block the v4 driver is installed but `printdog serve` is
 # not running, so any application that prints to "PrintDog V4" stalls on
 # a dead pipe. The block:
 #   a) locates printdog.exe (dist sibling or repo target\release\)
-#   b) stages binary + config + runner under $InstallDir
-#   c) registers a SYSTEM scheduled task with BootTrigger so the daemon
-#      starts after every reboot without a user login
-#   d) starts the task once and waits for /health to return ok
+#   b) stages binary + config under $InstallDir
+#   c) installs the "PrintDog" Windows service (autostart, LocalSystem,
+#      depends on Spooler) so the daemon starts after every reboot
+#   d) starts the service and waits for /health to return ok
 #
-# Re-uses the task name "PrintDog" from packaging\windows\install.ps1 so
-# upgrading from the legacy IPP install path replaces that task cleanly
-# instead of leaving a stale one behind.
+# A legacy "PrintDog" scheduled task from an older install (the IPP path
+# or a prior v4 build) is removed first so a task and the service don't
+# both launch printdog.exe at boot.
 
 function Write-DaemonInstallStep([string]$Message) {
     Write-Host ""
@@ -499,14 +500,6 @@ function Write-DaemonInstallStep([string]$Message) {
 function Write-Utf8NoBomFile([string]$Path, [string]$Content) {
     $enc = New-Object System.Text.UTF8Encoding -ArgumentList $false
     [System.IO.File]::WriteAllText($Path, $Content, $enc)
-}
-
-function Write-Utf16File([string]$Path, [string]$Content) {
-    [System.IO.File]::WriteAllText($Path, $Content, [System.Text.Encoding]::Unicode)
-}
-
-function Test-CommandExists([string]$Name) {
-    return $null -ne (Get-Command $Name -ErrorAction SilentlyContinue)
 }
 
 function To-TomlPath([string]$Path) {
@@ -532,26 +525,15 @@ function Test-HealthEndpoint([string]$Url) {
     }
 }
 
-function Test-DaemonTaskExists([string]$Name) {
-    if (Test-CommandExists "Get-ScheduledTask") {
-        return $null -ne (Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue)
-    }
-    & schtasks.exe /Query /TN $Name > $null 2>&1
-    return $LASTEXITCODE -eq 0
-}
-
-function Stop-DaemonTask([string]$Name) {
-    & schtasks.exe /End /TN $Name > $null 2>&1
-    if (Test-CommandExists "Stop-ScheduledTask") {
-        Stop-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
-    }
-}
-
-function Remove-DaemonTask([string]$Name) {
-    & schtasks.exe /Delete /TN $Name /F > $null 2>&1
-    if (Test-CommandExists "Unregister-ScheduledTask") {
-        Unregister-ScheduledTask -TaskName $Name -Confirm:$false -ErrorAction SilentlyContinue
-    }
+function Remove-LegacyTask([string]$Name) {
+    # Migration: an older install registered a "PrintDog" scheduled task to
+    # auto-start the daemon. The Windows service replaces it; remove the task
+    # so a task and the service don't both launch printdog.exe at boot.
+    $task = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
+    if (-not $task) { return }
+    Write-Host "    Removing legacy scheduled task '$Name' (superseded by the Windows service)"
+    Stop-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $Name -Confirm:$false -ErrorAction SilentlyContinue
 }
 
 function Stop-DaemonProcesses([string]$ExePath) {
@@ -565,18 +547,6 @@ function Stop-DaemonProcesses([string]$ExePath) {
     foreach ($p in $procs) {
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
     }
-}
-
-function New-DaemonRunnerScript([string]$RunnerPath, [string]$Root) {
-    $script = @"
-`$ErrorActionPreference = "Stop"
-`$Root = "$Root"
-`$env:RUST_LOG = "printdog=info,tower_http=info"
-Set-Location `$Root
-New-Item -ItemType Directory -Force -Path "`$Root\logs" | Out-Null
-& "`$Root\printdog.exe" serve --config "`$Root\printdog.toml" >> "`$Root\logs\printdog.log" 2>&1
-"@
-    Write-Utf8NoBomFile $RunnerPath $script
 }
 
 function New-DaemonConfig([string]$ConfigPath, [string]$Root) {
@@ -667,94 +637,29 @@ function Test-V4FriendlyDaemonConfig([string]$Content) {
     return $true
 }
 
-function New-DaemonTaskXml([string]$RunnerPath, [string]$WorkingDir) {
-    $runner = [System.Security.SecurityElement]::Escape($RunnerPath)
-    $wd = [System.Security.SecurityElement]::Escape($WorkingDir)
-    return @"
-<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Description>PrintDog daemon (v4 driver path)</Description>
-  </RegistrationInfo>
-  <Principals>
-    <Principal id="Author">
-      <UserId>S-1-5-18</UserId>
-      <RunLevel>HighestAvailable</RunLevel>
-    </Principal>
-  </Principals>
-  <Settings>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <IdleSettings>
-      <Duration>PT10M</Duration>
-      <WaitTimeout>PT1H</WaitTimeout>
-      <StopOnIdleEnd>false</StopOnIdleEnd>
-      <RestartOnIdle>false</RestartOnIdle>
-    </IdleSettings>
-    <UseUnifiedSchedulingEngine>true</UseUnifiedSchedulingEngine>
-  </Settings>
-  <Triggers>
-    <BootTrigger />
-  </Triggers>
-  <Actions Context="Author">
-    <Exec>
-      <Command>powershell.exe</Command>
-      <Arguments>-NoProfile -ExecutionPolicy Bypass -File "$runner"</Arguments>
-      <WorkingDirectory>$wd</WorkingDirectory>
-    </Exec>
-  </Actions>
-</Task>
-"@
-}
-
-function Register-DaemonTask([string]$Name, [string]$RunnerPath, [string]$WorkingDir) {
-    if (Test-DaemonTaskExists $Name) {
-        Stop-DaemonTask $Name
-        Remove-DaemonTask $Name
-        Start-Sleep -Milliseconds 500
-    }
-
-    $xmlPath = Join-Path $WorkingDir "printdog-task.xml"
-    Write-Utf16File $xmlPath (New-DaemonTaskXml $RunnerPath $WorkingDir)
-    try {
-        & schtasks.exe /Create /TN $Name /XML $xmlPath /F | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "schtasks.exe /Create /XML failed ($LASTEXITCODE)"
-        }
-    } catch {
-        if (-not (Test-CommandExists "Register-ScheduledTask")) { throw }
-        Write-Host "    schtasks.exe XML registration failed, trying ScheduledTasks module: $($_.Exception.Message)"
-        $action = New-ScheduledTaskAction `
-            -Execute "powershell.exe" `
-            -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$RunnerPath`"" `
-            -WorkingDirectory $WorkingDir
-        $trigger = New-ScheduledTaskTrigger -AtStartup
-        $principal = New-ScheduledTaskPrincipal `
-            -UserId "NT AUTHORITY\SYSTEM" `
-            -LogonType ServiceAccount `
-            -RunLevel Highest
-        $settings = New-ScheduledTaskSettingsSet `
-            -AllowStartIfOnBatteries `
-            -DontStopIfGoingOnBatteries `
-            -MultipleInstances IgnoreNew
-        Register-ScheduledTask `
-            -TaskName $Name `
-            -Action $action `
-            -Trigger $trigger `
-            -Principal $principal `
-            -Settings $settings `
-            -Description "PrintDog daemon (v4 driver path)" `
-            -Force | Out-Null
-    } finally {
-        Remove-Item -LiteralPath $xmlPath -Force -ErrorAction SilentlyContinue
-    }
-}
-
-function Start-DaemonAndWait([string]$Name, [string]$LogPath) {
-    & schtasks.exe /Run /TN $Name | Out-Null
+function Install-PrintDogService([string]$ExePath, [string]$ConfigPath) {
+    # `service install` recreates the service from scratch (it deletes any
+    # prior registration first), so no separate uninstall step is needed.
+    & $ExePath service install --config $ConfigPath
     if ($LASTEXITCODE -ne 0) {
-        throw "schtasks.exe /Run failed ($LASTEXITCODE)"
+        throw "printdog.exe service install failed ($LASTEXITCODE)"
+    }
+}
+
+function Get-LatestLogTail([string]$LogDir, [int]$Lines) {
+    # The service logs via a daily-rolling appender, so the active file is
+    # printdog.log.<date>, not a fixed name. Tail whichever is newest.
+    if (-not (Test-Path $LogDir)) { return "" }
+    $latest = Get-ChildItem -Path $LogDir -Filter "printdog.log*" -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $latest) { return "" }
+    try { return (Get-Content $latest.FullName -Tail $Lines -ErrorAction Stop) -join "`n" } catch { return "" }
+}
+
+function Start-PrintDogService([string]$ExePath, [string]$LogDir) {
+    & $ExePath service start
+    if ($LASTEXITCODE -ne 0) {
+        throw "printdog.exe service start failed ($LASTEXITCODE)"
     }
     $deadline = (Get-Date).AddSeconds(30)
     $url = "http://127.0.0.1:631/health"
@@ -762,10 +667,7 @@ function Start-DaemonAndWait([string]$Name, [string]$LogPath) {
         if (Test-HealthEndpoint $url) { return }
         Start-Sleep -Milliseconds 500
     }
-    $tail = ""
-    if (Test-Path $LogPath) {
-        try { $tail = (Get-Content $LogPath -Tail 80 -ErrorAction Stop) -join "`n" } catch {}
-    }
+    $tail = Get-LatestLogTail $LogDir 80
     throw "Daemon did not become healthy at $url within 30s.`n`nRecent log:`n$tail"
 }
 
@@ -805,18 +707,21 @@ re-run with -SkipDaemonAutoStart.
     New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir "files") | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir "logs") | Out-Null
 
-    # Stop the task and any running printdog.exe first so we can overwrite
-    # the binary without a sharing-violation.
-    if (Test-DaemonTaskExists $DaemonTaskName) {
-        Stop-DaemonTask $DaemonTaskName
-        Start-Sleep -Milliseconds 500
-    }
-    Stop-DaemonProcesses (Join-Path $InstallDir "printdog.exe")
+    $installExe = Join-Path $InstallDir "printdog.exe"
 
-    Copy-Item -LiteralPath $DaemonSource -Destination (Join-Path $InstallDir "printdog.exe") -Force
+    # Stop the service (and any legacy task / stray process) first so we can
+    # overwrite the binary without a sharing-violation.
+    $existingService = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($existingService -and $existingService.Status -ne "Stopped") {
+        Write-Host "    Stopping the running PrintDog service before staging"
+        Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
+    }
+    Remove-LegacyTask $LegacyTaskName
+    Stop-DaemonProcesses $installExe
+
+    Copy-Item -LiteralPath $DaemonSource -Destination $installExe -Force
 
     $configPath = Join-Path $InstallDir "printdog.toml"
-    $configWasFresh = $false
     if ((Test-Path $configPath) -and -not $ForceConfig) {
         Write-Host "    Keeping existing $configPath (use -ForceConfig to overwrite)"
         $existing = Get-Content $configPath -Raw -ErrorAction SilentlyContinue
@@ -825,20 +730,14 @@ re-run with -SkipDaemonAutoStart.
         }
     } else {
         New-DaemonConfig $configPath $InstallDir
-        $configWasFresh = $true
         Write-Host "    Wrote $configPath"
     }
 
-    $runnerPath = Join-Path $InstallDir "run-printdog.ps1"
-    New-DaemonRunnerScript $runnerPath $InstallDir
-    Write-Host "    Wrote $runnerPath"
+    Write-DaemonInstallStep "Installing the PrintDog Windows service (autostart, depends on Spooler)"
+    Install-PrintDogService $installExe $configPath
 
-    Write-DaemonInstallStep "Registering scheduled task '$DaemonTaskName' (SYSTEM, BootTrigger)"
-    Register-DaemonTask $DaemonTaskName $runnerPath $InstallDir
-
-    Write-DaemonInstallStep "Starting daemon and waiting for /health"
-    $logPath = Join-Path $InstallDir "logs\printdog.log"
-    Start-DaemonAndWait $DaemonTaskName $logPath
+    Write-DaemonInstallStep "Starting the service and waiting for /health"
+    Start-PrintDogService $installExe (Join-Path $InstallDir "logs")
     Write-Host "    Daemon healthy at http://127.0.0.1:631/health"
     $DaemonStaged = $true
 }
@@ -907,7 +806,7 @@ Write-Host "Driver:    $DriverName"
 Write-Host "Port:      $PortName"
 Write-Host "Pipe:      \\.\pipe\printdog\spool\v1"
 if ($DaemonStaged) {
-    Write-Host "Daemon:    $InstallDir\printdog.exe  (scheduled task '$DaemonTaskName', SYSTEM, at boot)"
+    Write-Host "Daemon:    $InstallDir\printdog.exe  (Windows service '$ServiceName', autostart)"
     Write-Host "Config:    $InstallDir\printdog.toml  (add a [capture] section to capture PDF/logs)"
     Write-Host "Health:    http://127.0.0.1:631/health"
     Write-Host ""

@@ -8,6 +8,8 @@ mod models;
 mod perf;
 mod print;
 mod runtime;
+#[cfg(windows)]
+mod service;
 mod services;
 mod sources;
 mod storage;
@@ -20,16 +22,32 @@ use clap::Parser;
 use cli::{Cli, Commands};
 use config::Config;
 use db::Db;
+use futures_util::FutureExt;
 use services::JobService;
+use std::future::{Future, IntoFuture};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    init_logging();
-
+fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    // The Windows service control dispatcher must take over the process
+    // before any tokio runtime exists, so `service run` is intercepted here.
+    #[cfg(windows)]
+    if matches!(
+        cli.command,
+        Some(Commands::Service(ref args)) if matches!(args.command, cli::ServiceCommand::Run)
+    ) {
+        return service::run_dispatcher();
+    }
+
+    init_logging();
+    run(cli)
+}
+
+fn run(cli: Cli) -> Result<()> {
     let config_path = cli.config.clone();
     let mut config = Config::load(config_path.as_deref())?;
     if let Some(api_url) = cli.api_url {
@@ -39,13 +57,24 @@ async fn main() -> Result<()> {
         config.client.api_token = Some(api_token);
     }
 
-    match cli.command.unwrap_or(Commands::Serve) {
-        Commands::Serve => serve(config).await,
-        command => cli::run_client(&config, config_path.as_deref(), command).await,
-    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        match cli.command.unwrap_or(Commands::Serve) {
+            Commands::Serve => serve(config, shutdown_signal(), || {}).await,
+            command => cli::run_client(&config, config_path.as_deref(), command).await,
+        }
+    })
 }
 
-async fn serve(config: Config) -> Result<()> {
+/// Run the print server until `shutdown` resolves. `on_ready` fires once the
+/// listener is bound — the Windows service path uses it to report `Running`
+/// to the SCM.
+pub(crate) async fn serve<S>(config: Config, shutdown: S, on_ready: impl FnOnce()) -> Result<()>
+where
+    S: Future<Output = ()> + Send + 'static,
+{
     validate_config(&config)?;
     storage::ensure_layout(&config.storage_path()).await?;
 
@@ -103,9 +132,29 @@ async fn serve(config: Config) -> Result<()> {
     let listener = TcpListener::bind(addr).await?;
     tracing::info!(%addr, "printdog listening");
 
-    axum::serve(listener, api::router(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    on_ready();
+
+    // `shared()` lets the same shutdown signal both drive axum's graceful
+    // drain and arm an independent hard deadline, so a stuck connection can't
+    // hang the Windows service stop indefinitely.
+    let shutdown = shutdown.shared();
+    let drain_deadline = {
+        let shutdown = shutdown.clone();
+        async move {
+            shutdown.await;
+            tokio::time::sleep(Duration::from_secs(20)).await;
+        }
+    };
+    let server = axum::serve(listener, api::router(state))
+        .with_graceful_shutdown(shutdown.clone())
+        .into_future();
+
+    tokio::select! {
+        result = server => result?,
+        _ = drain_deadline => {
+            tracing::warn!("graceful shutdown exceeded 20s deadline; forcing exit");
+        }
+    }
 
     Ok(())
 }

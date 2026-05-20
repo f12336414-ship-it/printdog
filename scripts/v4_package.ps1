@@ -224,7 +224,7 @@ Update-DriverVer (Join-Path $PkgStage "PrintDog.inf")
 # =======================================================================
 Write-Host "==> [E] 准备签名证书 + 签 DLL" -ForegroundColor Cyan
 # 与 v4_dev_install.ps1 同一 subject —— 保证 v4_dev_uninstall.ps1
-# -RemoveTestCert 仍能按 subject 把它清掉。
+# 默认就能按 subject 把它清掉（除非显式 -KeepTestCert）。
 $CertSubject = "CN=PrintDog Test Signing Cert"
 $cert = Get-ChildItem Cert:\CurrentUser\My |
     Where-Object { $_.Subject -eq $CertSubject } |
@@ -374,8 +374,10 @@ printdog v4 虚拟打印机 —— 部署包说明
   详细测试步骤: 见 docs\V4_DOGFOOD_TEST.md
 
 【卸载】
-  scripts\v4_dev_uninstall.ps1                  （回滚驱动 + daemon）
-  scripts\v4_dev_uninstall.ps1 -RemoveTestCert  （连签名证书一起清）
+  scripts\v4_dev_uninstall.ps1               （一键彻底卸载：服务 + 驱动 + 打印机
+                                              + 端口 + 测试证书 + C:\printdog 数据）
+  scripts\v4_dev_uninstall.ps1 -KeepData     （保留 C:\printdog 数据目录）
+  scripts\v4_dev_uninstall.ps1 -KeepTestCert （保留签名证书，便于重装）
 '@
 $utf8Bom = New-Object System.Text.UTF8Encoding $true
 [System.IO.File]::WriteAllText((Join-Path $DeployDir "README-DEPLOY.txt"), (ConvertTo-CrLf $readme), $utf8Bom)

@@ -3,13 +3,18 @@
 PrintDog v4 driver — DEVELOPER uninstall (test signing).
 
 .DESCRIPTION
-Reverses what v4_dev_install.ps1 did, in roughly the opposite order:
-  1. Remove the printer (if present).
-  2. Remove the printer port (if no other printer references it).
-  3. pnputil /enum-drivers → find oem<NN>.inf for OriginalName "PrintDog.inf"
-     → /delete-driver /uninstall.
-  4. Optionally remove the test cert from TrustedPublisher / Root / My.
-  5. Optionally disable test signing mode.
+Reverses what v4_dev_install.ps1 did and, by default, removes everything
+PrintDog left on the machine:
+  1. Stop + delete the "PrintDog" Windows service.
+  2. Remove a legacy "PrintDog" scheduled task, if one exists.
+  3. Remove the printer and its port.
+  4. pnputil /delete-driver the PrintDog.inf driver package.
+  5. Remove the self-signed test cert from My / TrustedPublisher / Root.
+  6. Remove the machine PRINTDOG_CONFIG environment variable.
+  7. Delete the install directory (C:\printdog) and %ProgramData%\printdog,
+     including the SQLite DB, captured PDFs, logs, and config.
+
+The script self-elevates via UAC when not already running as admin.
 
 .PARAMETER PrinterName
 Name to remove. Must match what v4_dev_install.ps1 added.
@@ -17,96 +22,189 @@ Name to remove. Must match what v4_dev_install.ps1 added.
 .PARAMETER PortName
 Local port name to remove.
 
-.PARAMETER RemoveTestCert
-Also delete the self-signed cert. Off by default (cert is harmless to
-leave; helpful if you reinstall).
+.PARAMETER InstallDir
+Install directory to delete. Default C:\printdog.
+
+.PARAMETER KeepData
+Keep the install directory and %ProgramData%\printdog instead of deleting
+them. Use when you intend to reinstall and want the prior config / job
+history preserved.
+
+.PARAMETER KeepTestCert
+Keep the self-signed test cert. Useful if you plan to reinstall — a kept
+cert lets the next install skip cert generation.
 
 .PARAMETER DisableTestSigning
-Run `bcdedit /set testsigning off`. Off by default (REBOOT REQUIRED to
-take effect; you usually want to keep it on for ongoing dev).
+Run `bcdedit /set testsigning off`. Off by default: it needs a reboot and
+may affect other test-signed drivers on the machine.
 
-.PARAMETER DaemonTaskName
-Scheduled task to stop and delete. Defaults to "PrintDog" — matches
-what v4_dev_install.ps1 registers and what the legacy IPP installer
-used.
-
-.PARAMETER InstallDir
-Used only with -PurgeInstallDir. Default C:\printdog.
-
-.PARAMETER PurgeInstallDir
-Also delete the staged daemon binary and runner script under
-$InstallDir. data/, files/, and printdog.toml are preserved so a
-re-install can pick up the prior config and job history.
+.PARAMETER NoSelfElevate
+Internal — set automatically on the elevated relaunch to stop an
+elevation loop.
 #>
 param(
     [string]$PrinterName        = "PrintDog V4",
     [string]$PortName           = "PRINTDOGV4PORT",
-    [string]$DaemonTaskName     = "PrintDog",
     [string]$InstallDir         = "C:\printdog",
-    [switch]$RemoveTestCert,
+    [switch]$KeepData,
+    [switch]$KeepTestCert,
     [switch]$DisableTestSigning,
-    [switch]$PurgeInstallDir
+    [switch]$NoSelfElevate
 )
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
-function Assert-Admin {
-    $current = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = [Security.Principal.WindowsPrincipal]::new($current)
-    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        throw "v4_dev_uninstall.ps1 must run elevated."
+# sc.exe reports status via exit codes we inspect ourselves; stop PowerShell
+# 7.3+ from turning a non-zero native exit into a terminating error.
+if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -Scope Global -ErrorAction SilentlyContinue) {
+    $PSNativeCommandUseErrorActionPreference = $false
+}
+
+$ServiceName    = "PrintDog"
+$LegacyTaskName = "PrintDog"
+$DriverName     = "PrintDog Virtual Printer"
+$EnvVarName     = "PRINTDOG_CONFIG"
+
+function Test-IsAdmin {
+    return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator
+    )
+}
+
+function Restart-ElevatedIfNeeded {
+    if ((Test-IsAdmin) -or $NoSelfElevate) {
+        return
+    }
+
+    Write-Host "Administrator privileges are required. Relaunching elevated..."
+    $argList = New-Object System.Collections.Generic.List[string]
+    $argList.Add("-NoProfile")
+    $argList.Add("-ExecutionPolicy")
+    $argList.Add("Bypass")
+    $argList.Add("-File")
+    $argList.Add($PSCommandPath)
+    foreach ($entry in $MyInvocation.BoundParameters.GetEnumerator()) {
+        if ($entry.Key -eq "NoSelfElevate") {
+            continue
+        }
+        if ($entry.Value -is [System.Management.Automation.SwitchParameter]) {
+            if ($entry.Value.IsPresent) {
+                $argList.Add("-$($entry.Key)")
+            }
+            continue
+        }
+        $argList.Add("-$($entry.Key)")
+        $argList.Add([string]$entry.Value)
+    }
+    $argList.Add("-NoSelfElevate")
+
+    try {
+        $proc = Start-Process -FilePath "powershell.exe" -ArgumentList $argList.ToArray() -Verb RunAs -Wait -PassThru
+        exit $proc.ExitCode
+    } catch {
+        Write-Error "Elevation was cancelled or failed: $($_.Exception.Message)"
+        exit 1
     }
 }
 
-function Test-CommandExists([string]$Name) {
-    return $null -ne (Get-Command $Name -ErrorAction SilentlyContinue)
-}
-
-function Test-DaemonTaskExists([string]$Name) {
-    if (Test-CommandExists "Get-ScheduledTask") {
-        return $null -ne (Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue)
+function Assert-SafeInstallDir([string]$Path) {
+    $full = [System.IO.Path]::GetFullPath($Path)
+    $root = [System.IO.Path]::GetPathRoot($full)
+    if ($full.TrimEnd("\") -eq $root.TrimEnd("\")) {
+        throw "Refusing to remove drive root: $full"
     }
-    & schtasks.exe /Query /TN $Name > $null 2>&1
-    return $LASTEXITCODE -eq 0
+    if ((Split-Path -Leaf $full) -ne "printdog") {
+        throw "Refusing to remove a directory not named 'printdog': $full"
+    }
+    return $full
 }
 
-Assert-Admin
+function Remove-PrintDogDir([string]$Path, [string]$Label) {
+    if (-not (Test-Path $Path)) {
+        Write-Host "    ${Label} not present: $Path"
+        return
+    }
+    $full = Assert-SafeInstallDir $Path
+    Remove-Item -LiteralPath $full -Recurse -Force
+    Write-Host "    Removed ${Label}: $full"
+}
+
+function Remove-PrintDogService([string]$ExePath) {
+    if (-not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
+        Write-Host "==> Service '$ServiceName' not present, skipping"
+        return
+    }
+
+    # Prefer the bundled binary: `service uninstall` stops then deletes the
+    # service and exits 0 even when it was already gone.
+    if (Test-Path $ExePath) {
+        try {
+            & $ExePath service uninstall
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "==> Removed service '$ServiceName'"
+                return
+            }
+            Write-Host "==> printdog.exe service uninstall exited $LASTEXITCODE; falling back to sc.exe"
+        } catch {
+            Write-Host "==> printdog.exe service uninstall failed: $($_.Exception.Message); falling back to sc.exe"
+        }
+    }
+
+    try { & sc.exe stop $ServiceName | Out-Null } catch {}
+    Start-Sleep -Seconds 1
+    try { & sc.exe delete $ServiceName | Out-Null } catch {}
+
+    if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
+        Write-Host "==> Service '$ServiceName' still present after removal attempt"
+    } else {
+        Write-Host "==> Removed service '$ServiceName'"
+    }
+}
+
+function Remove-LegacyTask([string]$Name) {
+    $task = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
+    if (-not $task) {
+        Write-Host "==> Legacy scheduled task '$Name' not present, skipping"
+        return
+    }
+    Write-Host "==> Removing legacy scheduled task '$Name'"
+    Stop-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $Name -Confirm:$false -ErrorAction SilentlyContinue
+}
+
+function Stop-DaemonProcesses([string]$ExePath) {
+    try {
+        $procs = @(Get-CimInstance Win32_Process -Filter "name='printdog.exe'" -ErrorAction Stop |
+            Where-Object { $_.ExecutablePath -eq $ExePath })
+    } catch {
+        $procs = @(Get-WmiObject Win32_Process -Filter "name='printdog.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.ExecutablePath -eq $ExePath })
+    }
+    foreach ($p in $procs) {
+        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Restart-ElevatedIfNeeded
+if (-not (Test-IsAdmin)) {
+    throw "v4_dev_uninstall.ps1 must run elevated."
+}
+
+$installExe = Join-Path $InstallDir "printdog.exe"
 
 # -----------------------------------------------------------------------
-# 0. Daemon scheduled task (stop + remove before driver/printer cleanup)
+# 0. Windows service + legacy scheduled task
 # -----------------------------------------------------------------------
-# Stopping the task first releases printdog.exe so any later file delete
-# under $InstallDir doesn't hit a sharing violation.
+# Removing the service first stops printdog.exe, so the later install-dir
+# delete doesn't hit a sharing violation on the locked binary.
 
-if (Test-DaemonTaskExists $DaemonTaskName) {
-    Write-Host "==> Stop + delete scheduled task '$DaemonTaskName'"
-    & schtasks.exe /End /TN $DaemonTaskName > $null 2>&1
-    if (Test-CommandExists "Stop-ScheduledTask") {
-        Stop-ScheduledTask -TaskName $DaemonTaskName -ErrorAction SilentlyContinue
-    }
-    Start-Sleep -Milliseconds 500
-    & schtasks.exe /Delete /TN $DaemonTaskName /F > $null 2>&1
-    if (Test-CommandExists "Unregister-ScheduledTask") {
-        Unregister-ScheduledTask -TaskName $DaemonTaskName -Confirm:$false -ErrorAction SilentlyContinue
-    }
-} else {
-    Write-Host "==> Scheduled task '$DaemonTaskName' not present, skipping"
-}
+Remove-PrintDogService $installExe
+Remove-LegacyTask $LegacyTaskName
 
-# Kill any orphan printdog.exe processes belonging to $InstallDir, in
-# case the task removal raced or the user started the daemon by hand.
-$expectedExe = Join-Path $InstallDir "printdog.exe"
-try {
-    $procs = @(Get-CimInstance Win32_Process -Filter "name='printdog.exe'" -ErrorAction Stop |
-        Where-Object { $_.ExecutablePath -eq $expectedExe })
-} catch {
-    $procs = @(Get-WmiObject Win32_Process -Filter "name='printdog.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.ExecutablePath -eq $expectedExe })
-}
-foreach ($p in $procs) {
-    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
-}
+# Kill any orphan printdog.exe still running from $InstallDir, in case a
+# foreground `printdog serve` was started by hand.
+Stop-DaemonProcesses $installExe
 
 # -----------------------------------------------------------------------
 # 1. Printer
@@ -180,9 +278,9 @@ $ours = $driverEntries | Where-Object {
 
 if ($ours) {
     foreach ($pkg in $ours) {
-        if (Get-PrinterDriver -Name "PrintDog Virtual Printer" -ErrorAction SilentlyContinue) {
-            Write-Host "==> Remove-PrinterDriver PrintDog Virtual Printer"
-            Remove-PrinterDriver -Name "PrintDog Virtual Printer"
+        if (Get-PrinterDriver -Name $DriverName -ErrorAction SilentlyContinue) {
+            Write-Host "==> Remove-PrinterDriver $DriverName"
+            Remove-PrinterDriver -Name $DriverName
         }
         Write-Host "==> pnputil /delete-driver $($pkg.Published) /uninstall /force"
         & pnputil.exe /delete-driver $pkg.Published /uninstall /force | Out-Host
@@ -198,7 +296,9 @@ if ($ours) {
 # 4. Test cert
 # -----------------------------------------------------------------------
 
-if ($RemoveTestCert) {
+if ($KeepTestCert) {
+    Write-Host "==> Keeping the test signing cert (-KeepTestCert)"
+} else {
     $subject = "CN=PrintDog Test Signing Cert"
     foreach ($path in @(
         "Cert:\CurrentUser\My",
@@ -225,22 +325,26 @@ if ($DisableTestSigning) {
 }
 
 # -----------------------------------------------------------------------
-# 6. Optional: purge staged daemon binary / runner
+# 6. PRINTDOG_CONFIG environment variable
 # -----------------------------------------------------------------------
-# Only the things v4_dev_install.ps1 wrote get removed. data/, files/,
-# and printdog.toml are left alone so re-installing keeps prior job
-# history and any hand-edited config. The user can rm -rf the whole
-# directory themselves if they want a truly clean slate.
 
-if ($PurgeInstallDir) {
-    Write-Host "==> Purging staged daemon files under $InstallDir"
-    foreach ($leaf in @("printdog.exe", "run-printdog.ps1", "printdog-task.xml")) {
-        $path = Join-Path $InstallDir $leaf
-        if (Test-Path $path) {
-            Write-Host "    rm $path"
-            Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-        }
-    }
+if ([Environment]::GetEnvironmentVariable($EnvVarName, "Machine")) {
+    [Environment]::SetEnvironmentVariable($EnvVarName, $null, "Machine")
+    Write-Host "==> Removed machine environment variable $EnvVarName"
+} else {
+    Write-Host "==> Machine environment variable $EnvVarName not set, skipping"
+}
+
+# -----------------------------------------------------------------------
+# 7. Install directory and data
+# -----------------------------------------------------------------------
+
+if ($KeepData) {
+    Write-Host "==> Keeping install directory and data (-KeepData): $InstallDir"
+} else {
+    Write-Host "==> Removing install directory and data"
+    Remove-PrintDogDir $InstallDir "install directory"
+    Remove-PrintDogDir (Join-Path $env:ProgramData "printdog") "ProgramData directory"
 }
 
 Write-Host ""

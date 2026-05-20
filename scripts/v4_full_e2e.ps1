@@ -19,13 +19,14 @@ P3-6 v4 真机全功能 e2e（install → 真打印 → 落库校验 → 可选 
   §2 install               scripts\v4_dev_install.ps1 -SkipBuild -ForceConfig
                           （-SkipInstall 跳；适合驱动已装好）
   §3 doctor                C:\printdog\printdog.exe driver doctor 期望 10 OK / 0 FAIL
-                          （admin 才能拿到 testsigning + scheduled task 两项；非 admin 期望 8 OK / 2 SKIP）
+                          （服务状态走 CIM 查询，非 admin 也能拿到；只有 testsigning
+                            那项需要 admin，非 admin 期望 9 OK / 1 SKIP）
   §4 baseline              GET /jobs?limit=50，记下当前 job id 集合
   §5 print                 .NET PrintDocument 直接打到 "PrintDog V4"，不动默认打印机；
                           内容含本次 run 的 marker，方便事后从 metadata.json 反查
   §6 verify                轮询 /jobs，等到一个不在 baseline 里、status=completed 的 job
                           （默认超时 90s；可 -PrintTimeoutSec 调整）
-  §7 cleanup (optional)    -CleanupAfter 才跑 v4_dev_uninstall.ps1 -PurgeInstallDir
+  §7 cleanup (optional)    -CleanupAfter 才跑 v4_dev_uninstall.ps1（默认彻底清理）
                           默认保留装好的 v4 给后续 dogfood 用
   §8 report                target\p3_6-report-YYYY-MM-DD\P3_6_VERIFY_REPORT.md
 
@@ -56,7 +57,7 @@ daemon health/jobs endpoint base；默认 http://127.0.0.1:631。
 转发给 v4_dev_install.ps1 的 -SkipBuild（默认会传，保留显式参数以便日后切换）。
 
 .PARAMETER CleanupAfter
-§7 跑 v4_dev_uninstall.ps1 -PurgeInstallDir。默认不跑（保留 v4 给 dogfood）。
+§7 跑 v4_dev_uninstall.ps1（默认彻底清理）。默认不跑（保留 v4 给 dogfood）。
 
 .PARAMETER KeepStaleQueue
 跳过 §0.5 stale queue 清理。默认会清是因为上一次跑残留的 Error/Retained job 会卡
@@ -713,7 +714,7 @@ if (-not $printOk) {
 # §7 cleanup (optional)
 # -----------------------------------------------------------------------
 if ($CleanupAfter) {
-    Write-Step "§7 v4_dev_uninstall (-PurgeInstallDir)"
+    Write-Step "§7 v4_dev_uninstall (full cleanup)"
     if (-not $script:IsAdmin) {
         Add-Summary "§7 v4_dev_uninstall" "SKIP" "no admin"
     } else {
@@ -724,7 +725,7 @@ if ($CleanupAfter) {
             "-File", $uninstallScript,
             "-PrinterName", $PrinterName,
             "-InstallDir", $InstallDir,
-            "-PurgeInstallDir"
+            "-NoSelfElevate"
         )
         $uninstallOk = Invoke-Logged "07_v4_uninstall.log" {
             & $launcher @uninstallArgs
