@@ -261,7 +261,7 @@ Start-Service Spooler
 **预防**：`scripts\v4_full_e2e.ps1` 默认在 §0.5 自动做这件事；要保留卡住 job 手动
 诊断时加 `-KeepStaleQueue`。
 
-**根因已修（2026-05-20，task #7）**：`driver/filter/src/com_filter.rs::run_filter_pipeline`
+**根因已修（2026-05-20）**：`driver/filter/src/com_filter.rs::run_filter_pipeline`
 现在在 `filter.run` 成功后显式 `RequestWriter` 取 Output 端口的 `IPrintWriteStream` 并
 `Close`（空输出文档——daemon 侧已消费 PDF）。spooler 收到 `Close` 才会把 spool 文件标
 completed → 不再产生 Error/Retained 残留。装上含此修复的 filter 后，本节只剩历史
