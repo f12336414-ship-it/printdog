@@ -7,11 +7,12 @@ Reverses what v4_dev_install.ps1 did and, by default, removes everything
 PrintDog left on the machine:
   1. Stop + delete the "PrintDog" Windows service.
   2. Remove a legacy "PrintDog" scheduled task, if one exists.
-  3. Remove the printer and its port.
+  3. Remove the v4 + legacy IPP printers and their ports.
   4. pnputil /delete-driver the PrintDog.inf driver package.
   5. Remove the self-signed test cert from My / TrustedPublisher / Root.
-  6. Remove the machine PRINTDOG_CONFIG environment variable.
-  7. Delete the install directory (C:\printdog) and %ProgramData%\printdog,
+  6. Remove legacy PrintDog firewall rules.
+  7. Remove the machine PRINTDOG_CONFIG environment variable.
+  8. Delete the install directory (C:\printdog) and %ProgramData%\printdog,
      including the SQLite DB, captured PDFs, logs, and config.
 
 The script self-elevates via UAC when not already running as admin.
@@ -64,6 +65,8 @@ if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -Scope Global -Er
 $ServiceName    = "PrintDog"
 $LegacyTaskName = "PrintDog"
 $DriverName     = "PrintDog Virtual Printer"
+$LegacyIppPrinterName = "PrintDog"
+$FirewallRulePrefix = "PrintDog IPP"
 $EnvVarName     = "PRINTDOG_CONFIG"
 
 function Test-IsAdmin {
@@ -173,6 +176,42 @@ function Remove-LegacyTask([string]$Name) {
     Unregister-ScheduledTask -TaskName $Name -Confirm:$false -ErrorAction SilentlyContinue
 }
 
+function Remove-PrinterIfPresent([string]$Name) {
+    if ([string]::IsNullOrWhiteSpace($Name)) {
+        return $null
+    }
+
+    $printer = Get-Printer -Name $Name -ErrorAction SilentlyContinue
+    if (-not $printer) {
+        Write-Host "==> Printer $Name not present, skipping"
+        return $null
+    }
+
+    $portName = $printer.PortName
+    Write-Host "==> Remove-Printer $Name"
+    Remove-Printer -Name $Name
+    return $portName
+}
+
+function Remove-PrinterPortIfUnused([string]$PortName) {
+    if ([string]::IsNullOrWhiteSpace($PortName)) {
+        return
+    }
+
+    $port = Get-PrinterPort -Name $PortName -ErrorAction SilentlyContinue
+    if (-not $port) {
+        return
+    }
+
+    $stillUsed = @(Get-Printer | Where-Object { $_.PortName -eq $PortName }).Count
+    if ($stillUsed -eq 0) {
+        Write-Host "==> Remove-PrinterPort $PortName"
+        Remove-PrinterPort -Name $PortName
+    } else {
+        Write-Host "==> Port $PortName still in use by another printer, leaving in place"
+    }
+}
+
 function Stop-DaemonProcesses([string]$ExePath) {
     try {
         $procs = @(Get-CimInstance Win32_Process -Filter "name='printdog.exe'" -ErrorAction Stop |
@@ -210,26 +249,23 @@ Stop-DaemonProcesses $installExe
 # 1. Printer
 # -----------------------------------------------------------------------
 
-if (Get-Printer -Name $PrinterName -ErrorAction SilentlyContinue) {
-    Write-Host "==> Remove-Printer $PrinterName"
-    Remove-Printer -Name $PrinterName
-} else {
-    Write-Host "==> Printer $PrinterName not present, skipping"
+$portsToPrune = New-Object System.Collections.Generic.List[string]
+foreach ($name in @($PrinterName, $LegacyIppPrinterName) | Select-Object -Unique) {
+    $portName = Remove-PrinterIfPresent $name
+    if ($portName -and -not $portsToPrune.Contains($portName)) {
+        $portsToPrune.Add($portName) | Out-Null
+    }
 }
 
 # -----------------------------------------------------------------------
 # 2. Port (only if unused by other printers)
 # -----------------------------------------------------------------------
 
-$port = Get-PrinterPort -Name $PortName -ErrorAction SilentlyContinue
-if ($port) {
-    $stillUsed = @(Get-Printer | Where-Object { $_.PortName -eq $PortName }).Count
-    if ($stillUsed -eq 0) {
-        Write-Host "==> Remove-PrinterPort $PortName"
-        Remove-PrinterPort -Name $PortName
-    } else {
-        Write-Host "==> Port $PortName still in use by another printer, leaving in place"
-    }
+if (-not $portsToPrune.Contains($PortName)) {
+    $portsToPrune.Add($PortName) | Out-Null
+}
+foreach ($portName in $portsToPrune) {
+    Remove-PrinterPortIfUnused $portName
 }
 
 # -----------------------------------------------------------------------
@@ -325,7 +361,15 @@ if ($DisableTestSigning) {
 }
 
 # -----------------------------------------------------------------------
-# 6. PRINTDOG_CONFIG environment variable
+# 6. Firewall
+# -----------------------------------------------------------------------
+
+Get-NetFirewallRule -DisplayName "$FirewallRulePrefix*" -ErrorAction SilentlyContinue |
+    Remove-NetFirewallRule -ErrorAction SilentlyContinue
+Write-Host "==> Removed firewall rules matching '$FirewallRulePrefix*'"
+
+# -----------------------------------------------------------------------
+# 7. PRINTDOG_CONFIG environment variable
 # -----------------------------------------------------------------------
 
 if ([Environment]::GetEnvironmentVariable($EnvVarName, "Machine")) {
@@ -336,7 +380,7 @@ if ([Environment]::GetEnvironmentVariable($EnvVarName, "Machine")) {
 }
 
 # -----------------------------------------------------------------------
-# 7. Install directory and data
+# 8. Install directory and data
 # -----------------------------------------------------------------------
 
 if ($KeepData) {

@@ -129,9 +129,18 @@ function Update-DriverVer([string]$InfPath) {
     # fields stay <= 65535 (INF fields are 16-bit) and increase monotonically
     # with wall-clock time.
     $now  = Get-Date
+    $utcNow = [DateTime]::UtcNow
+    $driverDate = if ($utcNow.Date -lt $now.Date) { $utcNow } else { $now }
     # InvariantCulture: on non-US Windows "/" renders as the locale date
     # separator (e.g. "-"); INF DriverVer must be MM/dd/yyyy with slashes.
-    $date = $now.ToString("MM/dd/yyyy", [System.Globalization.CultureInfo]::InvariantCulture)
+    #
+    # inf2cat validates DriverVer against its own concept of "today", which
+    # can behave like UTC on some hosts. On UTC+ timezones shortly after
+    # local midnight, a local-date DriverVer can be rejected as "future".
+    # Clamp only the *date* to not exceed UTC, but keep the local wall-clock
+    # components in the version tuple so successive local builds still sort
+    # upward across midnight.
+    $date = $driverDate.ToString("MM/dd/yyyy", [System.Globalization.CultureInfo]::InvariantCulture)
     $ver  = "1.{0}.{1}.{2}" -f `
         ($now.Year % 100), `
         ($now.Month * 100 + $now.Day), `

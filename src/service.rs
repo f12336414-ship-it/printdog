@@ -300,8 +300,17 @@ fn install(config_path: Option<&Path>) -> Result<()> {
         account_password: None,
     };
 
+    // `SERVICE_CONFIG_FAILURE_ACTIONS` is configured immediately after
+    // creation. The windows-service example requests a broader access mask
+    // here than CHANGE_CONFIG alone; on real Windows hosts the narrower mask
+    // can yield ERROR_ACCESS_DENIED when calling `ChangeServiceConfig2W` for
+    // failure actions even though description updates succeed.
+    let service_access = ServiceAccess::QUERY_CONFIG
+        | ServiceAccess::CHANGE_CONFIG
+        | ServiceAccess::START
+        | ServiceAccess::DELETE;
     let service = manager
-        .create_service(&info, ServiceAccess::CHANGE_CONFIG)
+        .create_service(&info, service_access)
         .context("failed to create the PrintDog service")?;
     service
         .set_description(SERVICE_DESCRIPTION)

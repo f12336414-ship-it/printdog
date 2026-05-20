@@ -19,6 +19,10 @@ if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -Scope Global -Er
 $ServiceName = "PrintDog"
 $LegacyTaskName = "PrintDog"
 $FirewallRulePrefix = "PrintDog IPP"
+$V4PrinterName = "PrintDog V4"
+$V4PortName = "PRINTDOGV4PORT"
+$V4DriverName = "PrintDog Virtual Printer"
+$TestCertSubject = "CN=PrintDog Test Signing Cert"
 $EnvVarName = "PRINTDOG_CONFIG"
 $PackageRoot = Split-Path -Parent $PSCommandPath
 $TranscriptStarted = $false
@@ -103,12 +107,17 @@ function Assert-SafeInstallDir([string]$Path) {
     return $full
 }
 
-function Remove-InternetPrinterPortIfUnused([string]$PortName) {
-    if (-not $PortName.StartsWith("http://", [System.StringComparison]::OrdinalIgnoreCase)) {
+function Remove-PrinterPortIfUnused([string]$PortName) {
+    if ([string]::IsNullOrWhiteSpace($PortName)) {
         return
     }
     if (-not (Get-Command Get-Printer -ErrorAction SilentlyContinue) -or
         -not (Get-Command Remove-PrinterPort -ErrorAction SilentlyContinue)) {
+        return
+    }
+
+    $port = Get-PrinterPort -Name $PortName -ErrorAction SilentlyContinue
+    if (-not $port) {
         return
     }
 
@@ -128,6 +137,32 @@ function Remove-InternetPrinterPortIfUnused([string]$PortName) {
             Write-Host "Removed printer port: $PortName"
         }
     }
+}
+
+function Remove-PrinterIfPresent([string]$Name) {
+    if ([string]::IsNullOrWhiteSpace($Name)) {
+        return $null
+    }
+
+    $printer = Get-Printer -Name $Name -ErrorAction SilentlyContinue
+    if (-not $printer) {
+        Write-Host "Printer not found: $Name"
+        return $null
+    }
+
+    $portName = $printer.PortName
+    try {
+        Remove-Printer -Name $Name -ErrorAction Stop
+    } catch {
+        Write-Host "Remove-Printer returned an error for '$Name', verifying final state: $($_.Exception.Message)"
+        Start-Sleep -Seconds 2
+        if (Get-Printer -Name $Name -ErrorAction SilentlyContinue) {
+            throw
+        }
+    }
+
+    Write-Host "Removed printer: $Name"
+    return $portName
 }
 
 function Remove-PrintDogService([string]$ExePath) {
@@ -173,6 +208,90 @@ function Remove-LegacyScheduledTask {
     }
 }
 
+function Get-PrintDogDriverPackages {
+    $drivers = & pnputil.exe /enum-drivers 2>&1
+    $current = @{
+        Published = $null
+        Original = $null
+    }
+    $driverEntries = New-Object System.Collections.ArrayList
+
+    foreach ($line in $drivers) {
+        $trimmed = "$line".Trim()
+        if (-not $trimmed) {
+            if ($current.Published -or $current.Original) {
+                $driverEntries.Add([object]$current) | Out-Null
+            }
+            $current = @{
+                Published = $null
+                Original = $null
+            }
+            continue
+        }
+
+        if ($trimmed -match '^[^:]+:\s*(.+)$') {
+            $value = $Matches[1].Trim()
+            if ($value -match '^oem\d+\.inf$') {
+                $current["Published"] = $value
+            } elseif ($value.ToLower() -eq "printdog.inf") {
+                $current["Original"] = $value
+            }
+        }
+    }
+
+    if ($current.Published -or $current.Original) {
+        $driverEntries.Add([object]$current) | Out-Null
+    }
+
+    return $driverEntries | Where-Object {
+        $_.Original -and $_.Original.Trim().ToLower() -eq "printdog.inf"
+    }
+}
+
+function Remove-PrintDogDriverPackages {
+    $packages = @(Get-PrintDogDriverPackages)
+    if ($packages.Count -eq 0) {
+        Write-Host "No PrintDog.inf driver packages found via pnputil."
+        return
+    }
+
+    foreach ($pkg in $packages) {
+        if (Get-PrinterDriver -Name $V4DriverName -ErrorAction SilentlyContinue) {
+            Write-Host "Removing printer driver: $V4DriverName"
+            Remove-PrinterDriver -Name $V4DriverName -ErrorAction SilentlyContinue
+        }
+
+        Write-Host "Removing driver package: $($pkg.Published)"
+        & pnputil.exe /delete-driver $pkg.Published /uninstall /force | Out-Host
+        if ($LASTEXITCODE -ne 0) {
+            throw "pnputil /delete-driver $($pkg.Published) failed with exit code $LASTEXITCODE"
+        }
+    }
+}
+
+function Remove-TestSigningCert {
+    foreach ($path in @(
+        "Cert:\CurrentUser\My",
+        "Cert:\LocalMachine\TrustedPublisher",
+        "Cert:\LocalMachine\Root"
+    )) {
+        if (-not (Test-Path $path)) {
+            continue
+        }
+
+        $certs = @(Get-ChildItem $path -ErrorAction SilentlyContinue |
+            Where-Object Subject -eq $TestCertSubject)
+        if ($certs.Count -eq 0) {
+            continue
+        }
+
+        foreach ($cert in $certs) {
+            Write-Host "Removing cert $($cert.Thumbprint) from $path"
+            Remove-Item -Path $cert.PSPath -Force
+        }
+    }
+}
+
 function Remove-PrintDogDir([string]$Path, [string]$Label) {
     if (-not (Test-Path $Path)) {
         Write-Host "${Label} not found: $Path"
@@ -212,25 +331,24 @@ try {
         }
 
     if (-not $SkipPrinter) {
-        Write-Step "Removing Windows printer"
-        $printer = Get-Printer -Name $PrinterName -ErrorAction SilentlyContinue
-        if ($printer) {
-            $portName = $printer.PortName
-            try {
-                Remove-Printer -Name $PrinterName -ErrorAction Stop
-            } catch {
-                Write-Host "Remove-Printer returned an error, verifying final state: $($_.Exception.Message)"
-                Start-Sleep -Seconds 2
-                if (Get-Printer -Name $PrinterName -ErrorAction SilentlyContinue) {
-                    throw
-                }
+        Write-Step "Removing Windows printers"
+        $portsToPrune = New-Object System.Collections.Generic.List[string]
+        foreach ($name in @($PrinterName, $V4PrinterName) | Select-Object -Unique) {
+            $portName = Remove-PrinterIfPresent $name
+            if ($portName -and -not $portsToPrune.Contains($portName)) {
+                $portsToPrune.Add($portName) | Out-Null
             }
-            Write-Host "Removed printer: $PrinterName"
-            Remove-InternetPrinterPortIfUnused $portName
-        } else {
-            Write-Host "Printer not found: $PrinterName"
+        }
+        if (-not $portsToPrune.Contains($V4PortName)) {
+            $portsToPrune.Add($V4PortName) | Out-Null
+        }
+        foreach ($portName in $portsToPrune) {
+            Remove-PrinterPortIfUnused $portName
         }
     }
+
+    Write-Step "Removing v4 driver packages"
+    Remove-PrintDogDriverPackages
 
     if (-not $SkipFirewall) {
         Write-Step "Removing firewall rules"
@@ -238,6 +356,9 @@ try {
             Remove-NetFirewallRule -ErrorAction SilentlyContinue
         Write-Host "Removed firewall rules matching '$FirewallRulePrefix*'"
     }
+
+    Write-Step "Removing test signing cert"
+    Remove-TestSigningCert
 
     Write-Step "Removing PRINTDOG_CONFIG environment variable"
     if ([Environment]::GetEnvironmentVariable($EnvVarName, "Machine")) {
