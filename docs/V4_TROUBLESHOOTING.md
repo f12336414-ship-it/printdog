@@ -95,26 +95,39 @@ shutdown /r /t 0
 
 **日切文件日志**：
 
+默认位置（文件名带进程 PID，同时存在的多个 filter 进程各写各的，不抢同一文件）：
+
 ```
-%ProgramData%\PrintDog\filter\filter.YYYY-MM-DD
+%ProgramData%\PrintDog\filter\filter-<pid>.YYYY-MM-DD.log
 ```
 
-由 `driver/filter/src/core/tracing_init.rs` 写入；filter DLL 被 spooler 每次
-加载都会触发 lazy init，重复加载幂等。
+配了 `[capture] log_dir`（见下）则改写到那个目录。由
+`driver/filter/src/core/tracing_init.rs` 写入；filter DLL 被 spooler 每次加载
+都会触发 lazy init，重复加载幂等。注意 `[capture] retention_days = 0` 会**关闭
+文件日志层**，只剩 OutputDebugString。
 
 **OutputDebugString 实时流**：跑 `DebugView`（Sysinternals）以 admin 启动，
 勾上 "Capture Global Win32"，搜 "PRINTDOG" 即可。
 
-**XPS dump**（看 spooler 给 filter 喂的原始 XPS）：
+**抓原始 XPS / PDF 副本 / 异常日志**（`[capture]` 配置段）：
 
-```powershell
-[Environment]::SetEnvironmentVariable("PRINTDOG_FILTER_DUMP_XPS_DIR", "C:\printdog\xps-dump", "Machine")
-# 重启 spooler 让 filter 重读环境变量
-Restart-Service Spooler
-# 之后每次打印都会落 C:\printdog\xps-dump\xps-<job_uuid>.xps
+在 `C:\printdog\printdog.toml` 加一段 `[capture]`（完整注释见仓库根的
+`printdog.example.toml`）：
+
+```toml
+[capture]
+pdf_dir = "D:/PrintDogOut"     # 渲染出的干净 PDF 副本（平铺）
+log_dir = "D:/PrintDogLogs"    # 滚动日志 + 每任务诊断
+retention_days = 7             # 日志保留天数；0 = 关诊断、只留 PDF + 异常日志
 ```
 
-dump 完记得删环境变量，会一直涨。
+`Restart-Service Spooler` 让 filter 重读配置。之后每个打印任务：
+- 整包 XPS 落 `log_dir\diagnostics\<job_uuid>\input.xps`；
+- ticket JSON 落同目录 `ticket.json`；
+- 渲染失败再落一份详细 `error.log`（含错误链 + HRESULT + ticket 摘要）；
+- 干净 PDF 副本落 `pdf_dir\printdog-<时间戳>-<id>.pdf`。
+
+`retention_days` 自动按天清理 `log_dir`，不会无限涨；异常日志不受其影响、恒保留。
 
 **PDF backend 切换**（pdfium 出问题时回退到 stub 透传 XPS 排除渲染问题）：
 
@@ -208,8 +221,8 @@ strict ACL 默认不放普通用户读，doctor #4 在这条路径上把 5 当�
 
 ## 9. PDF 内容不对（CJK 乱码 / 图片缺失 / 版面错位）
 
-先用 §5 的 `PRINTDOG_FILTER_DUMP_XPS_DIR` 抓原始 XPS 包，再用
-`PRINTDOG_FILTER_PDF_BACKEND=stub` 让 filter 把 XPS 直接当 payload 投递，对比：
+先用 §5 的 `[capture]` 段抓原始 XPS 包（落 `log_dir\diagnostics\<job_uuid>\input.xps`），
+再用 `PRINTDOG_FILTER_PDF_BACKEND=stub` 让 filter 把 XPS 直接当 payload 投递，对比：
 
 - stub 也错 → spooler 给的 XPS 本身就错（应用层问题）
 - stub 对 / pdfium 错 → 是 P2-3 的 XPS→PDF 映射 bug，把 dump 出来的 `.xps`

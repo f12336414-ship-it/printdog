@@ -19,6 +19,11 @@ name = "printdog_filter"
 printdog-wire = { path = "../../crates/printdog-wire" }
 anyhow = "1"
 
+# Filter-side capture config: parse the `[capture]` section out of the shared
+# `printdog.toml`. Only this section is read; all other sections are ignored.
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
 # XPS is an OPC ZIP container. We only need to peek at the central
 # directory to count <DocumentN>/Pages/<page>.fpage entries; default
 # features are enough (deflate + store).
@@ -70,6 +75,8 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Printing",
     # OutputDebugStringW for the tracing subscriber's debugger sink.
     "Win32_System_Diagnostics_Debug",
+    # GetLocalTime for capture-file timestamps (PDF filenames, error logs).
+    "Win32_System_SystemInformation",
 ] }
 windows-core = "0.58"
 tracing = "0.1"

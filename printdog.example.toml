@@ -104,6 +104,30 @@ max_ticket_bytes = 65536
 # Set to true to fall back to tokio's default ACL for local dev workflows.
 relax_acl_for_dev = false
 
+# v4 Render Filter capture (printdog_filter.dll, runs inside
+# PrintFilterPipelineSvc under the LocalService account). Read ONLY by the
+# filter — the daemon ignores this whole section. Entirely optional and
+# additive: omit [capture] and the filter behaves exactly as before (rolling
+# log under %ProgramData%\PrintDog\filter, no PDF copy kept).
+[capture]
+# Clean rendered-PDF copies are written here, flat, as
+# printdog-<localtime>-<job-id>.pdf. This is an audit/review copy only — the
+# job still prints normally through the daemon. Empty = don't keep PDF copies.
+pdf_dir = ""
+# Logs + per-job diagnostics directory. The rolling log sits at the top level
+# as filter-<pid>.<date>.log (PID in the name so concurrent filter processes
+# never collide); each job's input XPS, ticket JSON, and any exception log go
+# under diagnostics\<job_uuid>\. Empty = %ProgramData%\PrintDog\filter.
+log_dir = ""
+# Diagnostics retention in days. N > 0 prunes diagnostics + rolling logs in
+# log_dir older than N days. 0 = diagnostics OFF: only the clean PDF copy and
+# exception logs are written (no XPS, no ticket JSON, no rolling log). The
+# pdf_dir is never auto-pruned — manage it yourself. Default 7.
+retention_days = 7
+# Filter log level: error | warn | info | debug | trace. Empty = info. The
+# RUST_LOG environment variable still overrides this when set.
+log_level = "info"
+
 [[printers]]
 name = "default"
 driver = "system"

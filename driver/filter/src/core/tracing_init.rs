@@ -9,9 +9,13 @@
 //!   1. `OutputDebugStringW` — visible in Sysinternals DebugView with
 //!      "Capture Global Win32" enabled. Costs nothing when no debugger is
 //!      attached and works under LocalService.
-//!   2. Daily-rotated file at `%ProgramData%\PrintDog\filter\filter-YYYY-MM-DD`
-//!      (best effort — silently skipped if the directory cannot be created,
-//!      because a logging failure must NEVER take the spooler down).
+//!   2. Daily-rotated file `filter-<pid>.YYYY-MM-DD.log` in the capture log
+//!      directory (`[capture] log_dir`, else `%ProgramData%\PrintDog\filter`).
+//!      The filename carries the PID so concurrent `PrintFilterPipelineSvc`
+//!      processes never contend for the same file. Best effort — silently
+//!      skipped if the directory cannot be created, because a logging failure
+//!      must NEVER take the spooler down. Skipped entirely when
+//!      `[capture] retention_days = 0` ("diagnostics off").
 //!
 //! Init is gated behind `std::sync::Once`. `DllMain` MUST stay minimal
 //! (Windows loader-lock); callers invoke `ensure_tracing_initialized()` from
@@ -25,8 +29,8 @@ pub use windows_impl::ensure_tracing_initialized;
 
 #[cfg(windows)]
 mod windows_impl {
+    use crate::core::capture;
     use std::io::{self, Write};
-    use std::path::PathBuf;
     use std::sync::{Mutex, Once};
     use tracing_subscriber::EnvFilter;
     use tracing_subscriber::Layer;
@@ -53,8 +57,12 @@ mod windows_impl {
     type BoxedLayer = Box<dyn Layer<Registry> + Send + Sync + 'static>;
 
     fn install_subscriber() {
-        let env_filter = EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| EnvFilter::new("printdog_filter=info,info"));
+        // `RUST_LOG` wins; otherwise fall back to `[capture] log_level`, then
+        // `info`. This keeps an explicit env override available for debugging.
+        let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            let level = capture::config().log_level.as_deref().unwrap_or("info");
+            EnvFilter::new(format!("printdog_filter={level},{level}"))
+        });
 
         let odbg_layer: BoxedLayer = tracing_subscriber::fmt::layer()
             .with_ansi(false)
@@ -64,13 +72,17 @@ mod windows_impl {
 
         let mut layers: Vec<BoxedLayer> = vec![odbg_layer];
 
-        // File sink is best-effort: if ProgramData is unwritable (locked-down
+        // `retention_days = 0` means "diagnostics off" — skip the file sink
+        // entirely and keep only the OutputDebugString sink. Otherwise the
+        // file sink is best-effort: if the directory is unwritable (locked-down
         // host, AV interference) we keep the OutputDebugString sink alive.
-        if let Some((file_layer, guard)) = try_build_file_layer() {
-            if let Ok(mut slot) = FILE_GUARD.lock() {
-                *slot = Some(guard);
+        if capture::config().retention_days != 0 {
+            if let Some((file_layer, guard)) = try_build_file_layer() {
+                if let Ok(mut slot) = FILE_GUARD.lock() {
+                    *slot = Some(guard);
+                }
+                layers.push(file_layer);
             }
-            layers.push(file_layer);
         }
 
         // EnvFilter is added last so it short-circuits both layers. Compose
@@ -81,14 +93,19 @@ mod windows_impl {
     }
 
     fn try_build_file_layer() -> Option<(BoxedLayer, tracing_appender::non_blocking::WorkerGuard)> {
-        let dir = log_directory();
-        std::fs::create_dir_all(&dir).ok()?;
+        // `effective_log_dir` already probed writability and may have fallen
+        // back to `%ProgramData%`; create_dir_all here is a cheap re-assert.
+        let dir = capture::effective_log_dir();
+        std::fs::create_dir_all(dir).ok()?;
 
-        let appender = tracing_appender::rolling::RollingFileAppender::new(
-            tracing_appender::rolling::Rotation::DAILY,
-            &dir,
-            "filter",
-        );
+        // The PID in the filename prefix keeps concurrent filter processes off
+        // each other's files — `filter-<pid>.YYYY-MM-DD.log`.
+        let appender = tracing_appender::rolling::RollingFileAppender::builder()
+            .rotation(tracing_appender::rolling::Rotation::DAILY)
+            .filename_prefix(format!("filter-{}", std::process::id()))
+            .filename_suffix("log")
+            .build(dir)
+            .ok()?;
         let (nb, guard) = tracing_appender::non_blocking(appender);
         let layer: BoxedLayer = tracing_subscriber::fmt::layer()
             .with_ansi(false)
@@ -96,16 +113,6 @@ mod windows_impl {
             .with_writer(nb)
             .boxed();
         Some((layer, guard))
-    }
-
-    fn log_directory() -> PathBuf {
-        // ProgramData is the canonical machine-wide writable location and is
-        // writable by LocalService. Fall back to the literal path if the env
-        // var is missing (Windows always sets it, but be defensive).
-        let base = std::env::var_os("ProgramData")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-        base.join("PrintDog").join("filter")
     }
 
     /// `MakeWriter` that forwards each formatted record to `OutputDebugStringW`.
@@ -167,12 +174,6 @@ mod windows_impl {
             }
             // After init, a log call must not panic.
             tracing::info!("tracing_init smoke");
-        }
-
-        #[test]
-        fn log_directory_is_under_programdata() {
-            let p = log_directory();
-            assert!(p.ends_with("PrintDog\\filter") || p.ends_with("PrintDog/filter"));
         }
     }
 }
