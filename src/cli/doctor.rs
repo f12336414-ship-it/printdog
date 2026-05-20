@@ -646,8 +646,7 @@ fn parse_schtasks_query_list(text: &str) -> DaemonTaskStatus {
             out.scheduled_task_state = Some(rest.to_string());
         } else if let Some(rest) = strip_any_field(line, &["Task To Run:", "要运行的任务:"]) {
             out.task_to_run = Some(rest.to_string());
-        } else if let Some(rest) =
-            strip_any_field(line, &["Last Run Time:", "上次运行时间:"])
+        } else if let Some(rest) = strip_any_field(line, &["Last Run Time:", "上次运行时间:"])
         {
             out.last_run_time = Some(rest.to_string());
         } else if let Some(rest) = strip_any_field(line, &["Last Result:", "上次结果:"]) {

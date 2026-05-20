@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{BOOL, CLASS_E_NOAGGREGATION, E_POINTER, S_OK};
 use windows::Win32::Graphics::Printing::{
     IInterFilterCommunicator, IPrintPipelineFilter, IPrintPipelineFilter_Impl,
-    IPrintPipelineManagerControl, IPrintPipelinePropertyBag, IPrintReadStream,
+    IPrintPipelineManagerControl, IPrintPipelinePropertyBag, IPrintReadStream, IPrintWriteStream,
 };
 use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
 use windows::core::{GUID, HRESULT, IUnknown, Interface, Result, implement};
@@ -153,6 +153,24 @@ fn run_filter_pipeline(state_mutex: &Mutex<FilterState>) -> Result<()> {
             windows::core::Error::from(hr)
         })?;
     tracing::info!("[printdog_filter] filter run completed");
+
+    // The pipeline declares an `IPrintWriteStream` Output port
+    // (PrintDog-pipelineconfig.xml). PrintDog consumes the document on the
+    // daemon side, so we emit an empty output document — but the spooler
+    // still requires the configured output port to be acquired and `Close`d.
+    // If we skip it, the spooler treats the spool file as unfinished, marks
+    // it `Error,Retained`, and retries it forever, blocking the queue at
+    // Position 1 (see docs/V4_TROUBLESHOOTING.md §9.5).
+    let write_stream = request_output_write_stream(&communicator).map_err(|err| {
+        let hr: HRESULT = err.to_hresult();
+        tracing::error!(error = %err, hresult = ?hr, "[printdog_filter] request output writer failed");
+        windows::core::Error::from(hr)
+    })?;
+    tracing::info!("[printdog_filter] output writer acquired");
+    // SAFETY: `Close` finalizes the owned write stream; no further calls
+    // are made on it afterwards.
+    unsafe { write_stream.Close() };
+    tracing::info!("[printdog_filter] output writer closed");
     Ok(())
 }
 
@@ -181,6 +199,36 @@ fn request_input_read_stream(
     // SAFETY: `RequestReader` returns an owned COM pointer. Wrap it so the
     // original reference is released after QueryInterface below.
     let unknown = unsafe { IUnknown::from_raw(raw_reader) };
+    let stream = unknown.cast().map_err(FilterError::from)?;
+    Ok(stream)
+}
+
+/// Request the downstream `IPrintWriteStream` port configured in
+/// `PrintDog-pipelineconfig.xml`. The caller must `Close` the returned
+/// stream so the spooler considers the spool file finished.
+fn request_output_write_stream(
+    communicator: &IInterFilterCommunicator,
+) -> std::result::Result<IPrintWriteStream, crate::core::error::FilterError> {
+    use crate::core::error::FilterError;
+
+    let mut raw_writer: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the pipeline writes one owned COM interface pointer into the
+    // out parameter when the configured output port is available.
+    unsafe {
+        communicator
+            .RequestWriter(&mut raw_writer as *mut *mut c_void)
+            .map_err(FilterError::from)?;
+    }
+    tracing::info!("[printdog_filter] RequestWriter returned");
+    if raw_writer.is_null() {
+        return Err(FilterError::BadInput(
+            "IInterFilterCommunicator::RequestWriter returned null".to_string(),
+        ));
+    }
+
+    // SAFETY: `RequestWriter` returns an owned COM pointer. Wrap it so the
+    // original reference is released after QueryInterface below.
+    let unknown = unsafe { IUnknown::from_raw(raw_writer) };
     let stream = unknown.cast().map_err(FilterError::from)?;
     Ok(stream)
 }
