@@ -47,8 +47,9 @@ use crate::core::error::{FilterError, FilterResult};
 use crate::pdf::PdfWriter;
 use crate::ticket::ParsedPrintTicket;
 use crate::xps::{
-    FixedPage, GlyphRun, ImageFormat, ImageRef, ResolvedImage, extract_fixed_page_xml,
-    parse_fixed_page, px_to_pt, resolve_font, resolve_image,
+    FixedPage, FontMetrics, GlyphAdvance, GlyphRun, ImageFormat, ImageRef, ResolvedImage,
+    StrokePath, extract_fixed_page_xml, parse_fixed_page, parse_font_metrics, parse_indices,
+    px_to_pt, resolve_font, resolve_image,
 };
 use pdfium_render::prelude::*;
 use std::collections::HashMap;
@@ -56,7 +57,7 @@ use std::ffi::OsString;
 use std::io::{Cursor, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -67,12 +68,6 @@ use windows::core::PCWSTR;
 /// A4 in points (1 pt = 1/72 inch). 595.276 x 841.89.
 pub const A4_WIDTH_PTS: f32 = 595.276;
 pub const A4_HEIGHT_PTS: f32 = 841.89;
-
-/// pdfium's `FPDF_InitLibrary` must be called exactly once per process.
-/// `Pdfium::bind_to_system_library()` calls it under the hood, so we guard
-/// with this flag and only call once.
-static PDFIUM_BIND_ATTEMPTED: AtomicBool = AtomicBool::new(false);
-static PDFIUM_BIND_OK: AtomicBool = AtomicBool::new(false);
 
 fn current_module_directory() -> Option<PathBuf> {
     let mut module = HMODULE::default();
@@ -100,8 +95,12 @@ fn current_module_directory() -> Option<PathBuf> {
     }
 }
 
+/// Bind pdfium's dynamic library and construct a `Pdfium`. `Pdfium::new`
+/// calls `FPDF_InitLibrary` internally, so this MUST run at most once per
+/// process — see [`shared_pdfium`], which is the only caller.
 fn build_pdfium() -> FilterResult<Pdfium> {
-    let bindings = current_module_directory()
+    let dir = current_module_directory();
+    let bindings = dir
         .map(|dir| Pdfium::pdfium_platform_library_name_at_path(&dir))
         .filter(|candidate| candidate.is_file())
         .map_or_else(
@@ -118,19 +117,50 @@ fn build_pdfium() -> FilterResult<Pdfium> {
             },
         )
         .map_err(|e| {
-        PDFIUM_BIND_ATTEMPTED.store(true, Ordering::Release);
-        FilterError::Other(anyhow::anyhow!(
-            "pdfium.dll not loadable from DLL search path ({e}); \
-             drop pdfium.dll next to printdog_filter.dll"
-        ))
-    })?;
-    PDFIUM_BIND_ATTEMPTED.store(true, Ordering::Release);
-    PDFIUM_BIND_OK.store(true, Ordering::Release);
+            FilterError::Other(anyhow::anyhow!(
+                "pdfium.dll not loadable from DLL search path ({e}); \
+                 drop pdfium.dll next to printdog_filter.dll"
+            ))
+        })?;
     Ok(Pdfium::new(bindings))
 }
 
+/// `Pdfium` owns a `Box<dyn PdfiumLibraryBindings>` and is neither `Send`
+/// nor `Sync` — pdfium's `FPDF_*` API is single-threaded. This newtype lets
+/// the process-wide singleton live in a `static`.
+///
+/// SAFETY: the inner `Pdfium` is only ever reached through [`shared_pdfium`],
+/// which hands out a `&Mutex<SharedPdfium>`. Every caller locks that mutex
+/// before touching pdfium, so it is used by exactly one thread at a time.
+/// Under that discipline, transferring the handle between threads (what
+/// `Send` asserts) is sound.
+struct SharedPdfium(Pdfium);
+unsafe impl Send for SharedPdfium {}
+
+/// Process-wide `Pdfium` singleton, mutex-guarded.
+///
+/// pdfium's `FPDF_InitLibrary` must run exactly once per process; calling it
+/// again hangs. `PrintFilterPipelineSvc` reuses one filter process across
+/// many print jobs, so a per-`PdfiumWriter` `Pdfium` would re-init on the
+/// second job and deadlock. We bind pdfium lazily on first use and keep the
+/// instance for the life of the process (never dropped, so
+/// `FPDF_DestroyLibrary` never runs — the OS reclaims it at exit).
+///
+/// The result is cached: a binding failure (pdfium.dll missing) is recorded
+/// so `try_new` can still return `Err` and let callers fall back / skip.
+fn shared_pdfium() -> FilterResult<&'static Mutex<SharedPdfium>> {
+    static PDFIUM: OnceLock<Result<Mutex<SharedPdfium>, String>> = OnceLock::new();
+    match PDFIUM.get_or_init(|| {
+        build_pdfium()
+            .map(|p| Mutex::new(SharedPdfium(p)))
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(pdfium) => Ok(pdfium),
+        Err(msg) => Err(FilterError::Other(anyhow::anyhow!(msg.clone()))),
+    }
+}
+
 pub struct PdfiumWriter {
-    pdfium: Pdfium,
     /// Last rendered page count, exposed via [`page_count`] for tests.
     last_page_count: u32,
     bytes_written: u64,
@@ -138,9 +168,10 @@ pub struct PdfiumWriter {
 
 impl PdfiumWriter {
     pub fn try_new() -> FilterResult<Self> {
-        let pdfium = build_pdfium()?;
+        // Bind pdfium up-front so callers can fall back early when pdfium.dll
+        // is missing; the instance itself lives in the shared singleton.
+        shared_pdfium()?;
         Ok(Self {
-            pdfium,
             last_page_count: 0,
             bytes_written: 0,
         })
@@ -169,8 +200,13 @@ impl PdfWriter for PdfiumWriter {
             })
             .collect();
 
-        let mut doc = self
-            .pdfium
+        // pdfium's FPDF_* API is single-threaded; hold the process-wide lock
+        // for the whole render — the PdfDocument borrows the Pdfium handle.
+        let pdfium = shared_pdfium()?;
+        let guard = pdfium.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut doc = guard
+            .0
             .create_new_pdf()
             .map_err(|e| FilterError::Other(anyhow::anyhow!("pdfium create_new_pdf: {e}")))?;
 
@@ -178,7 +214,7 @@ impl PdfWriter for PdfiumWriter {
         // Helvetica per-run later, so they're recorded as warnings here, not
         // errors that abort the job.
         let helvetica = doc.fonts_mut().helvetica();
-        let font_cache = preload_fonts(&mut doc, xps_bytes, &parsed_pages);
+        let (font_cache, font_metrics) = preload_fonts(&mut doc, xps_bytes, &parsed_pages);
 
         // Resolve a ticket-derived paper size (in PDF points) to use when a
         // FixedPage doesn't carry usable Width/Height. Real producers almost
@@ -186,7 +222,9 @@ impl PdfWriter for PdfiumWriter {
         // also failed; A4 stays the final fallback.
         let ticket_paper_pts = ticket_paper_size_pts(ticket);
 
-        // Pass 3: emit pages.
+        // Pass 3: create one pdfium page per FixedPage, sized from the
+        // FixedPage (or the ticket / A4 fallback). Content is filled in
+        // Pass 4, where the shared `&doc` borrow it needs is available.
         for parsed in &parsed_pages {
             let size = match parsed {
                 Some(fp) if fp.width_px > 0.0 && fp.height_px > 0.0 => PdfPagePaperSize::Custom(
@@ -201,26 +239,24 @@ impl PdfWriter for PdfiumWriter {
                 },
             };
 
-            let mut page = doc
-                .pages_mut()
+            doc.pages_mut()
                 .create_page_at_end(size)
                 .map_err(|e| FilterError::Other(anyhow::anyhow!("pdfium create_page: {e}")))?;
-
-            if let Some(fp) = parsed {
-                render_glyphs(&mut page, helvetica, &font_cache, fp).map_err(|e| {
-                    FilterError::Other(anyhow::anyhow!("pdfium render_glyphs: {e}"))
-                })?;
-            }
         }
 
-        // Pass 4: place images. We do this in a separate loop so the doc
-        // borrow we pass into `PdfPageImageObject::new_from_jpeg_reader` is
-        // independent of the per-page mutable borrow. Pdfium pages are
-        // accessed by index here.
+        // Pass 4: fill page content — glyph runs, images, stroked paths.
+        // Split from Pass 3 because all three need a shared `&doc` borrow
+        // (font-metric queries for per-glyph advances, image/path object
+        // constructors) that can't coexist with Pass 3's per-page mutable
+        // borrow. Pdfium pages are accessed by index here.
         for (idx, parsed) in parsed_pages.iter().enumerate() {
             if let Some(fp) = parsed {
+                render_glyphs_on_page(&doc, idx as u16, helvetica, &font_cache, &font_metrics, fp);
                 if !fp.images.is_empty() {
                     place_images_on_page(&doc, idx as u16, xps_bytes, fp);
+                }
+                if !fp.strokes.is_empty() {
+                    place_strokes_on_page(&doc, idx as u16, fp);
                 }
             }
         }
@@ -258,14 +294,16 @@ impl PdfWriter for PdfiumWriter {
 }
 
 /// First pass: collect every unique `FontUri` referenced anywhere in the job
-/// and load it into the document. Returns the URI → token map. Failed loads
-/// are silently skipped (logged as warnings) — the renderer falls back to
+/// and load it into the document. Returns the URI → token map plus a URI →
+/// [`FontMetrics`] map (parsed from the same font bytes, used to recover
+/// glyph advances the XPS `Indices` leaves implicit). Failed loads are
+/// silently skipped (logged as warnings) — the renderer falls back to
 /// Helvetica for those runs.
 fn preload_fonts(
     doc: &mut PdfDocument<'_>,
     xps_bytes: &[u8],
     pages: &[Option<FixedPage>],
-) -> HashMap<String, PdfFontToken> {
+) -> (HashMap<String, PdfFontToken>, HashMap<String, FontMetrics>) {
     let mut uris: Vec<String> = Vec::new();
     for fp in pages.iter().flatten() {
         for run in &fp.glyph_runs {
@@ -277,21 +315,27 @@ fn preload_fonts(
         }
     }
     let mut cache: HashMap<String, PdfFontToken> = HashMap::with_capacity(uris.len());
+    let mut metrics: HashMap<String, FontMetrics> = HashMap::with_capacity(uris.len());
     let mut listed_fonts = false;
     for uri in uris {
         match resolve_font(xps_bytes, &uri) {
-            Some(bytes) => match doc.fonts_mut().load_true_type_from_bytes(&bytes, true) {
-                Ok(token) => {
-                    cache.insert(uri, token);
+            Some(bytes) => {
+                if let Some(m) = parse_font_metrics(&bytes) {
+                    metrics.insert(uri.clone(), m);
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        uri,
-                        error = %e,
-                        "[printdog_filter] pdfium font load failed; falling back to Helvetica"
-                    );
+                match doc.fonts_mut().load_true_type_from_bytes(&bytes, true) {
+                    Ok(token) => {
+                        cache.insert(uri, token);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            uri,
+                            error = %e,
+                            "[printdog_filter] pdfium font load failed; falling back to Helvetica"
+                        );
+                    }
                 }
-            },
+            }
             None => {
                 tracing::warn!(
                     uri,
@@ -304,7 +348,7 @@ fn preload_fonts(
             }
         }
     }
-    cache
+    (cache, metrics)
 }
 
 /// Diagnostic: when a Font/Image URI fails to resolve, list a sample of the
@@ -326,54 +370,135 @@ fn log_archive_listing(xps_bytes: &[u8], prefix: &str) {
     );
 }
 
-/// Place each glyph run from `fp` onto `page`. Each run picks a font:
-/// the cached embedded font for the run's `FontUri` if present, otherwise
-/// the built-in Helvetica.
+/// Place every glyph run of `fp` onto the pdfium page at `page_idx`. Each
+/// run picks a font: the cached embedded font for the run's `FontUri` if
+/// present, otherwise the built-in Helvetica.
 ///
 /// XPS coordinates have origin at top-left in px; PDF has origin at
 /// bottom-left in pt. Each glyph's baseline Y is therefore
 /// `(page_height_px - origin_y_px) * 72/96`.
-fn render_glyphs(
-    page: &mut PdfPage<'_>,
+fn render_glyphs_on_page(
+    doc: &PdfDocument<'_>,
+    page_idx: u16,
     fallback_font: PdfFontToken,
     font_cache: &HashMap<String, PdfFontToken>,
+    font_metrics: &HashMap<String, FontMetrics>,
     fp: &FixedPage,
-) -> Result<(), PdfiumError> {
+) {
+    let pages = doc.pages();
+    let mut page = match pages.get(page_idx) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(page_idx, error = %e, "[printdog_filter] page lookup failed; skipping glyphs");
+            return;
+        }
+    };
     for run in &fp.glyph_runs {
-        let chosen = run
-            .font_uri
-            .as_deref()
+        let uri = run.font_uri.as_deref();
+        let chosen = uri
             .and_then(|u| font_cache.get(u).copied())
             .unwrap_or(fallback_font);
-        place_text_run(page, chosen, fp.height_px, run)?;
+        let metrics = uri.and_then(|u| font_metrics.get(u));
+        if let Err(e) = place_text_run(&mut page, chosen, metrics, fp.height_px, run) {
+            tracing::warn!(error = %e, "[printdog_filter] glyph run placement failed; skipping");
+        }
     }
-    Ok(())
 }
 
-fn place_text_run(
-    page: &mut PdfPage<'_>,
+/// Place one `<Glyphs>` run.
+///
+/// When the run carries an `Indices` string that maps 1:1 to its
+/// `UnicodeString` characters **and** specifies at least one explicit
+/// advance, each glyph is emitted as its own text object at an X computed
+/// from the XPS advances (1/100 em). Passing only `UnicodeString` to pdfium
+/// lets it re-lay-out with its own metrics, ignoring the producer's explicit
+/// advances — the error accumulates left-to-right and shows as drift on the
+/// line. Runs with no explicit advance are placed as a single whole-run text
+/// object: pdfium's own metrics then match what the producer intended.
+fn place_text_run<'a>(
+    page: &mut PdfPage<'a>,
     font: PdfFontToken,
+    metrics: Option<&FontMetrics>,
     page_height_px: f32,
     run: &GlyphRun,
 ) -> Result<(), PdfiumError> {
-    let pdf_x = PdfPoints::new(px_to_pt(run.origin_x_px));
     let pdf_y = PdfPoints::new(px_to_pt((page_height_px - run.origin_y_px).max(0.0)));
     // Apply the picked-up uniform scale from the Canvas chain so transformed
     // text looks the right size; clamp to a sane minimum so a degenerate
     // matrix doesn't produce zero-pt text.
     let scaled_em = (run.font_em_size_px * run.ctm_scale).max(1.0);
     let font_size = PdfPoints::new(px_to_pt(scaled_em));
+    let color = parse_xps_fill(run.fill.as_deref());
+
+    let chars: Vec<char> = run.unicode_string.chars().collect();
+    let advances = run
+        .indices
+        .as_deref()
+        .and_then(parse_indices)
+        .filter(|specs| specs.len() == chars.len() && !chars.is_empty())
+        .filter(|specs| specs.iter().any(|g| g.advance.is_some()))
+        .and_then(|specs| resolve_glyph_advances(&specs, scaled_em, metrics));
+
+    if let Some(advances) = advances {
+        let mut x_px = run.origin_x_px;
+        for (i, ch) in chars.iter().enumerate() {
+            let mut buf = [0u8; 4];
+            let s: &str = ch.encode_utf8(&mut buf);
+            let mut obj = page.objects_mut().create_text_object(
+                PdfPoints::new(px_to_pt(x_px)),
+                pdf_y,
+                s,
+                font,
+                font_size,
+            )?;
+            if let Some(c) = color {
+                obj.set_fill_color(c)?;
+            }
+            x_px += advances[i];
+        }
+        return Ok(());
+    }
+
+    // Fallback: one text object for the whole run.
     let mut obj = page.objects_mut().create_text_object(
-        pdf_x,
+        PdfPoints::new(px_to_pt(run.origin_x_px)),
         pdf_y,
         run.unicode_string.as_str(),
         font,
         font_size,
     )?;
-    if let Some(color) = parse_xps_fill(run.fill.as_deref()) {
-        obj.set_fill_color(color)?;
+    if let Some(c) = color {
+        obj.set_fill_color(c)?;
     }
     Ok(())
+}
+
+/// Per-glyph advance widths, in XPS px, for a run being placed glyph-by-glyph.
+///
+/// An explicit `Indices` advance (1/100 em) is used directly. An omitted
+/// advance is recovered from the font's own `hmtx` metrics — exactly what
+/// the producer used when it left the entry blank. Returns `None` if any
+/// omitted glyph can't be resolved, so the caller falls back to whole-run
+/// layout rather than mispositioning the line.
+fn resolve_glyph_advances(
+    specs: &[GlyphAdvance],
+    scaled_em_px: f32,
+    metrics: Option<&FontMetrics>,
+) -> Option<Vec<f32>> {
+    let mut out = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let adv_px = match spec.advance {
+            Some(adv) => adv / 100.0 * scaled_em_px,
+            None => {
+                let em = metrics
+                    .zip(spec.glyph_index)
+                    .and_then(|(m, gid)| m.advance_em(gid))?;
+                em * scaled_em_px
+            }
+        };
+        out.push(adv_px);
+    }
+    Some(out)
 }
 
 /// Place each `<ImageBrush>` reference from `fp` onto the pdfium page at
@@ -442,6 +567,54 @@ fn place_image<'a>(
     ));
     obj.translate(pdf_x, pdf_y)?;
     page.objects_mut().add_image_object(obj)?;
+    Ok(())
+}
+
+/// Draw each stroked `<Path>` polyline from `fp` onto the pdfium page at
+/// `page_idx` as a path object — horizontal rules, signature underlines,
+/// table borders. XPS px → PDF pt and the top-left → bottom-left Y flip are
+/// applied per vertex.
+fn place_strokes_on_page(doc: &PdfDocument<'_>, page_idx: u16, fp: &FixedPage) {
+    let pages = doc.pages();
+    let mut page = match pages.get(page_idx) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(page_idx, error = %e, "[printdog_filter] page lookup failed; skipping strokes");
+            return;
+        }
+    };
+    for stroke in &fp.strokes {
+        if let Err(e) = place_stroke(doc, &mut page, fp.height_px, stroke) {
+            tracing::warn!(error = %e, "[printdog_filter] stroke placement failed; skipping");
+        }
+    }
+}
+
+fn place_stroke<'a>(
+    doc: &PdfDocument<'a>,
+    page: &mut PdfPage<'a>,
+    page_height_px: f32,
+    stroke: &StrokePath,
+) -> Result<(), PdfiumError> {
+    if stroke.points.len() < 2 {
+        return Ok(());
+    }
+    let color = parse_xps_fill(stroke.stroke.as_deref()).unwrap_or(PdfColor::new(0, 0, 0, 255));
+    // Clamp to a visible hairline so a near-zero StrokeThickness still prints.
+    let width = PdfPoints::new(px_to_pt(stroke.thickness_px).max(0.1));
+    let to_pt = |(x, y): (f32, f32)| {
+        (
+            PdfPoints::new(px_to_pt(x)),
+            PdfPoints::new(px_to_pt((page_height_px - y).max(0.0))),
+        )
+    };
+    let (x0, y0) = to_pt(stroke.points[0]);
+    let mut obj = PdfPagePathObject::new(doc, x0, y0, Some(color), Some(width), None)?;
+    for &p in &stroke.points[1..] {
+        let (x, y) = to_pt(p);
+        obj.line_to(x, y)?;
+    }
+    page.objects_mut().add_path_object(obj)?;
     Ok(())
 }
 
@@ -529,8 +702,9 @@ mod tests {
         assert!(sink.starts_with(b"%PDF-"), "valid PDF header");
         assert_eq!(writer.page_count(), 1);
 
-        let pdfium = build_pdfium().unwrap();
-        let doc = pdfium.load_pdf_from_byte_vec(sink, None).unwrap();
+        let pdfium = shared_pdfium().unwrap();
+        let guard = pdfium.lock().unwrap_or_else(|e| e.into_inner());
+        let doc = guard.0.load_pdf_from_byte_vec(sink, None).unwrap();
         assert_eq!(doc.pages().len() as u32, 1);
     }
 
@@ -593,8 +767,9 @@ mod tests {
         };
         writer.render_pages(&mut sink, &xps, 1, &ticket).unwrap();
 
-        let pdfium = build_pdfium().unwrap();
-        let doc = pdfium.load_pdf_from_byte_vec(sink, None).unwrap();
+        let pdfium = shared_pdfium().unwrap();
+        let guard = pdfium.lock().unwrap_or_else(|e| e.into_inner());
+        let doc = guard.0.load_pdf_from_byte_vec(sink, None).unwrap();
         let page = doc.pages().first().unwrap();
         let w_pt = page.width().value;
         let h_pt = page.height().value;

@@ -141,6 +141,90 @@ fn deobfuscate_odttf(mut bytes: Vec<u8>, key: &[u8; 16]) -> Vec<u8> {
     bytes
 }
 
+/// Horizontal glyph metrics parsed from a font's `hmtx` table.
+///
+/// XPS `<Glyphs Indices=…>` entries may omit the advance for a glyph, which
+/// means "use the font's own advance". pdfium honours that internally when
+/// it lays out a whole run, but it doesn't *expose* per-glyph advances for
+/// fonts loaded from bytes — so for runs we place glyph-by-glyph (to honour
+/// the *explicit* advances) we recover the omitted ones straight from the
+/// font binary here.
+#[derive(Debug, Clone)]
+pub struct FontMetrics {
+    units_per_em: u16,
+    /// `advanceWidth` per glyph, in font design units. `numberOfHMetrics`
+    /// long; glyph ids beyond it share the last entry's advance (the sfnt
+    /// `hmtx` monospace-tail convention).
+    advances: Vec<u16>,
+}
+
+impl FontMetrics {
+    /// Advance width of `glyph_id` as a fraction of the em square, e.g.
+    /// `1.0` for a full-width CJK glyph. `None` if metrics are unusable.
+    pub fn advance_em(&self, glyph_id: u16) -> Option<f32> {
+        if self.advances.is_empty() || self.units_per_em == 0 {
+            return None;
+        }
+        let idx = (glyph_id as usize).min(self.advances.len() - 1);
+        Some(self.advances[idx] as f32 / self.units_per_em as f32)
+    }
+}
+
+/// Parse the `head` / `hhea` / `hmtx` tables of an sfnt font (TrueType or
+/// CFF/OpenType) into a [`FontMetrics`]. Returns `None` for TrueType
+/// Collections or any malformed/short table directory — callers then fall
+/// back to whole-run layout.
+pub fn parse_font_metrics(bytes: &[u8]) -> Option<FontMetrics> {
+    let rd_u16 = |o: usize| -> Option<u16> {
+        bytes.get(o..o + 2).map(|b| u16::from_be_bytes([b[0], b[1]]))
+    };
+    let rd_u32 = |o: usize| -> Option<u32> {
+        bytes
+            .get(o..o + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+
+    // A TrueType Collection ("ttcf") wraps multiple fonts; not produced by
+    // XPS ODTTF embedding, so we don't attempt it.
+    if bytes.get(0..4) == Some(b"ttcf") {
+        return None;
+    }
+
+    let num_tables = rd_u16(4)? as usize;
+    let mut head_off = None;
+    let mut hhea_off = None;
+    let mut hmtx_off = None;
+    for i in 0..num_tables {
+        let rec = 12 + i * 16;
+        let tag = bytes.get(rec..rec + 4)?;
+        let off = rd_u32(rec + 8)? as usize;
+        match tag {
+            b"head" => head_off = Some(off),
+            b"hhea" => hhea_off = Some(off),
+            b"hmtx" => hmtx_off = Some(off),
+            _ => {}
+        }
+    }
+
+    // head.unitsPerEm is at byte 18; hhea.numberOfHMetrics at byte 34.
+    let units_per_em = rd_u16(head_off? + 18)?;
+    let num_h_metrics = rd_u16(hhea_off? + 34)? as usize;
+    let hmtx = hmtx_off?;
+
+    // hmtx is `numberOfHMetrics` longHorMetric records: u16 advance, i16 lsb.
+    let mut advances = Vec::with_capacity(num_h_metrics);
+    for i in 0..num_h_metrics {
+        advances.push(rd_u16(hmtx + i * 4)?);
+    }
+    if advances.is_empty() || units_per_em == 0 {
+        return None;
+    }
+    Some(FontMetrics {
+        units_per_em,
+        advances,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +371,44 @@ mod tests {
     #[test]
     fn resolve_returns_none_for_garbage_zip() {
         assert!(resolve_font(b"not a zip", "/x.ttf").is_none());
+    }
+
+    #[test]
+    fn parse_font_metrics_reads_advances() {
+        fn put_rec(buf: &mut [u8], idx: usize, tag: &[u8; 4], off: usize, len: usize) {
+            let r = 12 + idx * 16;
+            buf[r..r + 4].copy_from_slice(tag);
+            buf[r + 8..r + 12].copy_from_slice(&(off as u32).to_be_bytes());
+            buf[r + 12..r + 16].copy_from_slice(&(len as u32).to_be_bytes());
+        }
+        let advances = [1000u16, 500, 250];
+        let (head_len, hhea_len) = (54usize, 36usize);
+        let dir_len = 12 + 3 * 16;
+        let head_off = dir_len;
+        let hhea_off = head_off + head_len;
+        let hmtx_off = hhea_off + hhea_len;
+        let mut buf = vec![0u8; hmtx_off + advances.len() * 4];
+        buf[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        buf[4..6].copy_from_slice(&3u16.to_be_bytes());
+        put_rec(&mut buf, 0, b"head", head_off, head_len);
+        put_rec(&mut buf, 1, b"hhea", hhea_off, hhea_len);
+        put_rec(&mut buf, 2, b"hmtx", hmtx_off, advances.len() * 4);
+        buf[head_off + 18..head_off + 20].copy_from_slice(&2048u16.to_be_bytes());
+        buf[hhea_off + 34..hhea_off + 36].copy_from_slice(&(advances.len() as u16).to_be_bytes());
+        for (i, &a) in advances.iter().enumerate() {
+            buf[hmtx_off + i * 4..hmtx_off + i * 4 + 2].copy_from_slice(&a.to_be_bytes());
+        }
+        let m = parse_font_metrics(&buf).expect("metrics");
+        assert!((m.advance_em(0).unwrap() - 1000.0 / 2048.0).abs() < 1e-6);
+        assert!((m.advance_em(1).unwrap() - 500.0 / 2048.0).abs() < 1e-6);
+        // A glyph id past numberOfHMetrics shares the last record's advance.
+        assert!((m.advance_em(99).unwrap() - 250.0 / 2048.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_font_metrics_rejects_ttc_and_garbage() {
+        assert!(parse_font_metrics(b"ttcf____________").is_none());
+        assert!(parse_font_metrics(b"junk").is_none());
     }
 
     #[test]

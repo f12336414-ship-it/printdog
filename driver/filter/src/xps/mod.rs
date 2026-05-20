@@ -23,8 +23,11 @@ pub mod print_ticket;
 pub mod reader;
 pub mod transform;
 
-pub use fonts::resolve_font;
-pub use glyphs::{FixedPage, GlyphRun, ImageRef, parse_fixed_page, px_to_pt};
+pub use fonts::{FontMetrics, parse_font_metrics, resolve_font};
+pub use glyphs::{
+    FixedPage, GlyphAdvance, GlyphRun, ImageRef, StrokePath, parse_fixed_page, parse_indices,
+    px_to_pt,
+};
 pub use images::{ImageFormat, ResolvedImage, resolve_image};
 pub use page_count::count_pages;
 pub use page_extract::extract_fixed_page_xml;

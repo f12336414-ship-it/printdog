@@ -67,6 +67,20 @@ pub struct GlyphRun {
     pub ctm_scale: f32,
 }
 
+/// One glyph's placement spec parsed from a `<Glyphs Indices=…>` entry.
+///
+/// XPS `Indices` drives per-glyph layout. Ignoring it makes CJK runs drift:
+/// the renderer's own font-metric advances diverge from the producer's, and
+/// the error accumulates left-to-right across the line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlyphAdvance {
+    /// Glyph index into the font, when the entry specified one.
+    pub glyph_index: Option<u16>,
+    /// Advance width in **1/100 em** units, when the entry specified one.
+    /// `None` means "use the font's own advance for this glyph".
+    pub advance: Option<f32>,
+}
+
 /// A single `<Path>` whose `Fill` is an `<ImageBrush>`. The brush's
 /// `ImageSource` is captured along with the page-coordinate rectangle the
 /// brush is applied over.
@@ -81,6 +95,19 @@ pub struct ImageRef {
     pub height_px: f32,
 }
 
+/// A stroked `<Path>` — a polyline (horizontal rules, signature underlines,
+/// table borders) that carries a `Stroke` color rather than an image fill.
+/// Captured as page-coordinate points so the renderer can draw it directly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StrokePath {
+    /// Polyline vertices in page coordinates (XPS px, post-CTM).
+    pub points: Vec<(f32, f32)>,
+    /// `#AARRGGBB` or `#RRGGBB`; `None` defaults to black.
+    pub stroke: Option<String>,
+    /// Stroke width in page px (XPS `StrokeThickness` × CTM uniform scale).
+    pub thickness_px: f32,
+}
+
 /// One parsed FixedPage.
 #[derive(Debug, Default, Clone)]
 pub struct FixedPage {
@@ -88,6 +115,7 @@ pub struct FixedPage {
     pub height_px: f32,
     pub glyph_runs: Vec<GlyphRun>,
     pub images: Vec<ImageRef>,
+    pub strokes: Vec<StrokePath>,
 }
 
 /// XPS-px → PDF-pt.
@@ -234,7 +262,15 @@ fn handle_open(e: &BytesStart<'_>, state: &mut ParserState, out: &mut FixedPage,
             }
         }
         "Glyphs" => {
-            let unicode = attr_string(e, b"UnicodeString").unwrap_or_default();
+            let mut unicode = attr_string(e, b"UnicodeString").unwrap_or_default();
+            // XPS escapes a UnicodeString whose literal text begins with '{'
+            // by prefixing an empty brace pair "{}". Strip that escape so the
+            // run carries only the text meant to render: otherwise the two
+            // escape characters print as literal garbage and the Indices↔char
+            // count no longer lines up 1:1.
+            if let Some(rest) = unicode.strip_prefix("{}") {
+                unicode = rest.to_string();
+            }
             // XPS spec allows empty UnicodeString (e.g. for glyph-cluster
             // -only runs); skip them.
             if unicode.is_empty() {
@@ -259,17 +295,43 @@ fn handle_open(e: &BytesStart<'_>, state: &mut ParserState, out: &mut FixedPage,
                 ctm_scale: local_ctm.approx_uniform_scale(),
             });
         }
-        "Path" if !self_close => {
+        "Path" => {
             let inline = attr_string(e, b"RenderTransform").and_then(|s| parse_matrix(&s));
             let path_ctm = match inline {
                 Some(t) => state.current().compose(t),
                 None => state.current(),
             };
-            let rect = attr_string(e, b"Data").and_then(|d| parse_path_rect(&d));
-            state.pending_path = Some(PendingPath {
-                ctm: path_ctm,
-                rect,
-            });
+            let data = attr_string(e, b"Data");
+
+            // Stroked path (horizontal rules, signature underlines, table
+            // borders): emit a polyline straight away. Self-closed `<Path/>`
+            // reach here too — the image-brush branch below skips them, but a
+            // stroked rule is usually self-closed and must still render.
+            if let Some(stroke) = attr_string(e, b"Stroke") {
+                if let Some(pts) = data.as_deref().and_then(parse_path_polyline) {
+                    let mapped: Vec<(f32, f32)> =
+                        pts.iter().map(|&(x, y)| path_ctm.apply(x, y)).collect();
+                    if mapped.len() >= 2 {
+                        let thickness = attr_f32(e, b"StrokeThickness").unwrap_or(1.0)
+                            * path_ctm.approx_uniform_scale();
+                        out.strokes.push(StrokePath {
+                            points: mapped,
+                            stroke: Some(stroke),
+                            thickness_px: thickness.max(0.0),
+                        });
+                    }
+                }
+            }
+
+            // Image-brush path: stash geometry, commit when an `<ImageBrush>`
+            // lands. Only a non-self-closed `<Path>` can carry a `<Path.Fill>`.
+            if !self_close {
+                let rect = data.as_deref().and_then(parse_path_rect);
+                state.pending_path = Some(PendingPath {
+                    ctm: path_ctm,
+                    rect,
+                });
+            }
         }
         "Path.Fill" if state.pending_path.is_some() => {
             state.in_path_fill = true;
@@ -442,6 +504,136 @@ fn parse_path_rect(data: &str) -> Option<Rect> {
         w: w?.abs(),
         h: h?.abs(),
     })
+}
+
+/// Tokenize an XPS `<Path>` `Data` string: split on whitespace and commas,
+/// and emit each ASCII letter as its own one-char token (path commands).
+fn tokenize_path_data(data: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in data.chars() {
+        if ch.is_ascii_alphabetic() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            tokens.push(ch.to_string());
+        } else if ch == ',' || ch.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+/// Parse an XPS `<Path>` `Data` string as an open polyline — the sequence of
+/// points visited by `M`/`L`/`H`/`V` (absolute) and `m`/`l`/`h`/`v`
+/// (relative) commands, with `Z`/`z` closing back to the sub-path start.
+///
+/// Curve and arc commands (`C`/`Q`/`S`/`T`/`A`) can't lower to a polyline
+/// faithfully, so encountering one aborts the whole parse (`None`) rather
+/// than emitting a wrong shape. Used for stroked rules and underlines.
+fn parse_path_polyline(data: &str) -> Option<Vec<(f32, f32)>> {
+    let tokens = tokenize_path_data(data);
+    let mut pts: Vec<(f32, f32)> = Vec::new();
+    let mut cur = (0.0f32, 0.0f32);
+    let mut sub_start = (0.0f32, 0.0f32);
+    let mut i = 0;
+    let num = |t: Option<&String>| t.and_then(|s| s.parse::<f32>().ok());
+    while i < tokens.len() {
+        match tokens[i].as_str() {
+            cmd @ ("M" | "m" | "L" | "l") => {
+                let rel = cmd == "m" || cmd == "l";
+                // First pair after M/m opens the sub-path; further pairs are
+                // implicit line segments, matching the XPS/SVG grammar.
+                let mut is_moveto = cmd == "M" || cmd == "m";
+                i += 1;
+                while let (Some(x), Some(y)) = (num(tokens.get(i)), num(tokens.get(i + 1))) {
+                    cur = if rel { (cur.0 + x, cur.1 + y) } else { (x, y) };
+                    if is_moveto {
+                        sub_start = cur;
+                        is_moveto = false;
+                    }
+                    pts.push(cur);
+                    i += 2;
+                }
+            }
+            cmd @ ("H" | "h") => {
+                let rel = cmd == "h";
+                i += 1;
+                while let Some(x) = num(tokens.get(i)) {
+                    cur = if rel { (cur.0 + x, cur.1) } else { (x, cur.1) };
+                    pts.push(cur);
+                    i += 1;
+                }
+            }
+            cmd @ ("V" | "v") => {
+                let rel = cmd == "v";
+                i += 1;
+                while let Some(y) = num(tokens.get(i)) {
+                    cur = if rel { (cur.0, cur.1 + y) } else { (cur.0, y) };
+                    pts.push(cur);
+                    i += 1;
+                }
+            }
+            "Z" | "z" => {
+                cur = sub_start;
+                pts.push(cur);
+                i += 1;
+            }
+            // Curves/arcs can't be a polyline — refuse the whole path.
+            "C" | "c" | "Q" | "q" | "S" | "s" | "T" | "t" | "A" | "a" => return None,
+            _ => i += 1,
+        }
+    }
+    if pts.len() >= 2 { Some(pts) } else { None }
+}
+
+/// Parse a `<Glyphs Indices=…>` value into one [`GlyphAdvance`] per glyph.
+///
+/// `Indices` entries are `;`-separated; each is
+/// `[(cluster)][GlyphIndex][,[Advance][,uOffset[,vOffset]]]`.
+/// We only need `GlyphIndex` and `Advance` (1/100 em) for per-glyph X layout.
+///
+/// Returns `None` — telling the caller to fall back to whole-run layout —
+/// when the run uses cluster maps (`(m:n)` prefixes), since then the entry
+/// count no longer lines up 1:1 with `UnicodeString` characters.
+pub fn parse_indices(indices: &str) -> Option<Vec<GlyphAdvance>> {
+    let mut out = Vec::new();
+    for entry in indices.split(';') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        // Clustered run — entry/char counts diverge; bail to whole-run layout.
+        if entry.contains('(') {
+            return None;
+        }
+        let mut parts = entry.split(',');
+        let glyph_index = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<u16>().ok());
+        let advance = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<f32>().ok());
+        if glyph_index.is_none() && advance.is_none() {
+            return None;
+        }
+        out.push(GlyphAdvance {
+            glyph_index,
+            advance,
+        });
+    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 /// Parse `Viewport="x,y,w,h"` from an ImageBrush.
@@ -676,5 +868,107 @@ mod tests {
         assert!((r.y - 60.0).abs() < 1e-3);
         assert!((r.w - 80.0).abs() < 1e-3);
         assert!((r.h - 90.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn self_closed_stroked_path_emits_polyline() {
+        // The exact shape MXDC emits for a horizontal rule — and self-closed,
+        // which the old parser dropped entirely.
+        let xml = r##"<FixedPage Width="800" Height="1000">
+            <Path Data="M 95.04,148 L 764,148"
+                  Stroke="#ff000000" StrokeThickness="0.96" />
+          </FixedPage>"##;
+        let page = parse_fixed_page(xml).unwrap();
+        assert_eq!(page.strokes.len(), 1);
+        let s = &page.strokes[0];
+        assert_eq!(s.points.len(), 2);
+        assert!((s.points[0].0 - 95.04).abs() < 1e-3);
+        assert!((s.points[0].1 - 148.0).abs() < 1e-3);
+        assert!((s.points[1].0 - 764.0).abs() < 1e-3);
+        assert!((s.points[1].1 - 148.0).abs() < 1e-3);
+        assert!((s.thickness_px - 0.96).abs() < 1e-3);
+        assert_eq!(s.stroke.as_deref(), Some("#ff000000"));
+    }
+
+    #[test]
+    fn image_brush_path_is_not_captured_as_stroke() {
+        let xml = r##"<FixedPage Width="800" Height="1000">
+            <Path Data="M 0,0 H 100 V 100 H 0 Z">
+              <Path.Fill>
+                <ImageBrush ImageSource="/Resources/Images/0.jpg"
+                            Viewbox="0,0,100,100" Viewport="0,0,100,100" />
+              </Path.Fill>
+            </Path>
+          </FixedPage>"##;
+        let page = parse_fixed_page(xml).unwrap();
+        assert_eq!(page.strokes.len(), 0);
+        assert_eq!(page.images.len(), 1);
+    }
+
+    #[test]
+    fn canvas_transform_applies_to_stroke_points() {
+        let xml = r##"<FixedPage Width="800" Height="1000">
+            <Canvas RenderTransform="1,0,0,1,10,20">
+              <Path Data="M 0,0 L 100,0" Stroke="#ff112233" StrokeThickness="2" />
+            </Canvas>
+          </FixedPage>"##;
+        let page = parse_fixed_page(xml).unwrap();
+        assert_eq!(page.strokes.len(), 1);
+        let s = &page.strokes[0];
+        assert!((s.points[0].0 - 10.0).abs() < 1e-3);
+        assert!((s.points[0].1 - 20.0).abs() < 1e-3);
+        assert!((s.points[1].0 - 110.0).abs() < 1e-3);
+        assert!((s.points[1].1 - 20.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn parse_path_polyline_handles_h_v_and_close() {
+        let pts = parse_path_polyline("M 10,10 H 50 V 40 Z").unwrap();
+        assert_eq!(
+            pts,
+            vec![(10.0, 10.0), (50.0, 10.0), (50.0, 40.0), (10.0, 10.0)]
+        );
+    }
+
+    #[test]
+    fn parse_path_polyline_rejects_bezier() {
+        assert!(parse_path_polyline("M 0,0 C 1,1 2,2 3,3").is_none());
+    }
+
+    #[test]
+    fn parse_indices_reads_glyph_and_advance() {
+        let v = parse_indices("21,51;19,51;23").unwrap();
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0], GlyphAdvance { glyph_index: Some(21), advance: Some(51.0) });
+        assert_eq!(v[1], GlyphAdvance { glyph_index: Some(19), advance: Some(51.0) });
+        assert_eq!(v[2], GlyphAdvance { glyph_index: Some(23), advance: None });
+    }
+
+    #[test]
+    fn parse_indices_allows_omitted_advance_run() {
+        let v = parse_indices("3;3;3;5843;13877").unwrap();
+        assert_eq!(v.len(), 5);
+        assert!(v.iter().all(|g| g.advance.is_none()));
+        assert_eq!(v[3].glyph_index, Some(5843));
+    }
+
+    #[test]
+    fn parse_indices_bails_on_cluster_map() {
+        assert!(parse_indices("(2:1)21,51;19,51").is_none());
+    }
+
+    #[test]
+    fn unicode_string_strips_brace_escape_prefix() {
+        let xml = r##"<FixedPage Width="100" Height="100">
+            <Glyphs OriginX="0" OriginY="0" FontRenderingEmSize="12"
+                    UnicodeString="{}{2024}" />
+            <Glyphs OriginX="0" OriginY="20" FontRenderingEmSize="12"
+                    UnicodeString="plain" />
+          </FixedPage>"##;
+        let page = parse_fixed_page(xml).unwrap();
+        // Leading "{}" escape removed; the content brace pair is kept.
+        assert_eq!(page.glyph_runs[0].unicode_string, "{2024}");
+        // A string without the escape is untouched.
+        assert_eq!(page.glyph_runs[1].unicode_string, "plain");
     }
 }
