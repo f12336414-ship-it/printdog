@@ -164,8 +164,15 @@ $script:IsAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::A
 $prereq += "admin = $script:IsAdmin"
 
 $rustc = Get-Command rustc -ErrorAction SilentlyContinue
-$prereq += "rustc = $($rustc.Source)"
-if ($rustc) { $prereq += "rustc_version = $(& rustc -V 2>&1)" }
+if ($rustc) {
+    $prereq += "rustc = $($rustc.Source)"
+    $prereq += "rustc_version = $(& rustc -V 2>&1)"
+} else {
+    # A clean target machine has no Rust toolchain. rustc is only needed
+    # for the §1/§2 cargo builds; under -SkipSanity -SkipInstall it is not.
+    # Set-StrictMode would throw on $rustc.Source if we dereferenced $null.
+    $prereq += "rustc = (not found; only needed for §1/§2 cargo builds)"
+}
 
 $pdfiumRepo = Join-Path $Repo "target\release\pdfium.dll"
 $prereq += "pdfium_dll_present = $(Test-Path $pdfiumRepo) ($pdfiumRepo)"

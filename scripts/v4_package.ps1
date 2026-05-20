@@ -1,0 +1,403 @@
+﻿<#
+.SYNOPSIS
+printdog v4 driver — 开发机打包器：把 v4 虚拟打印机驱动打成一个无需 WDK 的
+自包含部署文件夹。
+
+.DESCRIPTION
+在开发机上跑（需要 Windows WDK 提供 inf2cat / signtool；不需要管理员）。
+把平时由目标机现场做的两步——inf2cat 生成驱动目录 .cat、signtool 代码签名
+——挪到这里完成，于是目标机只用 Windows 自带工具即可安装。
+
+产物：target\dist\printdog-v4-deploy\（+ 同名 zip），拷到任意干净 Windows
+测试机，双击 INSTALL.cmd 即装。
+
+各段：
+  A 预检   解析路径、确认仓库根、提前找到 signtool + inf2cat。
+  B 构建   cargo build --release + cargo build --release -p printdog-filter。
+  C pdfium 校验 target\<Configuration>\pdfium.dll 存在。
+  D 暂存   驱动文件集复制进 target\dist\v4-pkg-staging\。
+  E 证书+签 DLL  找/建签名证书，signtool 签 printdog_filter.dll。
+  F inf2cat 生成 PrintDog.cat。
+  G 签 CAT signtool 签 PrintDog.cat。
+  H 证书   导出公钥证书 PrintDog-cert.cer（DER，不含私钥）。
+  I 布局   按部署树拷文件、生成 INSTALL.cmd + README-DEPLOY.txt。
+  J 打包   Compress-Archive 出 zip。
+
+目标机仍需开 Windows 测试签名模式并重启一次（证书是自签的，不是 WHQL/EV）。
+本脚本只消除 WDK 依赖，不消除测试签名。
+
+.PARAMETER SkipBuild
+跳过 cargo build，直接用 target\<Configuration>\ 下已有的产物。
+
+.PARAMETER Configuration
+cargo build profile，默认 release。
+
+.PARAMETER SkipZip
+不生成 zip，只留下 printdog-v4-deploy\ 文件夹。
+
+.EXAMPLE
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v4_package.ps1
+#>
+param(
+    [switch]$SkipBuild,
+    [string]$Configuration = "release",
+    [switch]$SkipZip
+)
+
+$ErrorActionPreference = "Stop"
+Set-StrictMode -Version Latest
+
+function ConvertTo-CrLf([string]$Text) {
+    return (($Text -replace "`r`n", "`n") -replace "`n", "`r`n")
+}
+
+# =======================================================================
+# A. 预检
+# =======================================================================
+$Repo = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$DriverInfDir = Join-Path $Repo "driver\inf"
+if (-not (Test-Path $DriverInfDir)) {
+    throw "看起来不是 printdog 仓库根：缺 driver\inf\。当前推断仓库根=$Repo"
+}
+
+$DistRoot  = Join-Path $Repo "target\dist"
+$PkgStage  = Join-Path $DistRoot "v4-pkg-staging"
+$DeployDir = Join-Path $DistRoot "printdog-v4-deploy"
+$DeployZip = Join-Path $DistRoot "printdog-v4-deploy.zip"
+
+function Assert-UnderRepoTarget([string]$Path) {
+    $full = [System.IO.Path]::GetFullPath($Path)
+    $target = [System.IO.Path]::GetFullPath((Join-Path $Repo "target"))
+    if (-not $full.StartsWith($target, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "拒绝操作仓库 target\ 之外的路径：$full"
+    }
+    return $full
+}
+
+function Find-Tool([string]$name) {
+    $cmd = Get-Command $name -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+
+    # 回退到 Windows Kits 安装路径。
+    $kit = "C:\Program Files (x86)\Windows Kits\10\bin"
+    if (Test-Path $kit) {
+        $hits = @(Get-ChildItem $kit -Recurse -Filter "$name.exe" -ErrorAction SilentlyContinue)
+        $hit = $hits |
+            Where-Object { $_.FullName -match "\\x64\\" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+        if ($hit) { return $hit.FullName }
+
+        # 个别 WDK 只在 x86 下提供某些工具（例如 Inf2Cat）。优先 x64，
+        # 但只有 x86 时也别因此让整个打包失败。
+        $hit = $hits |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+        if ($hit) { return $hit.FullName }
+    }
+    throw "找不到打包必需的 WDK 工具：$name。请装 Windows SDK / WDK，或确认 signtool / inf2cat 在 PATH 上。"
+}
+
+function Update-DriverVer([string]$InfPath) {
+    # pnputil /add-driver 对「INF 内容与 DriverStore 里已有包逐字节相同」的包
+    # 当作「系统中已存在」，一个文件都不导入——哪怕 printdog_filter.dll 变了。
+    # DriverStore 的 FileRepository 文件夹按 INF 内容哈希命名，INF 没变就复用
+    # 旧文件夹（旧 DLL）。把 DriverVer 改成当前时钟值，让每次打包都是不同的
+    # 包，保证新 DLL 一定被重新暂存。
+    #
+    # 方案：DriverVer = MM/dd/yyyy,1.<yy>.<MMdd>.<HHmm>。四个版本字段都
+    # <= 65535（INF 字段是 16 位），且随时钟单调递增。
+    $now  = Get-Date
+    # InvariantCulture: 在中文 Windows 上 "/" 会被当成区域日期分隔符渲染成
+    # "-"，而 INF 的 DriverVer 必须是带斜杠的 MM/dd/yyyy。固定到不变区域性。
+    $date = $now.ToString("MM/dd/yyyy", [System.Globalization.CultureInfo]::InvariantCulture)
+    $ver  = "1.{0}.{1}.{2}" -f `
+        ($now.Year % 100), `
+        ($now.Month * 100 + $now.Day), `
+        ([int]$now.ToString("HHmm"))
+    $lines = [System.IO.File]::ReadAllLines($InfPath)
+    $found = $false
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match '^\s*DriverVer\s*=') {
+            $lines[$i] = "DriverVer   = $date,$ver"
+            $found = $true
+            break
+        }
+    }
+    if (-not $found) { throw "INF 里找不到 DriverVer 行：$InfPath" }
+    [System.IO.File]::WriteAllLines($InfPath, $lines)
+    Write-Host "    DriverVer 改为 $date,$ver"
+}
+
+Write-Host ""
+Write-Host "============== printdog v4 打包（无 WDK 部署包）==============" -ForegroundColor Cyan
+Write-Host " 仓库: $Repo"
+Write-Host " 产物: $DeployDir"
+Write-Host "==============================================================" -ForegroundColor Cyan
+Write-Host ""
+
+Write-Host "==> [A] 预检：定位 signtool + inf2cat" -ForegroundColor Cyan
+$SignTool = Find-Tool "signtool"
+$Inf2Cat  = Find-Tool "inf2cat"
+Write-Host "    signtool: $SignTool"
+Write-Host "    inf2cat:  $Inf2Cat"
+
+# =======================================================================
+# B. 构建
+# =======================================================================
+if (-not $SkipBuild) {
+    Write-Host "==> [B] cargo build --$Configuration (daemon + filter)" -ForegroundColor Cyan
+    Push-Location $Repo
+    try {
+        $cargoArgs = @("build")
+        if ($Configuration -eq "release") { $cargoArgs += "--release" }
+        & cargo @cargoArgs
+        if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+
+        # filter 不在 default-members，必须显式 -p。
+        $filterArgs = @("build", "-p", "printdog-filter")
+        if ($Configuration -eq "release") { $filterArgs += "--release" }
+        & cargo @filterArgs
+        if ($LASTEXITCODE -ne 0) { throw "cargo build -p printdog-filter failed ($LASTEXITCODE)" }
+    } finally {
+        Pop-Location
+    }
+} else {
+    Write-Host "==> [B] 跳过构建 (-SkipBuild)" -ForegroundColor Cyan
+}
+
+$BuildOut  = Join-Path $Repo "target\$Configuration"
+$DaemonExe = Join-Path $BuildOut "printdog.exe"
+$FilterDll = Join-Path $BuildOut "printdog_filter.dll"
+foreach ($f in @($DaemonExe, $FilterDll)) {
+    if (-not (Test-Path $f)) {
+        throw "构建产物缺失：$f`n先跑一次不带 -SkipBuild 的打包，或手动 cargo build。"
+    }
+}
+
+# =======================================================================
+# C. 校验 pdfium.dll
+# =======================================================================
+Write-Host "==> [C] 校验 pdfium.dll" -ForegroundColor Cyan
+$PdfiumDll = Join-Path $BuildOut "pdfium.dll"
+if (-not (Test-Path $PdfiumDll)) {
+    $fetchHint = Join-Path $Repo "scripts\fetch_pdfium.ps1"
+    throw @"
+pdfium.dll not found: $PdfiumDll
+
+v4 驱动的 INF 引用 pdfium.dll，没有它打不出可用的包。先获取一次：
+
+  powershell -NoProfile -ExecutionPolicy Bypass -File "$fetchHint"
+"@
+}
+
+# =======================================================================
+# D. 暂存驱动文件（给 inf2cat 用的扁平目录）
+# =======================================================================
+Write-Host "==> [D] 暂存驱动文件 -> $PkgStage" -ForegroundColor Cyan
+$PkgStage = Assert-UnderRepoTarget $PkgStage
+if (Test-Path $PkgStage) { Remove-Item -LiteralPath $PkgStage -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $PkgStage | Out-Null
+
+# inf2cat 按 INF 的 CopyFiles 把这些文件名哈希进 PrintDog.cat。
+$InfFiles = @(
+    "PrintDog.inf",
+    "PrintDog-PDC.xml",
+    "PrintDog-manifest.ini",
+    "PrintDog-pipelineconfig.xml"
+)
+foreach ($f in $InfFiles) {
+    $src = Join-Path $DriverInfDir $f
+    if (-not (Test-Path $src)) { throw "缺驱动文件：$src" }
+    Copy-Item -LiteralPath $src -Destination (Join-Path $PkgStage $f) -Force
+}
+Copy-Item -LiteralPath $FilterDll -Destination (Join-Path $PkgStage "printdog_filter.dll") -Force
+Copy-Item -LiteralPath $PdfiumDll -Destination (Join-Path $PkgStage "pdfium.dll") -Force
+
+# 把暂存的 PrintDog.inf 的 DriverVer 顶到当前时钟值，让本次打包是一个唯一的
+# 驱动包（详见 Update-DriverVer 注释）。必须在 inf2cat 之前做：cat 是按这份
+# INF 算的，§I 也从这个暂存目录拷 INF 进部署包，三者一致。
+Update-DriverVer (Join-Path $PkgStage "PrintDog.inf")
+
+# =======================================================================
+# E. 准备签名证书 + 签 printdog_filter.dll
+# =======================================================================
+Write-Host "==> [E] 准备签名证书 + 签 DLL" -ForegroundColor Cyan
+# 与 v4_dev_install.ps1 同一 subject —— 保证 v4_dev_uninstall.ps1
+# -RemoveTestCert 仍能按 subject 把它清掉。
+$CertSubject = "CN=PrintDog Test Signing Cert"
+$cert = Get-ChildItem Cert:\CurrentUser\My |
+    Where-Object { $_.Subject -eq $CertSubject } |
+    Sort-Object NotAfter -Descending |
+    Select-Object -First 1
+
+if (-not $cert) {
+    Write-Host "    新建自签证书：$CertSubject"
+    $cert = New-SelfSignedCertificate `
+        -Subject $CertSubject `
+        -CertStoreLocation "Cert:\CurrentUser\My" `
+        -Type CodeSigningCert `
+        -KeyUsage DigitalSignature `
+        -NotAfter (Get-Date).AddYears(2)
+} else {
+    Write-Host "    复用已有证书，指纹 $($cert.Thumbprint)"
+}
+
+function Invoke-CodeSign([string]$Label, [string]$Path) {
+    Write-Host "    signtool sign $Label"
+    & $SignTool sign /sha1 $cert.Thumbprint /fd SHA256 /td SHA256 /tr "http://timestamp.digicert.com" $Path
+    if ($LASTEXITCODE -eq 0) { return }
+
+    Write-Warning "$Label 带时间戳签名失败，回退到无时间戳（开发测试签名足够）。"
+    & $SignTool sign /sha1 $cert.Thumbprint /fd SHA256 $Path
+    if ($LASTEXITCODE -ne 0) { throw "signtool $Label failed" }
+}
+
+$StagedDll = Join-Path $PkgStage "printdog_filter.dll"
+Invoke-CodeSign "DLL" $StagedDll
+
+# =======================================================================
+# F. inf2cat -> PrintDog.cat
+# =======================================================================
+# 顺序：先签 DLL 再 inf2cat。inf2cat 对 PE 文件记录的是 Authenticode 哈希
+# （排除签名区），所以「先签后建目录」与「先建目录后签」产出的 .cat 等价；
+# 这个顺序自明正确。
+Write-Host "==> [F] inf2cat /driver:$PkgStage /os:10_X64,Server10_X64" -ForegroundColor Cyan
+& $Inf2Cat /driver:$PkgStage /os:10_X64,Server10_X64
+if ($LASTEXITCODE -ne 0) { throw "inf2cat failed ($LASTEXITCODE)" }
+$CatFile = Join-Path $PkgStage "PrintDog.cat"
+if (-not (Test-Path $CatFile)) { throw "inf2cat did not produce $CatFile" }
+
+# =======================================================================
+# G. 签 PrintDog.cat
+# =======================================================================
+Write-Host "==> [G] 签 PrintDog.cat" -ForegroundColor Cyan
+Invoke-CodeSign "CAT" $CatFile
+
+# =======================================================================
+# H. 导出公钥证书 -> PrintDog-cert.cer
+# =======================================================================
+Write-Host "==> [H] 导出公钥证书 PrintDog-cert.cer" -ForegroundColor Cyan
+$CerFile = Join-Path $PkgStage "PrintDog-cert.cer"
+# -Type CERT = DER 公钥证书，不含私钥。目标机用它建立信任即可。
+Export-Certificate -Cert $cert -FilePath $CerFile -Type CERT -Force | Out-Null
+
+# =======================================================================
+# I. 布局部署文件夹
+# =======================================================================
+Write-Host "==> [I] 布局 $DeployDir" -ForegroundColor Cyan
+$DeployDir = Assert-UnderRepoTarget $DeployDir
+if (Test-Path $DeployDir) { Remove-Item -LiteralPath $DeployDir -Recurse -Force }
+$DeployDriver  = Join-Path $DeployDir "driver"
+$DeployInf     = Join-Path $DeployDriver "inf"
+$DeployScripts = Join-Path $DeployDir "scripts"
+$DeployDocs    = Join-Path $DeployDir "docs"
+foreach ($d in @($DeployDir, $DeployDriver, $DeployInf, $DeployScripts, $DeployDocs)) {
+    New-Item -ItemType Directory -Force -Path $d | Out-Null
+}
+
+function Copy-Into([string]$Source, [string]$Destination) {
+    if (-not (Test-Path $Source)) { throw "缺打包源文件：$Source" }
+    Copy-Item -LiteralPath $Source -Destination $Destination -Force
+}
+
+# daemon 可执行文件 -> 部署根（v4_dev_install.ps1 dist 布局在此找它）。
+Copy-Into $DaemonExe (Join-Path $DeployDir "printdog.exe")
+
+# 驱动文件：已签名的 DLL + cat、pdfium、公钥证书 -> driver\
+Copy-Into $StagedDll (Join-Path $DeployDriver "printdog_filter.dll")
+Copy-Into (Join-Path $PkgStage "pdfium.dll") (Join-Path $DeployDriver "pdfium.dll")
+Copy-Into $CatFile (Join-Path $DeployDriver "PrintDog.cat")
+Copy-Into $CerFile (Join-Path $DeployDriver "PrintDog-cert.cer")
+
+# INF 文件集 -> driver\inf\。从 $PkgStage 拷而不是 $DriverInfDir：暂存目录里
+# 的 PrintDog.inf 已被 Update-DriverVer 顶过版本号，且 PrintDog.cat 就是按它
+# 算的——必须发这份，否则部署包里 INF 与 cat 对不上，pnputil 校验会失败。
+foreach ($f in $InfFiles) {
+    Copy-Into (Join-Path $PkgStage $f) (Join-Path $DeployInf $f)
+}
+
+# 安装 / 自测 / 卸载脚本 -> scripts\
+foreach ($s in @("v4_deploy.ps1", "v4_dev_install.ps1", "v4_dev_uninstall.ps1", "v4_full_e2e.ps1")) {
+    Copy-Into (Join-Path $Repo "scripts\$s") (Join-Path $DeployScripts $s)
+}
+
+# 文档 -> docs\
+foreach ($doc in @("V4_DOGFOOD_TEST.md", "V4_TROUBLESHOOTING.md")) {
+    Copy-Into (Join-Path $Repo "docs\$doc") (Join-Path $DeployDocs $doc)
+}
+
+# INSTALL.cmd —— 纯 ASCII 入口，双击即跑 v4_deploy.ps1。
+$installCmd = @'
+@echo off
+REM printdog v4 driver - one-click deploy launcher (pre-signed, no WDK needed).
+REM Runs scripts\v4_deploy.ps1: self-elevates via UAC, installs the driver +
+REM daemon, then runs a smoke test. Re-run after a reboot if it asks you to.
+setlocal
+cd /d "%~dp0"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\v4_deploy.ps1"
+echo.
+echo (If a UAC prompt appeared, the install continues in the elevated window.)
+pause
+'@
+$asciiEnc = New-Object System.Text.ASCIIEncoding
+[System.IO.File]::WriteAllText((Join-Path $DeployDir "INSTALL.cmd"), (ConvertTo-CrLf $installCmd), $asciiEnc)
+
+# README-DEPLOY.txt —— 含中文，必须 UTF-8 带 BOM。
+$readme = @'
+printdog v4 虚拟打印机 —— 部署包说明
+=====================================
+
+这是一个自包含的部署文件夹：已经在开发机上用 WDK 把驱动签好名、生成好
+驱动目录（.cat）。目标机不需要装 Windows WDK，也不需要 Rust 或 git 仓库。
+
+【怎么装】
+  1. 把整个 printdog-v4-deploy 文件夹拷到目标机任意位置。
+  2. 双击 INSTALL.cmd（会弹一次 UAC 确认框，点“是”）。
+  3. 如果提示“刚开启了 Windows 测试签名模式，需要重启”：
+     重启电脑，然后再双击一次 INSTALL.cmd。脚本是幂等的，会自动跳过
+     已完成的步骤并接着做冒烟自测。
+  4. 看到绿色 “[OK] 部署 + 冒烟自测全部通过。PrintDog V4 已就绪。”即完成。
+
+【为什么还要重启 / 测试签名】
+  驱动用的是自签证书（不是 WHQL/EV），Windows 必须在“测试签名模式”下
+  才肯加载。首次安装脚本会自动 bcdedit /set testsigning on，这需要重启
+  一次才生效。本部署包只消除了 WDK 依赖，不消除测试签名。
+
+【装完怎么用】
+  在任意应用的打印对话框里选 “PrintDog V4”。它不出纸，把打印内容捕获
+  成 PDF 存到 C:\printdog\files\jobs\<job_id>\ 下。
+
+【自检 / 排错】
+  自检: C:\printdog\printdog.exe --config C:\printdog\printdog.toml driver doctor
+  排错: 见 docs\V4_TROUBLESHOOTING.md
+  详细测试步骤: 见 docs\V4_DOGFOOD_TEST.md
+
+【卸载】
+  scripts\v4_dev_uninstall.ps1                  （回滚驱动 + daemon）
+  scripts\v4_dev_uninstall.ps1 -RemoveTestCert  （连签名证书一起清）
+'@
+$utf8Bom = New-Object System.Text.UTF8Encoding $true
+[System.IO.File]::WriteAllText((Join-Path $DeployDir "README-DEPLOY.txt"), (ConvertTo-CrLf $readme), $utf8Bom)
+
+# =======================================================================
+# J. 打包 zip
+# =======================================================================
+if ($SkipZip) {
+    Write-Host "==> [J] 跳过 zip (-SkipZip)" -ForegroundColor Cyan
+} else {
+    Write-Host "==> [J] 压缩 -> $DeployZip" -ForegroundColor Cyan
+    $DeployZip = Assert-UnderRepoTarget $DeployZip
+    if (Test-Path $DeployZip) { Remove-Item -LiteralPath $DeployZip -Force }
+    Compress-Archive -Path (Join-Path $DeployDir "*") -DestinationPath $DeployZip -Force
+}
+
+Write-Host ""
+Write-Host "======================================================" -ForegroundColor Green
+Write-Host " [OK] 打包完成。" -ForegroundColor Green
+Write-Host "======================================================" -ForegroundColor Green
+Write-Host " 部署文件夹: $DeployDir"
+if (-not $SkipZip) { Write-Host " 部署 zip:   $DeployZip" }
+Write-Host ""
+Write-Host " 下一步：把上面的文件夹（或 zip）拷到目标测试机，双击 INSTALL.cmd。"
+Write-Host ""

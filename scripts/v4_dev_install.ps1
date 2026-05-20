@@ -55,6 +55,12 @@ re-run of v4_dev_install.ps1 doesn't wipe a hand-edited config.
 Scheduled task name. Defaults to "PrintDog"; reused intentionally with
 packaging\windows\install.ps1 so installing v4 cleanly replaces any
 legacy IPP task that registered the same name.
+
+.PARAMETER PreSigned
+Install from a pre-signed package: skip inf2cat + signtool and import the
+public cert shipped at driver\PrintDog-cert.cer instead. Auto-enabled when
+driver\PrintDog.cat and driver\PrintDog-cert.cer both exist. Lets a clean
+machine without the Windows WDK install the driver.
 #>
 param(
     [string]$Configuration = "release",
@@ -66,7 +72,8 @@ param(
     [switch]$SkipBuild,
     [switch]$SkipTestSigning,
     [switch]$SkipDaemonAutoStart,
-    [switch]$ForceConfig
+    [switch]$ForceConfig,
+    [switch]$PreSigned
 )
 
 $ErrorActionPreference = "Stop"
@@ -107,6 +114,39 @@ function Find-Tool([string]$name) {
         if ($hit) { return $hit.FullName }
     }
     throw "Required tool not found: $name. Install Windows SDK / WDK and ensure signtool / inf2cat are on PATH."
+}
+
+function Update-DriverVer([string]$InfPath) {
+    # pnputil /add-driver imports NOTHING when the staged INF is byte-identical
+    # to a package already in the DriverStore — even when printdog_filter.dll
+    # changed underneath. The DriverStore FileRepository folder is keyed on the
+    # INF content hash, so an unchanged INF means the stale folder (and stale
+    # DLL) is reused. Bumping DriverVer to a fresh wall-clock value makes every
+    # build a distinct package, guaranteeing the new DLL gets staged.
+    #
+    # Scheme: DriverVer = MM/dd/yyyy,1.<yy>.<MMdd>.<HHmm>. All four version
+    # fields stay <= 65535 (INF fields are 16-bit) and increase monotonically
+    # with wall-clock time.
+    $now  = Get-Date
+    # InvariantCulture: on non-US Windows "/" renders as the locale date
+    # separator (e.g. "-"); INF DriverVer must be MM/dd/yyyy with slashes.
+    $date = $now.ToString("MM/dd/yyyy", [System.Globalization.CultureInfo]::InvariantCulture)
+    $ver  = "1.{0}.{1}.{2}" -f `
+        ($now.Year % 100), `
+        ($now.Month * 100 + $now.Day), `
+        ([int]$now.ToString("HHmm"))
+    $lines = [System.IO.File]::ReadAllLines($InfPath)
+    $found = $false
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match '^\s*DriverVer\s*=') {
+            $lines[$i] = "DriverVer   = $date,$ver"
+            $found = $true
+            break
+        }
+    }
+    if (-not $found) { throw "No DriverVer line found in $InfPath" }
+    [System.IO.File]::WriteAllLines($InfPath, $lines)
+    Write-Host "==> DriverVer bumped to $date,$ver in $(Split-Path $InfPath -Leaf)"
 }
 
 Assert-Admin
@@ -154,6 +194,17 @@ $IsDist = Test-Path (Join-Path $Repo "driver\printdog_filter.dll")
 if ($IsDist -and -not $SkipBuild) {
     Write-Host "Distribution layout detected (driver\printdog_filter.dll exists). Forcing -SkipBuild."
     $SkipBuild = $true
+}
+
+# Pre-signed distribution: driver\PrintDog.cat + driver\PrintDog-cert.cer
+# ship alongside the DLL. In this layout inf2cat + signtool already ran on
+# the build machine, so this install needs no WDK — it copies the prebuilt
+# .cat and imports the public cert instead of generating + signing them.
+$PreSignedCat  = Join-Path $Repo "driver\PrintDog.cat"
+$PreSignedCert = Join-Path $Repo "driver\PrintDog-cert.cer"
+if (-not $PreSigned -and (Test-Path $PreSignedCat) -and (Test-Path $PreSignedCert)) {
+    Write-Host "Pre-signed package detected (driver\PrintDog.cat + PrintDog-cert.cer). Enabling -PreSigned."
+    $PreSigned = $true
 }
 
 # -----------------------------------------------------------------------
@@ -215,35 +266,49 @@ Copy-Item $PdfiumSource (Join-Path $Stage "pdfium.dll")
 Write-Host "==> Staged driver package at $Stage"
 
 # -----------------------------------------------------------------------
-# 3. Run inf2cat → PrintDog.cat
+# 3. Driver catalog (PrintDog.cat)
 # -----------------------------------------------------------------------
-
-$Inf2Cat = Find-Tool "inf2cat"
-Write-Host "==> inf2cat /driver:$Stage /os:10_X64,Server10_X64"
-& $Inf2Cat /driver:$Stage /os:10_X64,Server10_X64
-if ($LASTEXITCODE -ne 0) { throw "inf2cat failed ($LASTEXITCODE)" }
 
 $CatFile = Join-Path $Stage "PrintDog.cat"
-if (-not (Test-Path $CatFile)) { throw "inf2cat did not produce $CatFile" }
+if ($PreSigned) {
+    Write-Host "==> Pre-signed mode: copying prebuilt PrintDog.cat into stage"
+    Copy-Item $PreSignedCat $CatFile
+} else {
+    Update-DriverVer (Join-Path $Stage "PrintDog.inf")
+    $Inf2Cat = Find-Tool "inf2cat"
+    Write-Host "==> inf2cat /driver:$Stage /os:10_X64,Server10_X64"
+    & $Inf2Cat /driver:$Stage /os:10_X64,Server10_X64
+    if ($LASTEXITCODE -ne 0) { throw "inf2cat failed ($LASTEXITCODE)" }
+}
+if (-not (Test-Path $CatFile)) { throw "PrintDog.cat missing in stage: $CatFile" }
 
 # -----------------------------------------------------------------------
-# 4. Self-signed test cert
+# 4. Code-signing cert
 # -----------------------------------------------------------------------
 
 $CertSubject = "CN=PrintDog Test Signing Cert"
-$cert = Get-ChildItem Cert:\CurrentUser\My |
-    Where-Object { $_.Subject -eq $CertSubject } |
-    Sort-Object NotAfter -Descending |
-    Select-Object -First 1
+if ($PreSigned) {
+    # Pre-signed package: the DLL + .cat were signed on the build machine.
+    # Load only the public cert shipped alongside them; do NOT look in
+    # CurrentUser\My — a stale same-subject cert there would shadow the
+    # one the package was actually signed with.
+    Write-Host "==> Pre-signed mode: loading signing cert from $PreSignedCert"
+    $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 $PreSignedCert
+} else {
+    $cert = Get-ChildItem Cert:\CurrentUser\My |
+        Where-Object { $_.Subject -eq $CertSubject } |
+        Sort-Object NotAfter -Descending |
+        Select-Object -First 1
 
-if (-not $cert) {
-    Write-Host "==> Creating self-signed cert: $CertSubject"
-    $cert = New-SelfSignedCertificate `
-        -Subject $CertSubject `
-        -CertStoreLocation "Cert:\CurrentUser\My" `
-        -Type CodeSigningCert `
-        -KeyUsage DigitalSignature `
-        -NotAfter (Get-Date).AddYears(2)
+    if (-not $cert) {
+        Write-Host "==> Creating self-signed cert: $CertSubject"
+        $cert = New-SelfSignedCertificate `
+            -Subject $CertSubject `
+            -CertStoreLocation "Cert:\CurrentUser\My" `
+            -Type CodeSigningCert `
+            -KeyUsage DigitalSignature `
+            -NotAfter (Get-Date).AddYears(2)
+    }
 }
 
 # Install into LocalMachine\TrustedPublisher and \Root so the OS will load
@@ -262,20 +327,24 @@ foreach ($store in @("Root", "TrustedPublisher")) {
 # 5. Sign DLL + CAT
 # -----------------------------------------------------------------------
 
-$SignTool = Find-Tool "signtool"
+if ($PreSigned) {
+    Write-Host "==> Pre-signed mode: DLL and CAT already signed, skipping signtool"
+} else {
+    $SignTool = Find-Tool "signtool"
 
-function Invoke-CodeSign([string]$Label, [string]$Path) {
-    Write-Host "==> signtool sign $Label"
-    & $SignTool sign /sha1 $cert.Thumbprint /fd SHA256 /td SHA256 /tr "http://timestamp.digicert.com" $Path
-    if ($LASTEXITCODE -eq 0) { return }
+    function Invoke-CodeSign([string]$Label, [string]$Path) {
+        Write-Host "==> signtool sign $Label"
+        & $SignTool sign /sha1 $cert.Thumbprint /fd SHA256 /td SHA256 /tr "http://timestamp.digicert.com" $Path
+        if ($LASTEXITCODE -eq 0) { return }
 
-    Write-Warning "signtool timestamped signing failed for $Label; retrying without timestamp for dev test-signing."
-    & $SignTool sign /sha1 $cert.Thumbprint /fd SHA256 $Path
-    if ($LASTEXITCODE -ne 0) { throw "signtool $Label failed" }
+        Write-Warning "signtool timestamped signing failed for $Label; retrying without timestamp for dev test-signing."
+        & $SignTool sign /sha1 $cert.Thumbprint /fd SHA256 $Path
+        if ($LASTEXITCODE -ne 0) { throw "signtool $Label failed" }
+    }
+
+    Invoke-CodeSign "DLL" (Join-Path $Stage "printdog_filter.dll")
+    Invoke-CodeSign "CAT" $CatFile
 }
-
-Invoke-CodeSign "DLL" (Join-Path $Stage "printdog_filter.dll")
-Invoke-CodeSign "CAT" $CatFile
 
 # -----------------------------------------------------------------------
 # 6. Test signing mode
@@ -294,12 +363,73 @@ if (-not $SkipTestSigning) {
 # -----------------------------------------------------------------------
 # 7. pnputil install + Add-Printer
 # -----------------------------------------------------------------------
+# The v4 filter DLL is loaded straight from the DriverStore FileRepository
+# folder (it is NOT copied into spool\drivers\x64\3\), so the spooler runs
+# whatever printdog_filter.dll the active driver package staged. A stale DLL
+# there means a stale filter — and the section 9.5 stuck-queue bug if the
+# staged DLL predates the IPrintWriteStream fix.
+#
+# Update-DriverVer (run before inf2cat / cat copy) already guarantees each
+# build produces a unique INF, so /add-driver always stages the fresh DLL
+# into a new FileRepository folder. Here we only need to: remove the old
+# printer + print driver, add the new package, re-register the driver, and
+# (best-effort, post-install) prune now-superseded printdog packages.
+#
+# We do NOT /delete-driver the old package up front: a lingering
+# SWD\PRINTENUM software device keeps referencing the INF until the new
+# package is installed, so an up-front delete fails with "device in use".
+
+function Get-PrintDogPublishedInfs {
+    # Every published oemNN.inf whose Original Name is printdog.inf. Keys on
+    # pnputil's *values* (oemNN.inf / printdog.inf) — those are not localized,
+    # only the field labels are — so this works on non-English Windows too.
+    $found = @()
+    $published = $null
+    $original = $null
+    foreach ($line in (& pnputil.exe /enum-drivers 2>&1)) {
+        $trimmed = "$line".Trim()
+        if (-not $trimmed) {
+            if ($published -and $original -and $original.ToLower() -eq "printdog.inf") {
+                $found += $published
+            }
+            $published = $null
+            $original = $null
+            continue
+        }
+        if ($trimmed -match '^[^:]+:\s*(.+)$') {
+            $value = $Matches[1].Trim()
+            if ($value -match '^oem\d+\.inf$') { $published = $value }
+            elseif ($value.ToLower() -eq "printdog.inf") { $original = $value }
+        }
+    }
+    if ($published -and $original -and $original.ToLower() -eq "printdog.inf") {
+        $found += $published
+    }
+    return $found
+}
+
+if (Get-Printer -Name $PrinterName -ErrorAction SilentlyContinue) {
+    Write-Host "==> Removing existing printer $PrinterName"
+    Remove-Printer -Name $PrinterName
+}
+if (Get-PrinterDriver -Name $DriverName -ErrorAction SilentlyContinue) {
+    Write-Host "==> Removing existing print driver $DriverName"
+    Remove-PrinterDriver -Name $DriverName -ErrorAction SilentlyContinue
+}
 
 Write-Host "==> pnputil /add-driver $Stage\PrintDog.inf /install"
 $pnpOutput = & pnputil.exe /add-driver (Join-Path $Stage "PrintDog.inf") /install 2>&1
 $pnpOutput | Out-Host
-if ($LASTEXITCODE -ne 0) {
+# pnputil returns winerror codes; several non-zero values still mean success:
+#   259  ERROR_NO_MORE_ITEMS           package added / already current, no device updated
+#   3010 ERROR_SUCCESS_REBOOT_REQUIRED
+#   1641 ERROR_SUCCESS_REBOOT_INITIATED
+$pnpOkCodes = @(0, 259, 1641, 3010)
+if ($pnpOkCodes -notcontains $LASTEXITCODE) {
     throw "pnputil failed with exit code $LASTEXITCODE. Inspect output above; common causes: cert not trusted, INF syntax, test signing not enabled (reboot needed)."
+}
+if ($LASTEXITCODE -eq 3010 -or $LASTEXITCODE -eq 1641) {
+    Write-Host "==> pnputil reports a reboot is required to finish the driver install."
 }
 
 $publishedInf = $null
@@ -311,42 +441,18 @@ foreach ($line in $pnpOutput) {
     }
 }
 if (-not $publishedInf) {
-    $drivers = & pnputil.exe /enum-drivers 2>&1
-    $currentPublished = $null
-    $currentOriginal = $null
-    foreach ($line in $drivers) {
-        $trimmed = "$line".Trim()
-        if (-not $trimmed) {
-            if ($currentPublished -and $currentOriginal -and $currentOriginal.ToLower() -eq "printdog.inf") {
-                $publishedInf = $currentPublished
-                break
-            }
-            $currentPublished = $null
-            $currentOriginal = $null
-            continue
-        }
-        if ($trimmed -match '^[^:]+:\s*(.+)$') {
-            $value = $Matches[1].Trim()
-            if ($value -match '^oem\d+\.inf$') {
-                $currentPublished = $value
-            } elseif ($value.ToLower() -eq "printdog.inf") {
-                $currentOriginal = $value
-            }
-        }
-    }
-    if (-not $publishedInf -and $currentPublished -and $currentOriginal -and $currentOriginal.ToLower() -eq "printdog.inf") {
-        $publishedInf = $currentPublished
-    }
+    $found = @(Get-PrintDogPublishedInfs)
+    if ($found.Count -gt 0) { $publishedInf = $found[0] }
 }
 if (-not $publishedInf) {
     throw "Could not determine the published INF name from pnputil output."
 }
 
-if (-not (Get-PrinterDriver -Name $DriverName -ErrorAction SilentlyContinue)) {
-    $publishedInfPath = Join-Path $env:WINDIR "INF\$publishedInf"
-    Write-Host "==> Add-PrinterDriver -Name $DriverName -InfPath $publishedInfPath"
-    Add-PrinterDriver -Name $DriverName -InfPath $publishedInfPath
-}
+# The print driver was removed above, so register it fresh against the
+# newly staged package.
+$publishedInfPath = Join-Path $env:WINDIR "INF\$publishedInf"
+Write-Host "==> Add-PrinterDriver -Name $DriverName -InfPath $publishedInfPath"
+Add-PrinterDriver -Name $DriverName -InfPath $publishedInfPath
 
 # Synthetic local port. The actual sink is the daemon's named pipe; the
 # port exists only because Windows requires every printer to have one.
@@ -355,13 +461,19 @@ if (-not (Get-PrinterPort -Name $PortName -ErrorAction SilentlyContinue)) {
     Add-PrinterPort -Name $PortName
 }
 
-if (Get-Printer -Name $PrinterName -ErrorAction SilentlyContinue) {
-    Write-Host "==> Removing existing $PrinterName"
-    Remove-Printer -Name $PrinterName
-}
-
 Write-Host "==> Add-Printer -Name $PrinterName -DriverName $DriverName -PortName $PortName"
 Add-Printer -Name $PrinterName -DriverName $DriverName -PortName $PortName
+
+# Best-effort prune of now-superseded printdog packages. The new package is
+# installed and the printer points at it, so the old packages' SWD\PRINTENUM
+# devices are gone and /delete-driver can succeed. Leaving stale packages is
+# harmless for printing but clutters pnputil /enum-drivers; failures here are
+# non-fatal (a reboot-pending package can still be in use).
+foreach ($oldInf in @(Get-PrintDogPublishedInfs)) {
+    if ($oldInf -eq $publishedInf) { continue }
+    Write-Host "==> Removing superseded driver package $oldInf"
+    & pnputil.exe /delete-driver $oldInf /uninstall 2>&1 | Out-Host
+}
 
 # -----------------------------------------------------------------------
 # 8. Daemon staging + scheduled task (auto-start on boot)
@@ -731,6 +843,63 @@ re-run with -SkipDaemonAutoStart.
     $DaemonStaged = $true
 }
 
+# -----------------------------------------------------------------------
+# 9. Filter capture config (PRINTDOG_CONFIG + [capture] output dirs)
+# -----------------------------------------------------------------------
+# The v4 filter runs as LocalService and locates printdog.toml via, in order:
+# the PRINTDOG_CONFIG env var, C:\printdog\printdog.toml, then %ProgramData%.
+# We set PRINTDOG_CONFIG machine-wide so the filter resolves the config
+# deterministically regardless of $InstallDir. If the operator added a
+# [capture] section pointing pdf_dir / log_dir at custom locations, we create
+# those directories and grant the filter's account (LocalService, well-known
+# SID S-1-5-19 — used instead of a localized account name so this works on
+# non-English Windows) write access. All best-effort: the filter has its own
+# writability probe + %ProgramData% fallback, so a failure here never blocks
+# printing.
+
+function Get-CaptureDir([string]$Content, [string]$Key) {
+    # Isolate the [capture] section (header to next section header or EOF),
+    # then pull the quoted value of $Key. Returns $null when absent/empty.
+    $section = [regex]::Match($Content, '(?ms)^\s*\[capture\]\s*$(.*?)(?=^\s*\[|\z)')
+    if (-not $section.Success) { return $null }
+    $kv = [regex]::Match($section.Groups[1].Value, "(?m)^\s*$Key\s*=\s*[`"']([^`"']*)[`"']")
+    if (-not $kv.Success) { return $null }
+    $val = $kv.Groups[1].Value.Trim()
+    if (-not $val) { return $null }
+    return $val.Replace("/", "\")
+}
+
+Write-Host ""
+Write-Host "==> Configuring filter capture (PRINTDOG_CONFIG + [capture] dirs)"
+$FilterConfigPath = Join-Path $InstallDir "printdog.toml"
+try {
+    [Environment]::SetEnvironmentVariable("PRINTDOG_CONFIG", $FilterConfigPath, "Machine")
+    Write-Host "    PRINTDOG_CONFIG (machine) = $FilterConfigPath"
+} catch {
+    Write-Warning "    Could not set PRINTDOG_CONFIG: $($_.Exception.Message)"
+}
+
+if (Test-Path $FilterConfigPath) {
+    $captureContent = Get-Content $FilterConfigPath -Raw -ErrorAction SilentlyContinue
+    if ($captureContent) {
+        foreach ($key in @("pdf_dir", "log_dir")) {
+            $dir = Get-CaptureDir $captureContent $key
+            if (-not $dir) { continue }
+            try {
+                New-Item -ItemType Directory -Force -Path $dir | Out-Null
+                # S-1-5-19 = NT AUTHORITY\LOCAL SERVICE (the filter account).
+                # (OI)(CI)M = object + container inherit, Modify rights.
+                & icacls $dir /grant "*S-1-5-19:(OI)(CI)M" | Out-Null
+                Write-Host "    [capture] $key -> $dir (LocalService granted Modify)"
+            } catch {
+                Write-Warning "    Could not prepare [capture] $key '$dir': $($_.Exception.Message)"
+            }
+        }
+    }
+} else {
+    Write-Host "    No $FilterConfigPath yet; add a [capture] section there and re-run to grant its dirs."
+}
+
 Write-Host ""
 Write-Host "INSTALL COMPLETE."
 Write-Host "Printer:   $PrinterName"
@@ -739,7 +908,7 @@ Write-Host "Port:      $PortName"
 Write-Host "Pipe:      \\.\pipe\printdog\spool\v1"
 if ($DaemonStaged) {
     Write-Host "Daemon:    $InstallDir\printdog.exe  (scheduled task '$DaemonTaskName', SYSTEM, at boot)"
-    Write-Host "Config:    $InstallDir\printdog.toml"
+    Write-Host "Config:    $InstallDir\printdog.toml  (add a [capture] section to capture PDF/logs)"
     Write-Host "Health:    http://127.0.0.1:631/health"
     Write-Host ""
     Write-Host "Next:"
