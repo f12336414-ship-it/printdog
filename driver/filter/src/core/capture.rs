@@ -69,7 +69,8 @@ pub fn config() -> &'static CaptureConfig {
 /// writability probe, then cached).
 pub fn effective_log_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| effective_log_dir_for(config())).as_path()
+    DIR.get_or_init(|| effective_log_dir_for(config()))
+        .as_path()
 }
 
 fn load_config() -> CaptureConfig {
@@ -188,19 +189,68 @@ pub fn diagnostics_dir(job_uuid: &str) -> PathBuf {
 }
 
 /// Destination for this job's clean PDF copy, or `None` when `pdf_dir` is
-/// unset. Name: `printdog-<localtime>-<uuid8>.pdf`.
-fn pdf_output_path_for(cfg: &CaptureConfig, job_uuid: &str) -> Option<PathBuf> {
+/// unset. Prefer the spooler document name; fall back to the old correlation name.
+fn pdf_output_path_for(
+    cfg: &CaptureConfig,
+    job_uuid: &str,
+    document_name: Option<&str>,
+) -> Option<PathBuf> {
     let dir = cfg.pdf_dir.as_ref()?;
+    let stem = document_name
+        .and_then(sanitize_pdf_stem)
+        .unwrap_or_else(|| fallback_pdf_stem(job_uuid));
+    Some(dir.join(format!("{stem}.pdf")))
+}
+
+fn fallback_pdf_stem(job_uuid: &str) -> String {
     let uuid8 = job_uuid.split('-').next().unwrap_or(job_uuid);
-    Some(dir.join(format!("printdog-{}-{}.pdf", local_timestamp(), uuid8)))
+    format!("printdog-{}-{}", local_timestamp(), uuid8)
+}
+
+fn sanitize_pdf_stem(name: &str) -> Option<String> {
+    let leaf = name.trim().rsplit(['\\']).next().unwrap_or(name).trim();
+    let mut out = String::with_capacity(leaf.len());
+    for ch in leaf.chars() {
+        match ch {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => out.push('_'),
+            c if c.is_control() => out.push('_'),
+            c => out.push(c),
+        }
+    }
+    let trimmed = out.trim().trim_end_matches('.');
+    let stem = trimmed
+        .strip_suffix(".pdf")
+        .or_else(|| trimmed.strip_suffix(".PDF"))
+        .unwrap_or(trimmed)
+        .to_string();
+    if stem.is_empty() { None } else { Some(stem) }
 }
 
 /// Write the rendered PDF copy to `pdf_dir`. No-op when `pdf_dir` is unset.
 /// Best-effort: a failure is logged at `warn` and never aborts the job.
-pub fn write_pdf_copy(job_uuid: &str, pdf_bytes: &[u8]) {
-    let Some(path) = pdf_output_path_for(config(), job_uuid) else {
+pub fn write_pdf_copy(job_uuid: &str, document_name: Option<&str>, pdf_bytes: &[u8]) {
+    let cfg = config();
+    let Some(primary) = pdf_output_path_for(cfg, job_uuid, document_name) else {
         return;
     };
+    if write_pdf_copy_to_path(&primary, pdf_bytes) {
+        return;
+    }
+
+    let Some(fallback) = pdf_output_path_for(cfg, job_uuid, None) else {
+        return;
+    };
+    if fallback != primary {
+        tracing::warn!(
+            primary = %primary.display(),
+            fallback = %fallback.display(),
+            "[printdog_filter] retrying PDF copy with fallback name"
+        );
+        write_pdf_copy_to_path(&fallback, pdf_bytes);
+    }
+}
+
+fn write_pdf_copy_to_path(path: &Path, pdf_bytes: &[u8]) -> bool {
     if let Some(parent) = path.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
             tracing::warn!(
@@ -208,20 +258,26 @@ pub fn write_pdf_copy(job_uuid: &str, pdf_bytes: &[u8]) {
                 error = %e,
                 "[printdog_filter] pdf_dir create failed; skipping PDF copy"
             );
-            return;
+            return false;
         }
     }
-    match std::fs::write(&path, pdf_bytes) {
-        Ok(()) => tracing::info!(
-            path = %path.display(),
-            bytes = pdf_bytes.len(),
-            "[printdog_filter] PDF copy written"
-        ),
-        Err(e) => tracing::warn!(
-            path = %path.display(),
-            error = %e,
-            "[printdog_filter] PDF copy write failed"
-        ),
+    match std::fs::write(path, pdf_bytes) {
+        Ok(()) => {
+            tracing::info!(
+                path = %path.display(),
+                bytes = pdf_bytes.len(),
+                "[printdog_filter] PDF copy written"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "[printdog_filter] PDF copy write failed"
+            );
+            false
+        }
     }
 }
 
@@ -308,8 +364,8 @@ fn prune_log_dir_in(root: &Path, retention_days: u32) {
     if retention_days == 0 {
         return;
     }
-    let Some(cutoff) = SystemTime::now()
-        .checked_sub(Duration::from_secs(retention_days as u64 * 24 * 60 * 60))
+    let Some(cutoff) =
+        SystemTime::now().checked_sub(Duration::from_secs(retention_days as u64 * 24 * 60 * 60))
     else {
         return;
     };
@@ -465,19 +521,75 @@ name = "default"
     #[test]
     fn pdf_output_path_none_when_pdf_dir_unset() {
         let cfg = CaptureConfig::default();
-        assert!(pdf_output_path_for(&cfg, "abcd1234-0000-0000-0000-000000000000").is_none());
+        assert!(pdf_output_path_for(&cfg, "abcd1234-0000-0000-0000-000000000000", None).is_none());
     }
 
     #[test]
-    fn pdf_output_path_uses_prefix_and_uuid8() {
+    fn pdf_output_path_uses_document_name() {
         let cfg = CaptureConfig {
             pdf_dir: Some(PathBuf::from("D:/Out")),
             ..CaptureConfig::default()
         };
-        let p = pdf_output_path_for(&cfg, "abcd1234-5678-0000-0000-000000000000").unwrap();
+        let p = pdf_output_path_for(
+            &cfg,
+            "abcd1234-5678-0000-0000-000000000000",
+            Some("EMR-患者签名-cc6c95c9-d5a1-4cae-be0d-a9e05f79a9d9"),
+        )
+        .unwrap();
+        let name = p.file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(
+            name,
+            "EMR-患者签名-cc6c95c9-d5a1-4cae-be0d-a9e05f79a9d9.pdf"
+        );
+    }
+
+    #[test]
+    fn pdf_output_path_sanitizes_document_name() {
+        let cfg = CaptureConfig {
+            pdf_dir: Some(PathBuf::from("D:/Out")),
+            ..CaptureConfig::default()
+        };
+        let p = pdf_output_path_for(&cfg, "abcd1234-5678-0000-0000-000000000000", Some("a:b/c*"))
+            .unwrap();
+        let name = p.file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(name, "a_b_c_.pdf");
+    }
+
+    #[test]
+    fn pdf_output_path_does_not_duplicate_pdf_extension() {
+        let cfg = CaptureConfig {
+            pdf_dir: Some(PathBuf::from("D:/Out")),
+            ..CaptureConfig::default()
+        };
+        let p = pdf_output_path_for(
+            &cfg,
+            "abcd1234-5678-0000-0000-000000000000",
+            Some("45535064-8-1-0000621107-2-5-10.pdf"),
+        )
+        .unwrap();
+        let name = p.file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(name, "45535064-8-1-0000621107-2-5-10.pdf");
+    }
+
+    #[test]
+    fn pdf_output_path_falls_back_to_uuid_name() {
+        let cfg = CaptureConfig {
+            pdf_dir: Some(PathBuf::from("D:/Out")),
+            ..CaptureConfig::default()
+        };
+        let p = pdf_output_path_for(&cfg, "abcd1234-5678-0000-0000-000000000000", None).unwrap();
         let name = p.file_name().unwrap().to_string_lossy().to_string();
         assert!(name.starts_with("printdog-"), "name = {name}");
         assert!(name.ends_with("-abcd1234.pdf"), "name = {name}");
+    }
+
+    #[test]
+    fn sanitize_pdf_stem_uses_path_leaf() {
+        assert_eq!(
+            sanitize_pdf_stem(r#"D:\JHCAServices\JHEmrPadOperaTool\PrintPdfTempFiles\45535064-8-1-0000621107-2-5-10.pdf"#)
+                .as_deref(),
+            Some("45535064-8-1-0000621107-2-5-10")
+        );
     }
 
     #[test]
@@ -553,7 +665,11 @@ name = "default"
         // YYYYMMDD-HHMMSS — 15 chars, hyphen at index 8.
         assert_eq!(ts.len(), 15, "ts = {ts}");
         assert_eq!(&ts[8..9], "-");
-        assert!(ts.chars().enumerate().all(|(i, c)| i == 8 || c.is_ascii_digit()));
+        assert!(
+            ts.chars()
+                .enumerate()
+                .all(|(i, c)| i == 8 || c.is_ascii_digit())
+        );
     }
 
     /// Backdate a path's modified time by `days` so prune tests are

@@ -463,6 +463,18 @@ mod tests {
     }
 
     #[test]
+    fn ticket_document_name_drives_pipe_filename() {
+        let ticket = PrintTicket::parse(
+            r#"{"version":1,"job_uuid":"uuid-1","job_name":"spooler job","document_name":"45535064-8-1-0000621107-2-5-10.pdf"}"#,
+        )
+        .unwrap();
+        let job_name = ticket.effective_job_name();
+        let input_filename = sanitize_pdf_filename(&ticket.job_uuid, &job_name);
+        assert_eq!(job_name, "45535064-8-1-0000621107-2-5-10.pdf");
+        assert_eq!(input_filename, "45535064-8-1-0000621107-2-5-10.pdf");
+    }
+
+    #[test]
     fn extract_reason_falls_back_to_unspecified() {
         assert_eq!(extract_abort_reason("not json"), "unspecified");
         assert_eq!(extract_abort_reason("{}"), "unspecified");

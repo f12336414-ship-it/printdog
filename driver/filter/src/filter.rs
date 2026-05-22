@@ -74,7 +74,16 @@ impl PrintDogFilter {
     /// construction cannot fail) so that on *any* downstream error it can
     /// still write a detailed per-job exception log keyed by `job_uuid`.
     pub fn run<R: Read>(&self, input: R, ticket: ParsedPrintTicket) -> FilterResult<JobOutcome> {
-        let mut ctx = JobContext::new(ticket, self.limits);
+        self.run_with_document_name(input, ticket, None)
+    }
+
+    pub fn run_with_document_name<R: Read>(
+        &self,
+        input: R,
+        ticket: ParsedPrintTicket,
+        document_name: Option<String>,
+    ) -> FilterResult<JobOutcome> {
+        let mut ctx = JobContext::new_with_document_name(ticket, self.limits, document_name);
         let mut xps_len = 0usize;
         match self.run_inner(input, &mut ctx, &mut xps_len) {
             Ok(outcome) => Ok(outcome),
@@ -111,6 +120,14 @@ impl PrintDogFilter {
             "[printdog_filter] XPS input buffered"
         );
 
+        if ctx
+            .document_name
+            .as_deref()
+            .is_none_or(|name| name.trim().is_empty())
+        {
+            ctx.document_name = crate::xps::extract_document_name(&xps_bytes);
+        }
+
         // Step 1b: enrich the ticket from the XPS PrintTicket part. The COM
         // trampoline currently passes `ParsedPrintTicket::default()`; this
         // fills in user-selected paper size / orientation / copies / color /
@@ -141,7 +158,7 @@ impl PrintDogFilter {
         // (`retention_days = 0`) — the input XPS + ticket JSON under
         // `<log_dir>\diagnostics\<job_uuid>\`. Then prune anything past
         // retention. The real print path below is unaffected by all of this.
-        capture::write_pdf_copy(&ctx.job_uuid, &pdf_bytes);
+        capture::write_pdf_copy(&ctx.job_uuid, ctx.document_name.as_deref(), &pdf_bytes);
         if capture::config().retention_days > 0 {
             capture::write_diagnostics(&ctx.job_uuid, &xps_bytes, &ticket_json);
         }
@@ -284,6 +301,11 @@ fn build_ticket_json(ctx: &JobContext) -> String {
     s.push_str(r#""version":1,"#);
     s.push_str(&format!(r#""job_uuid":"{}","#, ctx.job_uuid));
     s.push_str(r#""source_app":"printdog_filter","#);
+    if let Some(name) = ctx.document_name.as_deref() {
+        s.push_str(r#""document_name":""#);
+        push_json_string_body(&mut s, name);
+        s.push_str("\",");
+    }
     if let Some(c) = ctx.ticket.copies {
         s.push_str(&format!(r#""copies":{c},"#));
     }
@@ -308,6 +330,20 @@ fn build_ticket_json(ctx: &JobContext) -> String {
     }
     s.push('}');
     s
+}
+
+fn push_json_string_body(out: &mut String, value: &str) {
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
 }
 
 fn read_to_vec<R: Read>(
@@ -362,6 +398,20 @@ mod tests {
         assert_eq!(json["version"], 1);
         assert!(json["job_uuid"].is_string());
         assert!(json.get("copies").is_none());
+    }
+
+    #[test]
+    fn ticket_json_includes_document_name() {
+        let ctx = JobContext::new_with_document_name(
+            ParsedPrintTicket::default(),
+            ResourceLimits::default(),
+            Some("EMR-患者签名-cc6c95c9-d5a1-4cae-be0d-a9e05f79a9d9".into()),
+        );
+        let json: serde_json::Value = serde_json::from_str(&build_ticket_json(&ctx)).unwrap();
+        assert_eq!(
+            json["document_name"],
+            "EMR-患者签名-cc6c95c9-d5a1-4cae-be0d-a9e05f79a9d9"
+        );
     }
 
     #[test]
@@ -463,5 +513,4 @@ mod tests {
         }
         buf
     }
-
 }

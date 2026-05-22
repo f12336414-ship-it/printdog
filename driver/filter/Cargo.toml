@@ -68,6 +68,8 @@ windows = { version = "0.58", features = [
     # VARIANT type used by IPrintPipelinePropertyBag::GetProperty.
     "Win32_System_Variant",
     "Win32_Storage_Xps",
+    # OpenPrinterW for resolving the spooler JOB_INFO_1W document name.
+    "Win32_Graphics_Gdi",
     # NOTE (P1-C): IPrintPipelineFilter etc. live in Win32_Graphics_Printing.
     # If a future check shows they are missing from the windows crate's default
     # metadata, we must regenerate bindings via windows-bindgen — see

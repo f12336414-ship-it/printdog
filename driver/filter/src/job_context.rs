@@ -68,14 +68,24 @@ mod uuid_lite {
 
 pub struct JobContext {
     pub job_uuid: String,
+    pub document_name: Option<String>,
     pub ticket: ParsedPrintTicket,
     pub guard: ResourceGuard,
 }
 
 impl JobContext {
     pub fn new(ticket: ParsedPrintTicket, limits: ResourceLimits) -> Self {
+        Self::new_with_document_name(ticket, limits, None)
+    }
+
+    pub fn new_with_document_name(
+        ticket: ParsedPrintTicket,
+        limits: ResourceLimits,
+        document_name: Option<String>,
+    ) -> Self {
         Self {
             job_uuid: Uuid::new_v4().hyphenated_lower(),
+            document_name,
             ticket,
             guard: ResourceGuard::new(limits),
         }

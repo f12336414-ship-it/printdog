@@ -13,6 +13,7 @@
 //! * Resolve `FontUri` and `ImageSource` against the OPC package, including
 //!   ODTTF deobfuscation for embedded fonts (`fonts`, `images`).
 
+pub mod document_name;
 pub mod fonts;
 pub mod glyphs;
 pub mod images;
@@ -23,6 +24,7 @@ pub mod print_ticket;
 pub mod reader;
 pub mod transform;
 
+pub use document_name::extract_document_name;
 pub use fonts::{FontMetrics, parse_font_metrics, resolve_font};
 pub use glyphs::{
     FixedPage, GlyphAdvance, GlyphRun, ImageRef, StrokePath, parse_fixed_page, parse_indices,

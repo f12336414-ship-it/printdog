@@ -25,13 +25,14 @@ use crate::ticket::ParsedPrintTicket;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::Win32::Foundation::{BOOL, CLASS_E_NOAGGREGATION, E_POINTER, S_OK};
+use windows::Win32::Foundation::{BOOL, CLASS_E_NOAGGREGATION, E_POINTER, HANDLE, S_OK};
 use windows::Win32::Graphics::Printing::{
-    IInterFilterCommunicator, IPrintPipelineFilter, IPrintPipelineFilter_Impl,
-    IPrintPipelineManagerControl, IPrintPipelinePropertyBag, IPrintReadStream, IPrintWriteStream,
+    ClosePrinter, GetJobW, IInterFilterCommunicator, IPrintPipelineFilter,
+    IPrintPipelineFilter_Impl, IPrintPipelineManagerControl, IPrintPipelinePropertyBag,
+    IPrintReadStream, IPrintWriteStream, JOB_INFO_1W, OpenPrinterW,
 };
 use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
-use windows::core::{GUID, HRESULT, IUnknown, Interface, Result, implement};
+use windows::core::{BSTR, GUID, HRESULT, IUnknown, Interface, PCWSTR, Result, implement};
 
 use crate::lib_state::ACTIVE_INSTANCE_COUNT;
 
@@ -39,6 +40,7 @@ use crate::lib_state::ACTIVE_INSTANCE_COUNT;
 /// `InitializeFilter` → `StartOperation` → optional `ShutdownOperation`.
 struct FilterState {
     communicator: Option<IInterFilterCommunicator>,
+    property_bag: Option<IPrintPipelinePropertyBag>,
     shutdown_requested: AtomicBool,
 }
 
@@ -46,6 +48,7 @@ impl FilterState {
     fn new() -> Self {
         Self {
             communicator: None,
+            property_bag: None,
             shutdown_requested: AtomicBool::new(false),
         }
     }
@@ -93,6 +96,7 @@ impl IPrintPipelineFilter_Impl for PrintDogFilterCom_Impl {
                 windows::core::Error::from(windows::Win32::Foundation::E_UNEXPECTED)
             })?;
             state.communicator = piinter_filter_communicator.cloned();
+            state.property_bag = pipropertybag.cloned();
             Ok(())
         })
     }
@@ -120,16 +124,21 @@ impl IPrintPipelineFilter_Impl for PrintDogFilterCom_Impl {
 
 fn run_filter_pipeline(state_mutex: &Mutex<FilterState>) -> Result<()> {
     tracing_init::ensure_tracing_initialized();
-    let communicator = {
+    let (communicator, document_name) = {
         let state = state_mutex
             .lock()
             .map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_UNEXPECTED))?;
-        state
+        let communicator = state
             .communicator
             .clone()
             .ok_or(windows::core::Error::from(
                 windows::Win32::Foundation::E_UNEXPECTED,
-            ))?
+            ))?;
+        let document_name = state
+            .property_bag
+            .as_ref()
+            .and_then(read_document_name_from_property_bag);
+        (communicator, document_name)
     };
 
     let read_stream = request_input_read_stream(&communicator).map_err(|err| {
@@ -146,7 +155,7 @@ fn run_filter_pipeline(state_mutex: &Mutex<FilterState>) -> Result<()> {
     // ticket::parser.
     let filter = PrintDogFilter::default();
     filter
-        .run(reader, ParsedPrintTicket::default())
+        .run_with_document_name(reader, ParsedPrintTicket::default(), document_name)
         .map_err(|err| {
             let hr: HRESULT = err.to_hresult();
             tracing::error!(error = %err, hresult = ?hr, "[printdog_filter] filter run failed");
@@ -172,6 +181,122 @@ fn run_filter_pipeline(state_mutex: &Mutex<FilterState>) -> Result<()> {
     unsafe { write_stream.Close() };
     tracing::info!("[printdog_filter] output writer closed");
     Ok(())
+}
+
+fn read_document_name_from_property_bag(bag: &IPrintPipelinePropertyBag) -> Option<String> {
+    if let Some(value) = read_spooler_document_name_from_property_bag(bag) {
+        return Some(value);
+    }
+
+    const PROPERTY_NAMES: &[&str] = &[
+        "DocumentName",
+        "JobName",
+        "DocumentNameW",
+        "XpsDocumentName",
+        "PrintDocumentName",
+    ];
+
+    for name in PROPERTY_NAMES {
+        if let Some(value) = read_bstr_property(bag, name) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                tracing::info!(
+                    document_name = trimmed,
+                    "[printdog_filter] document name found"
+                );
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    tracing::info!("[printdog_filter] document name not present in property bag");
+    None
+}
+
+fn read_spooler_document_name_from_property_bag(bag: &IPrintPipelinePropertyBag) -> Option<String> {
+    let printer_name = read_bstr_property(bag, "PrinterName")?;
+    let job_id = read_u32_property(bag, "PrintJobId")?;
+    match query_spooler_document_name(&printer_name, job_id) {
+        Some(name) => {
+            tracing::info!(
+                printer_name = %printer_name,
+                job_id,
+                document_name = %name,
+                "[printdog_filter] spooler document name found"
+            );
+            Some(name)
+        }
+        None => {
+            tracing::info!(
+                printer_name = %printer_name,
+                job_id,
+                "[printdog_filter] spooler document name not available"
+            );
+            None
+        }
+    }
+}
+
+fn read_bstr_property(bag: &IPrintPipelinePropertyBag, name: &str) -> Option<String> {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let variant = unsafe { bag.GetProperty(PCWSTR(wide.as_ptr())) }.ok()?;
+    let bstr = BSTR::try_from(&variant).ok()?;
+    Some(bstr.to_string())
+}
+
+fn read_u32_property(bag: &IPrintPipelinePropertyBag, name: &str) -> Option<u32> {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let variant = unsafe { bag.GetProperty(PCWSTR(wide.as_ptr())) }.ok()?;
+    u32::try_from(&variant).ok()
+}
+
+fn query_spooler_document_name(printer_name: &str, job_id: u32) -> Option<String> {
+    if printer_name.trim().is_empty() || job_id == 0 {
+        return None;
+    }
+    let wide_printer: Vec<u16> = printer_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut handle = HANDLE::default();
+    unsafe {
+        if OpenPrinterW(PCWSTR(wide_printer.as_ptr()), &mut handle, None).is_err() {
+            return None;
+        }
+    }
+    let _guard = PrinterHandle(handle);
+
+    let mut needed = 0u32;
+    unsafe {
+        let _ = GetJobW(handle, job_id, 1, None, &mut needed);
+    }
+    if needed == 0 {
+        return None;
+    }
+
+    let mut buf = vec![0u8; needed as usize];
+    let ok = unsafe { GetJobW(handle, job_id, 1, Some(&mut buf), &mut needed).as_bool() };
+    if !ok || buf.len() < std::mem::size_of::<JOB_INFO_1W>() {
+        return None;
+    }
+
+    let info = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const JOB_INFO_1W) };
+    let document = unsafe { info.pDocument.to_string().ok()? };
+    let document = document.trim();
+    if document.is_empty() {
+        None
+    } else {
+        Some(document.to_string())
+    }
+}
+
+struct PrinterHandle(HANDLE);
+
+impl Drop for PrinterHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ClosePrinter(self.0);
+        }
+    }
 }
 
 /// Request the upstream `IPrintReadStream` port configured in

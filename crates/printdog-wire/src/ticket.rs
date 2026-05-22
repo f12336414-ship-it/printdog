@@ -18,6 +18,8 @@ pub struct PrintTicket {
     #[serde(default)]
     pub job_name: Option<String>,
     #[serde(default)]
+    pub document_name: Option<String>,
+    #[serde(default)]
     pub source_app: Option<String>,
     #[serde(default)]
     pub page_count: Option<u32>,
@@ -64,6 +66,15 @@ impl From<serde_json::Error> for TicketError {
     }
 }
 
+fn first_non_blank(values: [Option<&str>; 2]) -> Option<String> {
+    values.into_iter().find_map(|value| {
+        value
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+    })
+}
+
 impl PrintTicket {
     pub fn parse(json: &str) -> Result<Self, TicketError> {
         let ticket: Self = serde_json::from_str(json)?;
@@ -81,13 +92,9 @@ impl PrintTicket {
         Ok(())
     }
 
-    /// Effective job name: caller-supplied `job_name`, falling back to `job_uuid`.
+    /// Effective job name: document metadata first, then caller job name, then `job_uuid`.
     pub fn effective_job_name(&self) -> String {
-        self.job_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned)
+        first_non_blank([self.document_name.as_deref(), self.job_name.as_deref()])
             .unwrap_or_else(|| self.job_uuid.clone())
     }
 }
@@ -112,6 +119,7 @@ mod tests {
             "version":1,
             "job_uuid":"f81d4fae-7dec-11d0-a765-00a0c91e6bf6",
             "job_name":"Invoice 042",
+            "document_name":"45535064-8-1-0000621107-2-5-10.pdf",
             "source_app":"WINWORD.EXE",
             "page_count":12,
             "paper_size_mm":[210.0,297.0],
@@ -125,6 +133,10 @@ mod tests {
         }"#;
         let ticket = PrintTicket::parse(json).unwrap();
         assert_eq!(ticket.job_name.as_deref(), Some("Invoice 042"));
+        assert_eq!(
+            ticket.document_name.as_deref(),
+            Some("45535064-8-1-0000621107-2-5-10.pdf")
+        );
         assert_eq!(ticket.page_count, Some(12));
         assert_eq!(ticket.paper_size_mm, Some([210.0, 297.0]));
         assert_eq!(ticket.copies, Some(1));
@@ -133,6 +145,21 @@ mod tests {
             Some("future_value")
         );
         assert!(ticket.extra.get("nested").is_some());
+        assert_eq!(
+            ticket.effective_job_name(),
+            "45535064-8-1-0000621107-2-5-10.pdf"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_job_name_when_document_name_blank() {
+        let json = r#"{
+            "version":1,
+            "job_uuid":"abc",
+            "document_name":"   ",
+            "job_name":"Invoice 042"
+        }"#;
+        let ticket = PrintTicket::parse(json).unwrap();
         assert_eq!(ticket.effective_job_name(), "Invoice 042");
     }
 
