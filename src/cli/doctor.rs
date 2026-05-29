@@ -20,6 +20,10 @@ pub struct DoctorArgs {
     /// Print the report as JSON instead of the human-readable format.
     #[arg(long)]
     pub json: bool,
+
+    /// Windows printer queue name to verify.
+    #[arg(long, default_value = "PrintDog V4")]
+    pub printer_name: String,
 }
 
 /// One diagnostic line in the doctor report.
@@ -162,7 +166,7 @@ pub async fn run(
     report.push(check_driver_installed().await);
 
     // 6 — printer registered (Windows-only)
-    report.push(check_printer_registered().await);
+    report.push(check_printer_registered(&args.printer_name).await);
 
     // 7 — filter DLL present (cross-platform; does best-effort discovery)
     report.push(check_filter_dll());
@@ -170,8 +174,9 @@ pub async fn run(
     // 8 — pdfium.dll present alongside the filter DLL (P2-2 wire-up dep)
     report.push(check_pdfium_dll());
 
-    // 9 — Windows test signing mode (filter is dev-signed; without test
-    // signing the OS refuses to load printdog_filter.dll)
+    // 9 — Windows test signing mode. This is advisory for self-signed dev
+    // packages: some Server deployments trust the package cert directly and
+    // still load the user-mode v4 print driver with testsigning unset.
     report.push(check_testsigning().await);
 
     // 10 — daemon Windows service is registered and running. Without it the
@@ -396,27 +401,26 @@ async fn check_driver_installed() -> Diagnostic {
 }
 
 #[cfg(windows)]
-async fn check_printer_registered() -> Diagnostic {
+async fn check_printer_registered(printer_name: &str) -> Diagnostic {
+    let escaped_name = printer_name.replace('\'', "''");
+    let command = format!("Get-Printer -Name '{escaped_name}' -ErrorAction Stop | Out-Null");
     let output = tokio::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Get-Printer -Name 'PrintDog V4' -ErrorAction Stop | Out-Null",
-        ])
+        .args(["-NoProfile", "-NonInteractive", "-Command", &command])
         .output()
         .await;
     match output {
         Ok(out) if out.status.success() => {
-            Diagnostic::Ok("Printer \"PrintDog V4\" registered".to_string())
+            Diagnostic::Ok(format!("Printer \"{printer_name}\" registered"))
         }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let trimmed = stderr.trim();
             if trimmed.is_empty() {
-                Diagnostic::Fail("Printer \"PrintDog V4\" not registered".to_string())
+                Diagnostic::Fail(format!("Printer \"{printer_name}\" not registered"))
             } else {
-                Diagnostic::Fail(format!("Printer \"PrintDog V4\" not registered: {trimmed}"))
+                Diagnostic::Fail(format!(
+                    "Printer \"{printer_name}\" not registered: {trimmed}"
+                ))
             }
         }
         Err(err) => Diagnostic::Fail(format!("Failed to run Get-Printer: {err}")),
@@ -424,7 +428,7 @@ async fn check_printer_registered() -> Diagnostic {
 }
 
 #[cfg(not(windows))]
-async fn check_printer_registered() -> Diagnostic {
+async fn check_printer_registered(_printer_name: &str) -> Diagnostic {
     Diagnostic::Skipped("Get-Printer check skipped (Windows only)".to_string())
 }
 
@@ -544,23 +548,7 @@ async fn check_testsigning() -> Diagnostic {
     };
 
     let text = decode_bcdedit_output(&bytes);
-    if let Some(state) = parse_testsigning_state(&text) {
-        if state {
-            Diagnostic::Ok("Windows test signing mode is ON".to_string())
-        } else {
-            Diagnostic::Fail(
-                "Windows test signing mode is OFF — `bcdedit /set testsigning on && reboot`"
-                    .to_string(),
-            )
-        }
-    } else {
-        // bcdedit prints nothing about testsigning when the value is at
-        // default (off). Treat absence as off, which is a fail for v4.
-        Diagnostic::Fail(
-            "Windows test signing mode not enabled — `bcdedit /set testsigning on && reboot`"
-                .to_string(),
-        )
-    }
+    evaluate_testsigning_state(parse_testsigning_state(&text))
 }
 
 #[cfg(not(windows))]
@@ -728,6 +716,18 @@ fn parse_testsigning_state(text: &str) -> Option<bool> {
     None
 }
 
+fn evaluate_testsigning_state(state: Option<bool>) -> Diagnostic {
+    match state {
+        Some(true) => Diagnostic::Ok("Windows test signing mode is ON".to_string()),
+        Some(false) => Diagnostic::Skipped(
+            "Windows test signing mode is OFF; continuing because the v4 package cert may be trusted directly (print smoke test is authoritative)".to_string(),
+        ),
+        None => Diagnostic::Skipped(
+            "Windows test signing mode is not set; continuing because the v4 package cert may be trusted directly (print smoke test is authoritative)".to_string(),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -819,6 +819,14 @@ Windows Boot Loader
 identifier              {current}
 ";
         assert_eq!(parse_testsigning_state(text), None);
+    }
+
+    #[test]
+    fn testsigning_off_is_advisory() {
+        match evaluate_testsigning_state(Some(false)) {
+            Diagnostic::Skipped(msg) => assert!(msg.contains("test signing mode is OFF")),
+            other => panic!("expected Skipped, got {other:?}"),
+        }
     }
 
     #[test]

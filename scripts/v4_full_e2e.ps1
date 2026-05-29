@@ -416,7 +416,7 @@ if (-not (Test-Path $installedExe)) {
     $doctorLog = Join-Path $ReportDir "03_doctor.log"
     "START $(Get-Date -Format o)" | Out-File -FilePath $doctorLog -Encoding utf8
     try {
-        $doctorOutput = & $installedExe --config $installedConfig driver doctor 2>&1
+        $doctorOutput = & $installedExe --config $installedConfig driver doctor --printer-name $PrinterName 2>&1
         $doctorOutput | Out-File -FilePath $doctorLog -Append -Encoding utf8
         $doctorExit = $LASTEXITCODE
         "END   $(Get-Date -Format o) exit=$doctorExit" | Out-File -FilePath $doctorLog -Append -Encoding utf8
@@ -441,11 +441,12 @@ if (-not (Test-Path $installedExe)) {
         $note = "ok=$okCount fail=$failCount skip=$skipCount exit=$doctorExit"
 
         $expectedOk = if ($script:IsAdmin) { 10 } else { 8 }
+        $coveredCount = $okCount + $skipCount
         $status = "FAIL"
-        if ($failCount -eq 0 -and $okCount -ge $expectedOk) { $status = "OK" }
+        if ($failCount -eq 0 -and $coveredCount -ge $expectedOk) { $status = "OK" }
         elseif ($failCount -eq 0) { $status = "WARN" }
 
-        Add-Summary "§3 driver doctor" $status "$note (expected ok>=$expectedOk)"
+        Add-Summary "§3 driver doctor" $status "$note (expected ok+skip>=$expectedOk)"
     } catch {
         "EXCEPTION $($_ | Out-String)" | Out-File -FilePath $doctorLog -Append -Encoding utf8
         Add-Summary "§3 driver doctor" "FAIL" "exception; see 03_doctor.log"

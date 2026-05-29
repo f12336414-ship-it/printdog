@@ -4,9 +4,36 @@ use crate::models::{Job, JobStatus};
 use crate::{perf, print, webhook};
 use anyhow::Result;
 use std::collections::HashSet;
-use std::sync::Arc;
-use tokio::sync::{Mutex, Notify};
+use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
 use tokio::time::{Duration, sleep};
+
+/// RAII guard that releases the per-printer in-flight slot when dropped.
+///
+/// Why: `process_job` runs in a `tokio::spawn`-ed task. If it panics, the
+/// task unwinds but never reaches an explicit `active_printers.remove()`
+/// call. Without this guard the printer name stays in the HashSet forever,
+/// and every subsequent job for that printer skips at the `contains()`
+/// check — invisible to the operator, only fixed by a process restart.
+///
+/// Using `std::sync::Mutex` (not `tokio::sync::Mutex`) is deliberate: `Drop`
+/// is synchronous, and the critical sections are tiny inserts/removes that
+/// never `.await`. Poisoned-lock recovery falls back to `into_inner()`
+/// because a panic in another holder doesn't make the HashSet unsafe.
+struct PrinterSlot {
+    set: Arc<Mutex<HashSet<String>>>,
+    printer: String,
+}
+
+impl Drop for PrinterSlot {
+    fn drop(&mut self) {
+        let mut set = match self.set.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        set.remove(&self.printer);
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct QueueSignal {
@@ -68,22 +95,30 @@ async fn tick(
 
     for job in jobs {
         let printer = job.printer.clone();
-        {
-            let mut active = active_printers.lock().await;
+        let slot = {
+            let mut active = match active_printers.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
             if active.contains(&printer) {
                 continue;
             }
             active.insert(printer.clone());
-        }
+            PrinterSlot {
+                set: active_printers.clone(),
+                printer: printer.clone(),
+            }
+        };
 
         let db = db.clone();
         let config = config.clone();
-        let active_printers = active_printers.clone();
         tokio::spawn(async move {
+            // `_slot` releases the active_printers entry on Drop, including
+            // the panic-unwind path. Keep the binding alive across the await.
+            let _slot = slot;
             if let Err(err) = process_job(db.clone(), config.clone(), job).await {
                 tracing::error!(error = %err, "job processing failed");
             }
-            active_printers.lock().await.remove(&printer);
         });
     }
 

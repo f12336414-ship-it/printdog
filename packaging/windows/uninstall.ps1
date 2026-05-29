@@ -2,6 +2,7 @@ param(
     [string]$InstallDir = "C:\printdog",
     [string]$PrinterName = "",
     [switch]$KeepData,
+    [switch]$KeepTestCert,
     [switch]$SkipPrinter,
     [switch]$SkipFirewall,
     [switch]$NoSelfElevate
@@ -139,29 +140,96 @@ function Remove-PrinterPortIfUnused([string]$PortName) {
     }
 }
 
-function Remove-PrinterIfPresent([string]$Name) {
-    if ([string]::IsNullOrWhiteSpace($Name)) {
-        return $null
-    }
-
-    $printer = Get-Printer -Name $Name -ErrorAction SilentlyContinue
-    if (-not $printer) {
-        Write-Host "Printer not found: $Name"
-        return $null
-    }
-
-    $portName = $printer.PortName
+function Restart-PrintStackForDriverRemoval {
+    Write-Host "Restarting print stack to release printdog_filter.dll"
+    try { Stop-Service -Name PrintFilterPipelineSvc -Force -ErrorAction SilentlyContinue } catch {}
     try {
-        Remove-Printer -Name $Name -ErrorAction Stop
+        Restart-Service -Name Spooler -Force -ErrorAction Stop
     } catch {
-        Write-Host "Remove-Printer returned an error for '$Name', verifying final state: $($_.Exception.Message)"
-        Start-Sleep -Seconds 2
-        if (Get-Printer -Name $Name -ErrorAction SilentlyContinue) {
-            throw
+        Write-Host "Could not restart Spooler: $($_.Exception.Message)"
+        try { Start-Service -Name Spooler -ErrorAction Stop } catch {}
+    }
+    try {
+        $svc = Get-Service -Name Spooler -ErrorAction Stop
+        if ($svc.Status -ne "Running") {
+            Start-Service -Name Spooler -ErrorAction Stop
+            $svc.WaitForStatus("Running", [TimeSpan]::FromSeconds(20))
+        }
+    } catch {
+        Write-Host "Spooler is not confirmed running: $($_.Exception.Message)"
+    }
+    Start-Sleep -Seconds 2
+}
+
+function Get-PrintDogPrinters {
+    if (-not (Get-Command Get-Printer -ErrorAction SilentlyContinue)) {
+        return @()
+    }
+
+    $printers = @()
+    try {
+        $printers += @(Get-Printer -ErrorAction SilentlyContinue |
+            Where-Object { $_.DriverName -like "*PrintDog*" -or $_.Name -like "*PrintDog*" })
+    } catch {}
+
+    foreach ($name in @($PrinterName, $V4PrinterName, "PrintDog") | Select-Object -Unique) {
+        if ([string]::IsNullOrWhiteSpace($name)) {
+            continue
+        }
+        $hit = Get-Printer -Name $name -ErrorAction SilentlyContinue
+        if ($hit) {
+            $printers += $hit
         }
     }
 
-    Write-Host "Removed printer: $Name"
+    return $printers | Where-Object { $_ } | Sort-Object Name -Unique
+}
+
+function Clear-PrinterJobs([string]$Name) {
+    if (-not (Get-Command Get-PrintJob -ErrorAction SilentlyContinue) -or
+        -not (Get-Command Remove-PrintJob -ErrorAction SilentlyContinue)) {
+        return
+    }
+
+    try {
+        $jobs = @(Get-PrintJob -PrinterName $Name -ErrorAction SilentlyContinue)
+    } catch {
+        return
+    }
+    foreach ($job in $jobs) {
+        try { Remove-PrintJob -InputObject $job -ErrorAction Stop } catch {}
+    }
+}
+
+function Remove-PrintDogPrinter($Printer) {
+    if (-not $Printer) {
+        return $null
+    }
+
+    $name = $Printer.Name
+    $portName = $Printer.PortName
+    Write-Host "Removing printer: $name (driver=$($Printer.DriverName), port=$portName)"
+
+    Clear-PrinterJobs $name
+    try {
+        Remove-Printer -Name $name -ErrorAction Stop
+    } catch {
+        Write-Host "Remove-Printer failed for '$name': $($_.Exception.Message); restarting Spooler and retrying once."
+        try { Restart-Service Spooler -Force -ErrorAction Stop } catch {}
+        Start-Sleep -Seconds 2
+        Clear-PrinterJobs $name
+        try {
+            Remove-Printer -Name $name -ErrorAction Stop
+        } catch {
+            throw "Remove-Printer still failed for '$name': $($_.Exception.Message). Close applications using this printer and rerun UNINSTALL.cmd; do not delete C:\printdog manually."
+        }
+    }
+
+    if (Get-Printer -Name $name -ErrorAction SilentlyContinue) {
+        throw "Printer remains after removal attempt: $name"
+    } else {
+        Write-Host "Removed printer: $name"
+    }
     return $portName
 }
 
@@ -248,6 +316,18 @@ function Get-PrintDogDriverPackages {
     }
 }
 
+function Get-PrintDogPrinterDriverNames {
+    $driverNames = @($V4DriverName)
+    if (Get-Command Get-PrinterDriver -ErrorAction SilentlyContinue) {
+        try {
+            $driverNames += @(Get-PrinterDriver -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -like "*PrintDog*" } |
+                ForEach-Object { $_.Name })
+        } catch {}
+    }
+    return $driverNames | Where-Object { $_ } | Sort-Object -Unique
+}
+
 function Remove-PrintDogDriverPackages {
     $packages = @(Get-PrintDogDriverPackages)
     if ($packages.Count -eq 0) {
@@ -256,9 +336,17 @@ function Remove-PrintDogDriverPackages {
     }
 
     foreach ($pkg in $packages) {
-        if (Get-PrinterDriver -Name $V4DriverName -ErrorAction SilentlyContinue) {
-            Write-Host "Removing printer driver: $V4DriverName"
-            Remove-PrinterDriver -Name $V4DriverName -ErrorAction SilentlyContinue
+        foreach ($driverName in @(Get-PrintDogPrinterDriverNames)) {
+            if ((Get-Command Get-PrinterDriver -ErrorAction SilentlyContinue) -and
+                (Get-PrinterDriver -Name $driverName -ErrorAction SilentlyContinue)) {
+                Write-Host "Removing printer driver: $driverName"
+                try {
+                    Remove-PrinterDriver -Name $driverName -ErrorAction Stop
+                } catch {
+                    Restart-PrintStackForDriverRemoval
+                    Remove-PrinterDriver -Name $driverName -ErrorAction Stop
+                }
+            }
         }
 
         Write-Host "Removing driver package: $($pkg.Published)"
@@ -267,9 +355,24 @@ function Remove-PrintDogDriverPackages {
             throw "pnputil /delete-driver $($pkg.Published) failed with exit code $LASTEXITCODE"
         }
     }
+
+    $remainingDrivers = @()
+    try {
+        $remainingDrivers = @(Get-PrinterDriver -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like "*PrintDog*" } |
+            ForEach-Object { $_.Name })
+    } catch {}
+    if ($remainingDrivers.Count -gt 0) {
+        throw "PrintDog printer drivers remain after uninstall: $($remainingDrivers -join ', ')"
+    }
 }
 
 function Remove-TestSigningCert {
+    if ($KeepTestCert) {
+        Write-Host "Keeping test signing cert (-KeepTestCert)."
+        return
+    }
+
     foreach ($path in @(
         "Cert:\CurrentUser\My",
         "Cert:\LocalMachine\TrustedPublisher",
@@ -318,6 +421,7 @@ try {
 
     Write-Step "Removing Windows service"
     Remove-PrintDogService $installExe
+    Restart-PrintStackForDriverRemoval
 
     Write-Step "Removing legacy scheduled task"
     Remove-LegacyScheduledTask
@@ -333,8 +437,12 @@ try {
     if (-not $SkipPrinter) {
         Write-Step "Removing Windows printers"
         $portsToPrune = New-Object System.Collections.Generic.List[string]
-        foreach ($name in @($PrinterName, $V4PrinterName) | Select-Object -Unique) {
-            $portName = Remove-PrinterIfPresent $name
+        $printers = @(Get-PrintDogPrinters)
+        if ($printers.Count -eq 0) {
+            Write-Host "No PrintDog printers found."
+        }
+    foreach ($printer in $printers) {
+        $portName = Remove-PrintDogPrinter $printer
             if ($portName -and -not $portsToPrune.Contains($portName)) {
                 $portsToPrune.Add($portName) | Out-Null
             }
@@ -344,6 +452,15 @@ try {
         }
         foreach ($portName in $portsToPrune) {
             Remove-PrinterPortIfUnused $portName
+        }
+
+        # Only assert "no printers remain" when we actually tried to remove
+        # them. Under -SkipPrinter the caller is deliberately keeping the
+        # printers, so finding them here is expected, not a failure.
+        $remainingPrinters = @(Get-PrintDogPrinters)
+        if ($remainingPrinters.Count -gt 0) {
+            $names = ($remainingPrinters | ForEach-Object { "$($_.Name) (driver=$($_.DriverName))" }) -join ", "
+            throw "PrintDog-backed printers remain after removal: $names"
         }
     }
 

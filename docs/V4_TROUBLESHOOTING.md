@@ -162,8 +162,8 @@ Get-CimInstance Win32_Service -Filter "Name='PrintDog'" |
 
 **常见原因**：
 
-- 服务依赖 Print Spooler：若 Spooler 没起，PrintDog 也起不来。先
-  `Start-Service Spooler`。
+- 旧安装残留了 Print Spooler 依赖：重启 Spooler 会级联停止 PrintDog。
+  用新版 `printdog.exe service install --config ...` 重新注册服务。
 - 路径漂走（`InstallDir` 没指 C:\printdog，或换了 binary 位置）：重跑
   `v4_dev_install.ps1` 让它用新路径重装服务。
 - `--config` 指向的 `printdog.toml` 缺失或非法：服务起不来，日志里有 load 错误。

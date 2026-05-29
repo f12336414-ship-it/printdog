@@ -609,8 +609,8 @@ enabled = true
 
 function Install-PrintDogService([string]$ExePath, [string]$ConfigPath) {
     # `printdog service install` opens the SCM, drops any prior PrintDog
-    # service, and registers an autostart service (LocalSystem, depends on
-    # Spooler, crash-restart) whose binPath carries the absolute --config.
+    # service, and registers an autostart service (LocalSystem, no Spooler
+    # dependency, crash-restart) whose binPath carries the absolute --config.
     $output = Invoke-ExternalCommand $ExePath @("service", "install", "--config", $ConfigPath) "Failed to install the PrintDog service"
     $State.CreatedService = $true
     $text = ($output | Out-String).Trim()

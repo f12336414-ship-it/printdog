@@ -400,7 +400,7 @@ printdog 内置 Windows 服务安装器。`install.ps1` 已经自动注册并启
 ```powershell
 $Root = "C:\printdog"
 
-# 注册服务（开机自启、LocalSystem、依赖 Spooler、崩溃自动重启）
+# 注册服务（开机自启、LocalSystem、不依赖 Spooler、崩溃自动重启）
 & "$Root\printdog.exe" service install --config "$Root\printdog.toml"
 
 # 启动 / 停止 / 重启 / 查状态

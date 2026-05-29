@@ -115,7 +115,7 @@ pub enum ServiceCommand {
     /// SCM entry point — runs the service control dispatcher (used internally).
     #[command(hide = true)]
     Run,
-    /// Install the printdog Windows service (autostart, depends on Spooler).
+    /// Install the printdog Windows service (autostart, no Spooler dependency).
     Install,
     /// Stop and remove the printdog Windows service.
     Uninstall,
@@ -524,6 +524,7 @@ mod tests {
                 }
                 DriverCommand::Doctor(doctor_args) => {
                     assert!(!doctor_args.json);
+                    assert_eq!(doctor_args.printer_name, "PrintDog V4");
                 }
             },
             other => panic!("expected Driver(Doctor), got {other:?}"),
@@ -539,6 +540,29 @@ mod tests {
                     panic!("expected Doctor, got install/uninstall");
                 }
                 DriverCommand::Doctor(doctor_args) => assert!(doctor_args.json),
+            },
+            other => panic!("expected Driver(Doctor), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_driver_doctor_with_custom_printer_name() {
+        let cli = Cli::try_parse_from([
+            "printdog",
+            "driver",
+            "doctor",
+            "--printer-name",
+            "PDFCreator01",
+        ])
+        .expect("parse");
+        match cli.command.expect("subcommand") {
+            Commands::Driver(args) => match args.command {
+                DriverCommand::Install(_) | DriverCommand::Uninstall(_) => {
+                    panic!("expected Doctor, got install/uninstall");
+                }
+                DriverCommand::Doctor(doctor_args) => {
+                    assert_eq!(doctor_args.printer_name, "PDFCreator01");
+                }
             },
             other => panic!("expected Driver(Doctor), got {other:?}"),
         }

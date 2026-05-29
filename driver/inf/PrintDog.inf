@@ -26,9 +26,9 @@ CatalogFile = PrintDog.cat
 DriverVer   = 05/02/2026,1.0.0.0
 
 [Manufacturer]
-%ManufacturerName% = PrintDog,NTamd64.10.0...19041
+%ManufacturerName% = PrintDog,NTamd64.10.0
 
-[PrintDog.NTamd64.10.0...19041]
+[PrintDog.NTamd64.10.0]
 %PrintDog.DeviceName% = PrintDog_Inst, {6A877B2D-6C83-4B67-982C-31F0608896D5}
 
 ; -- v4 install section ----------------------------------------------------

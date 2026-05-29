@@ -4,7 +4,7 @@
 //! Service Control Manager dispatcher, reports lifecycle state, and runs the
 //! print server under a manually-built tokio runtime. The install / uninstall
 //! / start / stop / restart / status helpers wrap the SCM so the daemon runs
-//! as a real Windows service (autostart, crash-restart, Spooler ordering)
+//! as a real Windows service (autostart, crash-restart, no Spooler SCM dependency)
 //! instead of a Scheduled Task.
 
 use std::ffi::{OsStr, OsString};
@@ -18,9 +18,8 @@ use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 use windows_service::service::{
     Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
-    ServiceDependency, ServiceErrorControl, ServiceExitCode, ServiceFailureActions,
-    ServiceFailureResetPeriod, ServiceInfo, ServiceStartType, ServiceState, ServiceStatus,
-    ServiceType,
+    ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
+    ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
 };
 use windows_service::service_control_handler::{
     self, ServiceControlHandlerResult, ServiceStatusHandle,
@@ -295,7 +294,13 @@ fn install(config_path: Option<&Path>) -> Result<()> {
             OsString::from("--config"),
             config.clone().into_os_string(),
         ],
-        dependencies: vec![ServiceDependency::Service(OsString::from("Spooler"))],
+        // No SCM dependency on Spooler. Why: `Stop-Service Spooler -Force`
+        // (used by v4_full_e2e §0.5 to clear stuck spool files) cascades to
+        // dependent services as a clean stop — bypassing update_failure_actions
+        // — so a dependency here turns "bounce the spooler" into "kill
+        // printdog". The daemon still tolerates Spooler being down at startup
+        // (named pipe creation does not require it).
+        dependencies: vec![],
         account_name: None, // LocalSystem
         account_password: None,
     };
@@ -338,7 +343,7 @@ fn install(config_path: Option<&Path>) -> Result<()> {
         .context("failed to configure service crash-restart actions")?;
 
     println!(
-        "Service \"{SERVICE_NAME}\" installed (autostart, depends on Spooler).\n  config: {}",
+        "Service \"{SERVICE_NAME}\" installed (autostart, no Spooler dependency).\n  config: {}",
         config.display()
     );
     Ok(())

@@ -1,5 +1,5 @@
 //! Cross-cutting helpers for the filter:
-//! - `capture`: parses the `[capture]` config section and owns PDF / log /
+//! - `capture`: parses the `[capture]` config section and owns filter log /
 //!   diagnostics output paths, exception logs, and retention pruning
 //! - `error`: maps `anyhow::Error` and our own error types to `HRESULT`
 //! - `panic_guard`: catches Rust panics at FFI boundaries (panic across

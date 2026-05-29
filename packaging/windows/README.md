@@ -7,7 +7,7 @@
 - PrintDog 会安装到 `C:\printdog`
 - Windows 会出现名为 `PrintDog` 的打印机
 - 打印机驱动使用 Windows 内置的 `Microsoft IPP Class Driver`
-- PrintDog 会以 Windows 服务 `PrintDog` 开机自启（依赖 Print Spooler，崩溃自动重启）
+- PrintDog 会以 Windows 服务 `PrintDog` 开机自启（不依赖 Print Spooler，崩溃自动重启）
 - 默认使用 `dry-run` 模式，只接收、入库、保存打印流，不会转发到真实物理打印机
 
 ## 包内文件
@@ -84,7 +84,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 - 复制新的 `printdog.exe`。
 - 生成或保留配置文件。
 - 前台启动一次 PrintDog 做健康自检，提前发现配置错误、运行库缺失、权限问题或端口问题。
-- 注册并启动 Windows 服务 `PrintDog`（开机自启，依赖 Print Spooler）。
+- 注册并启动 Windows 服务 `PrintDog`（开机自启，不依赖 Print Spooler）。
 - 如检测到旧版部署遗留的 `PrintDog` 计划任务，自动迁移并删除它。
 - 添加 Windows 防火墙入站规则。
 - 检查服务 `/health`。

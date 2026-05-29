@@ -190,7 +190,7 @@ C:\printdog\printdog.exe --config C:\printdog\printdog.toml driver doctor
    ```
 
 **验收 T4**：`/health` 返回 `status=ok`；服务 `Status=Running`。
-（daemon 由 Windows 服务自启拉起，依赖 Spooler，无需登录会话。）
+（daemon 由 Windows 服务自启拉起，不依赖 Spooler，无需登录会话。）
 
 ---
 

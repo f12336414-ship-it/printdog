@@ -1,6 +1,5 @@
-//! Filter-side capture configuration: where the rendered PDF copy, the
-//! per-job diagnostics (input XPS + ticket JSON), the rolling log, and the
-//! exception logs are written.
+//! Filter-side capture configuration: where per-job diagnostics (input XPS +
+//! ticket JSON), the rolling log, and exception logs are written.
 //!
 //! The filter is loaded by `PrintFilterPipelineSvc.exe` under LocalService
 //! and has historically been configured by environment variables only. This
@@ -9,10 +8,12 @@
 //!
 //! ```toml
 //! [capture]
-//! pdf_dir = "D:/PrintDogOut"      # clean PDF copies, flat. empty = off.
+//! pdf_dir = "D:/PrintDogOut"      # daemon-owned flat PDF output.
 //! log_dir = "D:/PrintDogLogs"     # logs + diagnostics. empty = %ProgramData%.
-//! retention_days = 7              # prune diagnostics older than N days.
-//!                                 # 0 = diagnostics off (clean PDF + errors only).
+//! retention_days = 7              # opt in to per-job diagnostics + prune
+//!                                 # them older than N days. DEFAULT IS 0
+//!                                 # (diagnostics off, errors only) so a
+//!                                 # fresh install never writes per-job XPS.
 //! log_level = "info"              # error|warn|info|debug|trace
 //! ```
 //!
@@ -24,23 +25,31 @@
 use crate::core::error::FilterError;
 use crate::ticket::ParsedPrintTicket;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::time::{Duration, SystemTime};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
-/// Diagnostics retention used when `[capture]` omits `retention_days`. Keeps
-/// the log directory bounded out of the box without an operator opting in.
-const DEFAULT_RETENTION_DAYS: u32 = 7;
+/// Diagnostics retention used when `[capture]` is absent or omits
+/// `retention_days`. `0` = diagnostics off: a fresh install (or any config
+/// without an explicit `retention_days`) writes no per-job XPS/ticket, which
+/// keeps the print hot path and disk usage clean in production. Operators opt
+/// in by setting `retention_days > 0`.
+const DEFAULT_RETENTION_DAYS: u32 = 0;
+
+/// Pruning can be expensive on a busy production server because it scans the
+/// diagnostics tree. Keep it out of the per-print hot path.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Resolved filter capture configuration.
 #[derive(Debug, Clone)]
 pub struct CaptureConfig {
-    /// Directory for the clean rendered-PDF copies. `None` = don't write them.
+    /// Daemon-owned flat PDF output directory. Parsed for shared-config
+    /// compatibility; the filter does not write PDF copies.
     pub pdf_dir: Option<PathBuf>,
     /// Directory for the rolling log + per-job diagnostics. `None` = fall
     /// back to `%ProgramData%\PrintDog\filter`.
     pub log_dir: Option<PathBuf>,
-    /// Diagnostics retention in days. `0` disables diagnostics entirely —
-    /// only the clean PDF copy and exception logs are written.
+    /// Diagnostics retention in days. `0` disables diagnostics entirely;
+    /// exception logs are still written.
     pub retention_days: u32,
     /// Tracing level override (`error|warn|info|debug|trace`). `None` =
     /// `info`. `RUST_LOG` still wins over this.
@@ -188,99 +197,6 @@ pub fn diagnostics_dir(job_uuid: &str) -> PathBuf {
     effective_log_dir().join("diagnostics").join(job_uuid)
 }
 
-/// Destination for this job's clean PDF copy, or `None` when `pdf_dir` is
-/// unset. Prefer the spooler document name; fall back to the old correlation name.
-fn pdf_output_path_for(
-    cfg: &CaptureConfig,
-    job_uuid: &str,
-    document_name: Option<&str>,
-) -> Option<PathBuf> {
-    let dir = cfg.pdf_dir.as_ref()?;
-    let stem = document_name
-        .and_then(sanitize_pdf_stem)
-        .unwrap_or_else(|| fallback_pdf_stem(job_uuid));
-    Some(dir.join(format!("{stem}.pdf")))
-}
-
-fn fallback_pdf_stem(job_uuid: &str) -> String {
-    let uuid8 = job_uuid.split('-').next().unwrap_or(job_uuid);
-    format!("printdog-{}-{}", local_timestamp(), uuid8)
-}
-
-fn sanitize_pdf_stem(name: &str) -> Option<String> {
-    let leaf = name.trim().rsplit(['\\']).next().unwrap_or(name).trim();
-    let mut out = String::with_capacity(leaf.len());
-    for ch in leaf.chars() {
-        match ch {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => out.push('_'),
-            c if c.is_control() => out.push('_'),
-            c => out.push(c),
-        }
-    }
-    let trimmed = out.trim().trim_end_matches('.');
-    let stem = trimmed
-        .strip_suffix(".pdf")
-        .or_else(|| trimmed.strip_suffix(".PDF"))
-        .unwrap_or(trimmed)
-        .to_string();
-    if stem.is_empty() { None } else { Some(stem) }
-}
-
-/// Write the rendered PDF copy to `pdf_dir`. No-op when `pdf_dir` is unset.
-/// Best-effort: a failure is logged at `warn` and never aborts the job.
-pub fn write_pdf_copy(job_uuid: &str, document_name: Option<&str>, pdf_bytes: &[u8]) {
-    let cfg = config();
-    let Some(primary) = pdf_output_path_for(cfg, job_uuid, document_name) else {
-        return;
-    };
-    if write_pdf_copy_to_path(&primary, pdf_bytes) {
-        return;
-    }
-
-    let Some(fallback) = pdf_output_path_for(cfg, job_uuid, None) else {
-        return;
-    };
-    if fallback != primary {
-        tracing::warn!(
-            primary = %primary.display(),
-            fallback = %fallback.display(),
-            "[printdog_filter] retrying PDF copy with fallback name"
-        );
-        write_pdf_copy_to_path(&fallback, pdf_bytes);
-    }
-}
-
-fn write_pdf_copy_to_path(path: &Path, pdf_bytes: &[u8]) -> bool {
-    if let Some(parent) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            tracing::warn!(
-                dir = %parent.display(),
-                error = %e,
-                "[printdog_filter] pdf_dir create failed; skipping PDF copy"
-            );
-            return false;
-        }
-    }
-    match std::fs::write(path, pdf_bytes) {
-        Ok(()) => {
-            tracing::info!(
-                path = %path.display(),
-                bytes = pdf_bytes.len(),
-                "[printdog_filter] PDF copy written"
-            );
-            true
-        }
-        Err(e) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %e,
-                "[printdog_filter] PDF copy write failed"
-            );
-            false
-        }
-    }
-}
-
 /// Write the per-job input XPS + ticket JSON into
 /// `<log_dir>\diagnostics\<job_uuid>\`. Caller gates this on
 /// `retention_days > 0`. Best-effort.
@@ -354,10 +270,59 @@ pub fn write_exception_log(
     }
 }
 
-/// Prune diagnostics + rolling logs in the configured log directory older
-/// than `retention_days`. No-op when retention is `0`. Best-effort.
-pub fn prune_log_dir() {
-    prune_log_dir_in(effective_log_dir(), config().retention_days);
+/// Throttled, synchronous prune of diagnostics + rolling logs older than
+/// `retention_days`. No-op when retention is `0` or when a prune already ran
+/// within `PRUNE_INTERVAL`. Best-effort.
+///
+/// Synchronous on purpose: the filter is a DLL loaded inside
+/// `PrintFilterPipelineSvc`, and a detached background thread that outlives the
+/// print call complicates DLL unload (the scan could still be touching the
+/// diagnostics tree when the host tries to free the module). The throttle
+/// already keeps the directory scan off all but ~one print per hour, so the
+/// hot-path cost is bounded without spawning a thread. With diagnostics off by
+/// default (`retention_days = 0`), the common case never reaches the scan.
+///
+/// Returns `true` when a prune ran on this call.
+pub fn prune_log_dir() -> bool {
+    let retention_days = config().retention_days;
+    if retention_days == 0 || !claim_periodic_prune(Instant::now(), PRUNE_INTERVAL) {
+        return false;
+    }
+
+    let root = effective_log_dir();
+    let started = Instant::now();
+    prune_log_dir_in(root, retention_days);
+    tracing::debug!(
+        root = %root.display(),
+        retention_days,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "[printdog_filter] log prune completed"
+    );
+    true
+}
+
+fn claim_periodic_prune(now: Instant, interval: Duration) -> bool {
+    static LAST_PRUNE_STARTED: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    let mut last = LAST_PRUNE_STARTED
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    claim_periodic_prune_with_state(&mut last, now, interval)
+}
+
+fn claim_periodic_prune_with_state(
+    last_started: &mut Option<Instant>,
+    now: Instant,
+    interval: Duration,
+) -> bool {
+    if last_started
+        .map(|last| now.duration_since(last) < interval)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    *last_started = Some(now);
+    true
 }
 
 fn prune_log_dir_in(root: &Path, retention_days: u32) {
@@ -430,7 +395,7 @@ fn write_best_effort(path: &Path, bytes: &[u8]) {
 }
 
 /// Local wall-clock time formatted `YYYYMMDD-HHMMSS` via `GetLocalTime`.
-/// Used for PDF filenames and exception-log timestamps.
+/// Used for exception-log timestamps.
 pub fn local_timestamp() -> String {
     use windows::Win32::System::SystemInformation::GetLocalTime;
 
@@ -519,80 +484,6 @@ name = "default"
     }
 
     #[test]
-    fn pdf_output_path_none_when_pdf_dir_unset() {
-        let cfg = CaptureConfig::default();
-        assert!(pdf_output_path_for(&cfg, "abcd1234-0000-0000-0000-000000000000", None).is_none());
-    }
-
-    #[test]
-    fn pdf_output_path_uses_document_name() {
-        let cfg = CaptureConfig {
-            pdf_dir: Some(PathBuf::from("D:/Out")),
-            ..CaptureConfig::default()
-        };
-        let p = pdf_output_path_for(
-            &cfg,
-            "abcd1234-5678-0000-0000-000000000000",
-            Some("EMR-患者签名-cc6c95c9-d5a1-4cae-be0d-a9e05f79a9d9"),
-        )
-        .unwrap();
-        let name = p.file_name().unwrap().to_string_lossy().to_string();
-        assert_eq!(
-            name,
-            "EMR-患者签名-cc6c95c9-d5a1-4cae-be0d-a9e05f79a9d9.pdf"
-        );
-    }
-
-    #[test]
-    fn pdf_output_path_sanitizes_document_name() {
-        let cfg = CaptureConfig {
-            pdf_dir: Some(PathBuf::from("D:/Out")),
-            ..CaptureConfig::default()
-        };
-        let p = pdf_output_path_for(&cfg, "abcd1234-5678-0000-0000-000000000000", Some("a:b/c*"))
-            .unwrap();
-        let name = p.file_name().unwrap().to_string_lossy().to_string();
-        assert_eq!(name, "a_b_c_.pdf");
-    }
-
-    #[test]
-    fn pdf_output_path_does_not_duplicate_pdf_extension() {
-        let cfg = CaptureConfig {
-            pdf_dir: Some(PathBuf::from("D:/Out")),
-            ..CaptureConfig::default()
-        };
-        let p = pdf_output_path_for(
-            &cfg,
-            "abcd1234-5678-0000-0000-000000000000",
-            Some("45535064-8-1-0000621107-2-5-10.pdf"),
-        )
-        .unwrap();
-        let name = p.file_name().unwrap().to_string_lossy().to_string();
-        assert_eq!(name, "45535064-8-1-0000621107-2-5-10.pdf");
-    }
-
-    #[test]
-    fn pdf_output_path_falls_back_to_uuid_name() {
-        let cfg = CaptureConfig {
-            pdf_dir: Some(PathBuf::from("D:/Out")),
-            ..CaptureConfig::default()
-        };
-        let p = pdf_output_path_for(&cfg, "abcd1234-5678-0000-0000-000000000000", None).unwrap();
-        let name = p.file_name().unwrap().to_string_lossy().to_string();
-        assert!(name.starts_with("printdog-"), "name = {name}");
-        assert!(name.ends_with("-abcd1234.pdf"), "name = {name}");
-    }
-
-    #[test]
-    fn sanitize_pdf_stem_uses_path_leaf() {
-        assert_eq!(
-            sanitize_pdf_stem(r#"D:\JHCAServices\JHEmrPadOperaTool\PrintPdfTempFiles\45535064-8-1-0000621107-2-5-10.pdf"#)
-                .as_deref(),
-            Some("45535064-8-1-0000621107-2-5-10")
-        );
-    }
-
-    #[test]
     fn programdata_filter_dir_is_under_programdata() {
         let p = programdata_filter_dir();
         assert!(
@@ -657,6 +548,27 @@ name = "default"
         assert!(fresh_log.exists(), "fresh log pruned");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn periodic_prune_claim_is_throttled() {
+        let interval = Duration::from_secs(60);
+        let started = Instant::now();
+        let mut last = None;
+
+        assert!(claim_periodic_prune_with_state(
+            &mut last, started, interval
+        ));
+        assert!(!claim_periodic_prune_with_state(
+            &mut last,
+            started + Duration::from_secs(59),
+            interval
+        ));
+        assert!(claim_periodic_prune_with_state(
+            &mut last,
+            started + Duration::from_secs(60),
+            interval
+        ));
     }
 
     #[test]

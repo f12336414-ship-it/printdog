@@ -280,7 +280,7 @@ printdog.exe service uninstall
 ```
 
 `service install` 注册的服务名为 `PrintDog`：开机自启（Automatic）、以
-LocalSystem 账户运行、依赖 Print Spooler、崩溃后自动重启。`install --config`
+LocalSystem 账户运行、不依赖 Print Spooler、崩溃后自动重启。`install --config`
 写入的是配置文件的绝对路径，服务以 system32 为默认工作目录也能找到它。
 
 `packaging/windows/install.ps1` 和 `scripts/v4_dev_install.ps1` 两条安装脚本

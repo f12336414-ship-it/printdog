@@ -54,8 +54,11 @@ re-run of v4_dev_install.ps1 doesn't wipe a hand-edited config.
 .PARAMETER PreSigned
 Install from a pre-signed package: skip inf2cat + signtool and import the
 public cert shipped at driver\PrintDog-cert.cer instead. Auto-enabled when
-driver\PrintDog.cat and driver\PrintDog-cert.cer both exist. Lets a clean
-machine without the Windows WDK install the driver.
+driver\PrintDog.cat and driver\PrintDog-cert.cer both exist. The package
+must also include driver\PrintDog-signing-manifest.json; the installer
+verifies it before copying the catalog so a stale PrintDog.cat cannot be
+reused with newer INF/DLL files. Lets a clean machine without the Windows
+WDK install the driver.
 #>
 param(
     [string]$Configuration = "release",
@@ -159,6 +162,111 @@ function Update-DriverVer([string]$InfPath) {
     Write-Host "==> DriverVer bumped to $date,$ver in $(Split-Path $InfPath -Leaf)"
 }
 
+function Get-Sha256([string]$Path) {
+    return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToUpperInvariant()
+}
+
+function Get-JsonProperty($Object, [string]$Name) {
+    if ($null -eq $Object) { return $null }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($property) { return $property.Value }
+    return $null
+}
+
+function Assert-PackageRelativePath([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw "Pre-signed manifest contains an empty file path."
+    }
+    if ([System.IO.Path]::IsPathRooted($Path) -or $Path -match '(^|[\\/])\.\.([\\/]|$)') {
+        throw "Pre-signed manifest contains an unsafe file path: $Path"
+    }
+    if ($Path -notmatch '^driver[\\/]') {
+        throw "Pre-signed manifest path is outside the driver directory: $Path"
+    }
+}
+
+function Assert-PreSignedPackageManifest([string]$Root, [string]$ManifestPath) {
+    if (-not (Test-Path $ManifestPath)) {
+        throw @"
+Pre-signed package is missing driver\PrintDog-signing-manifest.json.
+Refusing to reuse a possibly stale PrintDog.cat. Rebuild the package with:
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v4_package.ps1
+"@
+    }
+
+    try {
+        $manifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
+    } catch {
+        throw "Pre-signed manifest is not valid JSON: $ManifestPath ($($_.Exception.Message))"
+    }
+
+    $schema = Get-JsonProperty $manifest "schema"
+    if ($schema -ne "printdog.v4.signing-manifest.v1") {
+        throw "Unsupported pre-signed manifest schema '$schema' in $ManifestPath"
+    }
+
+    $required = @(
+        "driver\inf\PrintDog.inf",
+        "driver\inf\PrintDog-PDC.xml",
+        "driver\inf\PrintDog-manifest.ini",
+        "driver\inf\PrintDog-pipelineconfig.xml",
+        "driver\printdog_filter.dll",
+        "driver\pdfium.dll",
+        "driver\PrintDog.cat",
+        "driver\PrintDog-cert.cer"
+    )
+    $files = @(Get-JsonProperty $manifest "files")
+    if ($files.Count -eq 0) {
+        throw "Pre-signed manifest contains no file hashes: $ManifestPath"
+    }
+
+    $seen = @{}
+    foreach ($entry in $files) {
+        $rel = [string](Get-JsonProperty $entry "path")
+        $expected = [string](Get-JsonProperty $entry "sha256")
+        Assert-PackageRelativePath $rel
+        if ([string]::IsNullOrWhiteSpace($expected)) {
+            throw "Pre-signed manifest missing sha256 for $rel"
+        }
+
+        $full = Join-Path $Root $rel
+        if (-not (Test-Path $full)) {
+            throw "Pre-signed package file is missing: $rel"
+        }
+
+        $actual = Get-Sha256 $full
+        if ($actual -ne $expected.ToUpperInvariant()) {
+            throw @"
+Pre-signed package hash mismatch for $rel.
+Expected: $($expected.ToUpperInvariant())
+Actual:   $actual
+Refusing to use PrintDog.cat from a different build. Re-run scripts\v4_package.ps1.
+"@
+        }
+        $seen[$rel.ToLowerInvariant()] = $true
+    }
+
+    foreach ($rel in $required) {
+        if (-not $seen.ContainsKey($rel.ToLowerInvariant())) {
+            throw "Pre-signed manifest is missing required file entry: $rel"
+        }
+    }
+
+    $certPath = Join-Path $Root "driver\PrintDog-cert.cer"
+    $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 $certPath
+    $thumbprint = Get-JsonProperty $manifest "cert_thumbprint"
+    if ($thumbprint -and $cert.Thumbprint -ne ([string]$thumbprint).ToUpperInvariant()) {
+        throw "Pre-signed cert thumbprint does not match manifest. Manifest=$thumbprint package=$($cert.Thumbprint)"
+    }
+
+    $createdAt = Get-JsonProperty $manifest "created_at"
+    if ($createdAt) {
+        Write-Host "==> Pre-signed manifest verified (created_at=$createdAt)"
+    } else {
+        Write-Host "==> Pre-signed manifest verified"
+    }
+}
+
 Assert-Admin
 # Resolve repo root. Two layouts are supported:
 #   - dev / repo:  scripts\v4_dev_install.ps1  (sibling: target\, driver\)
@@ -212,9 +320,18 @@ if ($IsDist -and -not $SkipBuild) {
 # .cat and imports the public cert instead of generating + signing them.
 $PreSignedCat  = Join-Path $Repo "driver\PrintDog.cat"
 $PreSignedCert = Join-Path $Repo "driver\PrintDog-cert.cer"
+$PreSignedManifest = Join-Path $Repo "driver\PrintDog-signing-manifest.json"
 if (-not $PreSigned -and (Test-Path $PreSignedCat) -and (Test-Path $PreSignedCert)) {
     Write-Host "Pre-signed package detected (driver\PrintDog.cat + PrintDog-cert.cer). Enabling -PreSigned."
     $PreSigned = $true
+}
+if ($PreSigned) {
+    foreach ($requiredPreSignedFile in @($PreSignedCat, $PreSignedCert, $PreSignedManifest)) {
+        if (-not (Test-Path $requiredPreSignedFile)) {
+            throw "Pre-signed install requires missing file: $requiredPreSignedFile"
+        }
+    }
+    Assert-PreSignedPackageManifest $Repo $PreSignedManifest
 }
 
 # -----------------------------------------------------------------------
@@ -283,6 +400,7 @@ $CatFile = Join-Path $Stage "PrintDog.cat"
 if ($PreSigned) {
     Write-Host "==> Pre-signed mode: copying prebuilt PrintDog.cat into stage"
     Copy-Item $PreSignedCat $CatFile
+    Copy-Item $PreSignedManifest (Join-Path $Stage "PrintDog-signing-manifest.json") -Force
 } else {
     Update-DriverVer (Join-Path $Stage "PrintDog.inf")
     $Inf2Cat = Find-Tool "inf2cat"
@@ -364,7 +482,31 @@ if (-not $SkipTestSigning) {
     $current = bcdedit /enum '{current}' | Select-String "testsigning"
     if (-not ($current -and $current.ToString() -match "Yes")) {
         Write-Host "==> Enabling Windows test signing mode (REBOOT REQUIRED before printing works)"
-        & bcdedit /set testsigning on | Out-Host
+        $bcdOutput = & bcdedit /set testsigning on 2>&1
+        $bcdExit = $LASTEXITCODE
+        $bcdOutput | Out-Host
+        if ($bcdExit -ne 0) {
+            $secureBoot = $null
+            try {
+                $secureBoot = Confirm-SecureBootUEFI -ErrorAction Stop
+            } catch {}
+
+            $secureBootHint = if ($secureBoot -eq $true) {
+                "Secure Boot is enabled and blocks Windows test signing. Disable Secure Boot in BIOS/UEFI, reboot, then run INSTALL.cmd again."
+            } else {
+                "Windows refused to enable test signing. If Secure Boot is enabled, disable it in BIOS/UEFI, reboot, then run INSTALL.cmd again."
+            }
+
+            Write-Warning @"
+Could not enable Windows test signing mode (bcdedit exit=$bcdExit).
+$secureBootHint
+
+Continuing anyway because this is a user-mode v4 print driver package and the
+package certificate has already been installed into LocalMachine\Root and
+TrustedPublisher. If pnputil/Add-PrinterDriver or printing fails later, disable
+Secure Boot or use a WHQL/EV-signed release driver package.
+"@
+        }
     } else {
         Write-Host "==> Test signing already enabled"
     }
@@ -381,13 +523,11 @@ if (-not $SkipTestSigning) {
 #
 # Update-DriverVer (run before inf2cat / cat copy) already guarantees each
 # build produces a unique INF, so /add-driver always stages the fresh DLL
-# into a new FileRepository folder. Here we only need to: remove the old
-# printer + print driver, add the new package, re-register the driver, and
-# (best-effort, post-install) prune now-superseded printdog packages.
-#
-# We do NOT /delete-driver the old package up front: a lingering
-# SWD\PRINTENUM software device keeps referencing the INF until the new
-# package is installed, so an up-front delete fails with "device in use".
+# into a new FileRepository folder. Before doing that, remove every queue
+# currently bound to a PrintDog driver (including renamed queues like
+# PDFCreator01), restart the print stack so PrintFilterPipelineSvc releases
+# the old DLL, and delete old DriverStore packages. If any of that cannot be
+# completed, fail instead of leaving a mixed old/new install.
 
 function Get-PrintDogPublishedInfs {
     # Every published oemNN.inf whose Original Name is printdog.inf. Keys on
@@ -418,13 +558,104 @@ function Get-PrintDogPublishedInfs {
     return $found
 }
 
-if (Get-Printer -Name $PrinterName -ErrorAction SilentlyContinue) {
-    Write-Host "==> Removing existing printer $PrinterName"
-    Remove-Printer -Name $PrinterName
+function Get-PrintDogPrinters {
+    # Upgrade safety: users often rename the queue (for example PDFCreator01).
+    # Removing only `$PrinterName` leaves that renamed queue pinned to the old
+    # DriverStore package, so PrintFilterPipelineSvc can load the stale DLL.
+    $all = @()
+    try {
+        $all = @(Get-Printer -ErrorAction SilentlyContinue |
+            Where-Object { $_.DriverName -like "*PrintDog*" -or $_.Name -like "*PrintDog*" })
+    } catch {}
+    $target = Get-Printer -Name $PrinterName -ErrorAction SilentlyContinue
+    if ($target) { $all += $target }
+    $all | Where-Object { $_ } | Sort-Object Name -Unique
 }
+
+function Clear-PrinterJobs([string]$Name) {
+    try {
+        $jobs = @(Get-PrintJob -PrinterName $Name -ErrorAction SilentlyContinue)
+    } catch { return }
+    foreach ($job in $jobs) {
+        try { Remove-PrintJob -InputObject $job -ErrorAction Stop } catch {}
+    }
+}
+
+function Remove-PrintDogPrinter($Printer) {
+    if (-not $Printer) { return }
+    $name = $Printer.Name
+    Write-Host "==> Removing existing PrintDog-backed printer $name (driver=$($Printer.DriverName), port=$($Printer.PortName))"
+    Clear-PrinterJobs $name
+    try {
+        Remove-Printer -Name $name -ErrorAction Stop
+    } catch {
+        Write-Host "    Remove-Printer $name failed: $($_.Exception.Message); restarting Spooler and retrying"
+        try { Restart-Service Spooler -Force -ErrorAction Stop } catch {}
+        Start-Sleep -Seconds 2
+        Clear-PrinterJobs $name
+        Remove-Printer -Name $name -ErrorAction Stop
+    }
+}
+
+function Restart-PrintStackForDriverSwap {
+    Write-Host "==> Restarting print stack to release old printdog_filter.dll"
+    try { Stop-Service -Name PrintFilterPipelineSvc -Force -ErrorAction SilentlyContinue } catch {}
+    try {
+        Restart-Service -Name Spooler -Force -ErrorAction Stop
+    } catch {
+        Write-Warning "    Could not restart Spooler: $($_.Exception.Message)"
+        try { Start-Service -Name Spooler -ErrorAction Stop } catch {}
+    }
+    try {
+        $svc = Get-Service -Name Spooler -ErrorAction Stop
+        if ($svc.Status -ne "Running") {
+            Start-Service -Name Spooler -ErrorAction Stop
+            $svc.WaitForStatus("Running", [TimeSpan]::FromSeconds(20))
+        }
+    } catch {
+        Write-Warning "    Spooler is not confirmed running: $($_.Exception.Message)"
+    }
+    Start-Sleep -Seconds 2
+}
+
+$existingPrintDogPrinters = @(Get-PrintDogPrinters)
+$queuesToCreate = [ordered]@{}
+$queuesToCreate[$PrinterName] = $PortName
+foreach ($printer in $existingPrintDogPrinters) {
+    if ([string]::IsNullOrWhiteSpace($printer.Name)) { continue }
+    $queuePort = if ([string]::IsNullOrWhiteSpace($printer.PortName)) { $PortName } else { $printer.PortName }
+    if (-not $queuesToCreate.Contains($printer.Name)) {
+        $queuesToCreate[$printer.Name] = $queuePort
+    }
+}
+
+foreach ($printer in $existingPrintDogPrinters) {
+    Remove-PrintDogPrinter $printer
+}
+
+Restart-PrintStackForDriverSwap
+
 if (Get-PrinterDriver -Name $DriverName -ErrorAction SilentlyContinue) {
     Write-Host "==> Removing existing print driver $DriverName"
     Remove-PrinterDriver -Name $DriverName -ErrorAction SilentlyContinue
+}
+if (Get-PrinterDriver -Name $DriverName -ErrorAction SilentlyContinue) {
+    Restart-PrintStackForDriverSwap
+    Remove-PrinterDriver -Name $DriverName -ErrorAction SilentlyContinue
+}
+if (Get-PrinterDriver -Name $DriverName -ErrorAction SilentlyContinue) {
+    throw "Existing print driver '$DriverName' is still registered after removing all PrintDog-backed queues. Refusing to continue because Windows would keep using the stale filter DLL."
+}
+
+# With all PrintDog-backed queues removed, old DriverStore packages should no
+# longer be active. Delete them before staging the new package so Windows has
+# no stale printdog_filter.dll to fall back to.
+foreach ($oldInf in @(Get-PrintDogPublishedInfs)) {
+    Write-Host "==> Removing old PrintDog driver package $oldInf before install"
+    & pnputil.exe /delete-driver $oldInf /uninstall /force 2>&1 | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "    Could not delete old package $oldInf now; continuing after driver object was removed."
+    }
 }
 
 Write-Host "==> pnputil /add-driver $Stage\PrintDog.inf /install"
@@ -458,21 +689,73 @@ if (-not $publishedInf) {
     throw "Could not determine the published INF name from pnputil output."
 }
 
-# The print driver was removed above, so register it fresh against the
-# newly staged package.
+# The print driver was removed above, so register it fresh against the newly
+# staged package. Do not silently accept an existing driver here: that is the
+# stale-DLL failure mode this installer is designed to prevent.
 $publishedInfPath = Join-Path $env:WINDIR "INF\$publishedInf"
-Write-Host "==> Add-PrinterDriver -Name $DriverName -InfPath $publishedInfPath"
-Add-PrinterDriver -Name $DriverName -InfPath $publishedInfPath
+if (Get-PrinterDriver -Name $DriverName -ErrorAction SilentlyContinue) {
+    throw "Print driver '$DriverName' unexpectedly exists before Add-PrinterDriver; refusing to reuse a possibly stale driver."
+} else {
+    $driverInfCandidates = @(
+        $publishedInfPath,
+        (Join-Path $Stage "PrintDog.inf")
+    ) | Where-Object { Test-Path $_ } | Select-Object -Unique
+    $driverRegisterErrors = New-Object System.Collections.Generic.List[string]
+    $driverRegistered = $false
+    foreach ($candidateInf in $driverInfCandidates) {
+        try {
+            Write-Host "==> Add-PrinterDriver -Name $DriverName -InfPath $candidateInf"
+            Add-PrinterDriver -Name $DriverName -InfPath $candidateInf -ErrorAction Stop
+            $driverRegistered = $true
+            break
+        } catch {
+            $driverRegisterErrors.Add("$candidateInf :: $($_.Exception.Message)") | Out-Null
+        }
+    }
 
-# Synthetic local port. The actual sink is the daemon's named pipe; the
-# port exists only because Windows requires every printer to have one.
-if (-not (Get-PrinterPort -Name $PortName -ErrorAction SilentlyContinue)) {
-    Write-Host "==> Adding port $PortName"
-    Add-PrinterPort -Name $PortName
+    if (-not $driverRegistered) {
+        $osSummary = try {
+            $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+            "$($os.Caption) version=$($os.Version) build=$($os.BuildNumber)"
+        } catch {
+            [System.Environment]::OSVersion.VersionString
+        }
+
+        throw @"
+Add-PrinterDriver could not register '$DriverName'.
+OS: $osSummary
+Published INF: $publishedInf
+
+Attempts:
+$($driverRegisterErrors -join "`n")
+
+Common causes:
+  - The INF model decoration does not match this Windows build.
+  - Test signing could not be enabled because Secure Boot is on.
+  - The DriverStore package is stale; uninstall first, then install the new package.
+"@
+    }
 }
 
-Write-Host "==> Add-Printer -Name $PrinterName -DriverName $DriverName -PortName $PortName"
-Add-Printer -Name $PrinterName -DriverName $DriverName -PortName $PortName
+# Synthetic local ports. The actual sink is the daemon's named pipe; the port
+# exists only because Windows requires every printer to have one. Recreate the
+# requested queue and any renamed PrintDog-backed queues we removed above, so
+# application configs pointing at names like PDFCreator01 do not keep using an
+# old queue or break after upgrade.
+foreach ($entry in $queuesToCreate.GetEnumerator()) {
+    $queueName = [string]$entry.Key
+    $queuePort = [string]$entry.Value
+    if ([string]::IsNullOrWhiteSpace($queueName)) { continue }
+    if ([string]::IsNullOrWhiteSpace($queuePort)) { $queuePort = $PortName }
+    if (-not (Get-PrinterPort -Name $queuePort -ErrorAction SilentlyContinue)) {
+        Write-Host "==> Adding port $queuePort"
+        Add-PrinterPort -Name $queuePort
+    }
+    if (-not (Get-Printer -Name $queueName -ErrorAction SilentlyContinue)) {
+        Write-Host "==> Add-Printer -Name $queueName -DriverName $DriverName -PortName $queuePort"
+        Add-Printer -Name $queueName -DriverName $DriverName -PortName $queuePort
+    }
+}
 
 # Best-effort prune of now-superseded printdog packages. The new package is
 # installed and the printer points at it, so the old packages' SWD\PRINTENUM
@@ -494,7 +777,7 @@ foreach ($oldInf in @(Get-PrintDogPublishedInfs)) {
 #   a) locates printdog.exe (dist sibling or repo target\release\)
 #   b) stages binary + config under $InstallDir
 #   c) installs the "PrintDog" Windows service (autostart, LocalSystem,
-#      depends on Spooler) so the daemon starts after every reboot
+#      no Spooler dependency) so the daemon starts after every reboot
 #   d) starts the service and waits for /health to return ok
 #
 # A legacy "PrintDog" scheduled task from an older install (the IPP path
@@ -558,7 +841,17 @@ function Stop-DaemonProcesses([string]$ExePath) {
     }
 }
 
-function New-DaemonConfig([string]$ConfigPath, [string]$Root) {
+function Get-ConfigSection([string]$Content, [string]$SectionName) {
+    if (-not $Content) { return $null }
+    $pattern = "(?ms)^\s*\[$([regex]::Escape($SectionName))\]\s*.*?(?=^\s*\[|\z)"
+    $match = [regex]::Match($Content, $pattern)
+    if (-not $match.Success) { return $null }
+    $section = $match.Value.Trim()
+    if ($section.Length -eq 0) { return $null }
+    return $section
+}
+
+function New-DaemonConfig([string]$ConfigPath, [string]$Root, [string]$ExistingCaptureSection = "") {
     $dataDir = To-TomlPath (Join-Path $Root "data\printdog.db")
     $filesDir = To-TomlPath (Join-Path $Root "files")
     # v4-friendly defaults:
@@ -626,6 +919,11 @@ name = "default"
 driver = "system"
 enabled = true
 "@
+
+    if (-not [string]::IsNullOrWhiteSpace($ExistingCaptureSection)) {
+        $config = $config.TrimEnd() + "`r`n`r`n# Preserved from the previous config; read by printdog_filter.dll only.`r`n" + $ExistingCaptureSection.Trim() + "`r`n"
+    }
+
     Write-Utf8NoBomFile $ConfigPath $config
 }
 
@@ -738,11 +1036,18 @@ re-run with -SkipDaemonAutoStart.
             throw "Existing $configPath is not v4-friendly ([server].host=127.0.0.1, [ipp].enabled=false, [pipe].enabled=true, [security].require_auth=false are required). Re-run with -ForceConfig to rewrite the config, or edit the file by hand."
         }
     } else {
-        New-DaemonConfig $configPath $InstallDir
+        $preservedCapture = ""
+        if (Test-Path $configPath) {
+            $preservedCapture = Get-ConfigSection (Get-Content $configPath -Raw -ErrorAction SilentlyContinue) "capture"
+        }
+        New-DaemonConfig $configPath $InstallDir $preservedCapture
         Write-Host "    Wrote $configPath"
+        if ($preservedCapture) {
+            Write-Host "    Preserved existing [capture] section"
+        }
     }
 
-    Write-DaemonInstallStep "Installing the PrintDog Windows service (autostart, depends on Spooler)"
+    Write-DaemonInstallStep "Installing the PrintDog Windows service (autostart, no Spooler dependency)"
     Install-PrintDogService $installExe $configPath
 
     Write-DaemonInstallStep "Starting the service and waiting for /health"
@@ -780,6 +1085,7 @@ function Get-CaptureDir([string]$Content, [string]$Key) {
 Write-Host ""
 Write-Host "==> Configuring filter capture (PRINTDOG_CONFIG + [capture] dirs)"
 $FilterConfigPath = Join-Path $InstallDir "printdog.toml"
+$HasCaptureSection = $false
 try {
     [Environment]::SetEnvironmentVariable("PRINTDOG_CONFIG", $FilterConfigPath, "Machine")
     Write-Host "    PRINTDOG_CONFIG (machine) = $FilterConfigPath"
@@ -790,6 +1096,7 @@ try {
 if (Test-Path $FilterConfigPath) {
     $captureContent = Get-Content $FilterConfigPath -Raw -ErrorAction SilentlyContinue
     if ($captureContent) {
+        $HasCaptureSection = [bool](Get-ConfigSection $captureContent "capture")
         foreach ($key in @("pdf_dir", "log_dir")) {
             $dir = Get-CaptureDir $captureContent $key
             if (-not $dir) { continue }
@@ -808,6 +1115,16 @@ if (Test-Path $FilterConfigPath) {
     Write-Host "    No $FilterConfigPath yet; add a [capture] section there and re-run to grant its dirs."
 }
 
+if ($HasCaptureSection) {
+    Write-Host "    Restarting Print Spooler so printdog_filter.dll reloads [capture]"
+    try {
+        Restart-Service Spooler -Force -ErrorAction Stop
+        Start-Sleep -Seconds 2
+    } catch {
+        Write-Warning "    Could not restart Print Spooler automatically: $($_.Exception.Message). Restart it manually before testing capture paths."
+    }
+}
+
 Write-Host ""
 Write-Host "INSTALL COMPLETE."
 Write-Host "Printer:   $PrinterName"
@@ -823,7 +1140,7 @@ if ($DaemonStaged) {
     Write-Host "  1. Reboot once to verify auto-start: shutdown /r /t 0"
     Write-Host "  2. After login, Invoke-RestMethod http://127.0.0.1:631/health"
     Write-Host "  3. Print to '$PrinterName' from Notepad"
-    Write-Host "  4. $InstallDir\printdog.exe driver doctor    # 10 checks"
+    Write-Host "  4. $InstallDir\printdog.exe driver doctor --printer-name `"$PrinterName`"    # 10 checks"
 } else {
     Write-Host "Daemon:    NOT staged (-SkipDaemonAutoStart)"
     Write-Host ""

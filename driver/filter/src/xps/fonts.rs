@@ -176,7 +176,9 @@ impl FontMetrics {
 /// back to whole-run layout.
 pub fn parse_font_metrics(bytes: &[u8]) -> Option<FontMetrics> {
     let rd_u16 = |o: usize| -> Option<u16> {
-        bytes.get(o..o + 2).map(|b| u16::from_be_bytes([b[0], b[1]]))
+        bytes
+            .get(o..o + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
     };
     let rd_u32 = |o: usize| -> Option<u32> {
         bytes

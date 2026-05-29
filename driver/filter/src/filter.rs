@@ -153,16 +153,22 @@ impl PrintDogFilter {
             "[printdog_filter] PDF body rendered"
         );
 
-        // Capture (best-effort — never aborts the job): write a clean PDF copy
-        // to `[capture] pdf_dir`, and — unless diagnostics are disabled
-        // (`retention_days = 0`) — the input XPS + ticket JSON under
-        // `<log_dir>\diagnostics\<job_uuid>\`. Then prune anything past
-        // retention. The real print path below is unaffected by all of this.
-        capture::write_pdf_copy(&ctx.job_uuid, ctx.document_name.as_deref(), &pdf_bytes);
-        if capture::config().retention_days > 0 {
+        // Capture diagnostics only. The daemon owns `[capture].pdf_dir` so a
+        // successful print produces one flat PDF copy, with the final queued
+        // bytes and the daemon's current config.
+        let capture_started = std::time::Instant::now();
+        let diagnostics_enabled = capture::config().retention_days > 0;
+        if diagnostics_enabled {
             capture::write_diagnostics(&ctx.job_uuid, &xps_bytes, &ticket_json);
         }
-        capture::prune_log_dir();
+        let pruned = capture::prune_log_dir();
+        tracing::info!(
+            target: "printdog::perf",
+            diagnostics_enabled,
+            pruned,
+            capture_ms = capture_started.elapsed().as_millis() as u64,
+            "[printdog_filter] capture maintenance completed"
+        );
 
         // Step 4: connect pipe and emit the wire frame.
         tracing::info!(

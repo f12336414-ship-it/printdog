@@ -20,6 +20,7 @@ printdog v4 driver — 开发机打包器：把 v4 虚拟打印机驱动打成�
   F inf2cat 生成 PrintDog.cat。
   G 签 CAT signtool 签 PrintDog.cat。
   H 证书   导出公钥证书 PrintDog-cert.cer（DER，不含私钥）。
+  H2 清单  生成 PrintDog-signing-manifest.json，绑定 INF/DLL/CAT/证书哈希。
   I 布局   按部署树拷文件、生成 INSTALL.cmd + README-DEPLOY.txt。
   J 打包   Compress-Archive 出 zip。
 
@@ -108,9 +109,15 @@ function Update-DriverVer([string]$InfPath) {
     # 方案：DriverVer = MM/dd/yyyy,1.<yy>.<MMdd>.<HHmm>。四个版本字段都
     # <= 65535（INF 字段是 16 位），且随时钟单调递增。
     $now  = Get-Date
+    $utcNow = [DateTime]::UtcNow
+    $driverDate = if ($utcNow.Date -lt $now.Date) { $utcNow } else { $now }
     # InvariantCulture: 在中文 Windows 上 "/" 会被当成区域日期分隔符渲染成
     # "-"，而 INF 的 DriverVer 必须是带斜杠的 MM/dd/yyyy。固定到不变区域性。
-    $date = $now.ToString("MM/dd/yyyy", [System.Globalization.CultureInfo]::InvariantCulture)
+    #
+    # inf2cat 有时按 UTC 判断 "today"。UTC+ 时区本地刚过零点时，直接写本地
+    # 日期会被判成 future date。只把日期夹到不超过 UTC，版本号仍用本地时钟，
+    # 保持连续构建能向前排序。
+    $date = $driverDate.ToString("MM/dd/yyyy", [System.Globalization.CultureInfo]::InvariantCulture)
     $ver  = "1.{0}.{1}.{2}" -f `
         ($now.Year % 100), `
         ($now.Month * 100 + $now.Day), `
@@ -127,6 +134,44 @@ function Update-DriverVer([string]$InfPath) {
     if (-not $found) { throw "INF 里找不到 DriverVer 行：$InfPath" }
     [System.IO.File]::WriteAllLines($InfPath, $lines)
     Write-Host "    DriverVer 改为 $date,$ver"
+}
+
+function Get-Sha256([string]$Path) {
+    return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToUpperInvariant()
+}
+
+function Get-DriverVerLine([string]$InfPath) {
+    $match = Select-String -Path $InfPath -Pattern '^\s*DriverVer\s*=' | Select-Object -First 1
+    if (-not $match) { throw "INF 里找不到 DriverVer 行：$InfPath" }
+    return $match.Line.Trim()
+}
+
+function Write-SigningManifest([string]$ManifestPath, [array]$Items, [object]$SigningCert, [string]$InfPath) {
+    $entries = @()
+    foreach ($item in $Items) {
+        $rel = [string]$item["Path"]
+        $src = [string]$item["Source"]
+        if (-not (Test-Path $src)) { throw "签名清单源文件缺失：$src" }
+        $info = Get-Item -LiteralPath $src
+        $entries += [ordered]@{
+            path = $rel
+            sha256 = Get-Sha256 $src
+            bytes = $info.Length
+        }
+    }
+
+    $manifest = [ordered]@{
+        schema = "printdog.v4.signing-manifest.v1"
+        created_at = (Get-Date).ToUniversalTime().ToString("o")
+        driver_ver = Get-DriverVerLine $InfPath
+        cert_subject = $SigningCert.Subject
+        cert_thumbprint = $SigningCert.Thumbprint
+        files = $entries
+    }
+
+    $utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
+    $json = $manifest | ConvertTo-Json -Depth 5
+    [System.IO.File]::WriteAllText($ManifestPath, (ConvertTo-CrLf $json), $utf8NoBom)
 }
 
 Write-Host ""
@@ -283,6 +328,23 @@ $CerFile = Join-Path $PkgStage "PrintDog-cert.cer"
 Export-Certificate -Cert $cert -FilePath $CerFile -Type CERT -Force | Out-Null
 
 # =======================================================================
+# H2. 写入签名清单
+# =======================================================================
+Write-Host "==> [H2] 写入签名清单 PrintDog-signing-manifest.json" -ForegroundColor Cyan
+$ManifestFile = Join-Path $PkgStage "PrintDog-signing-manifest.json"
+$ManifestItems = @(
+    @{ Path = "driver\inf\PrintDog.inf"; Source = Join-Path $PkgStage "PrintDog.inf" },
+    @{ Path = "driver\inf\PrintDog-PDC.xml"; Source = Join-Path $PkgStage "PrintDog-PDC.xml" },
+    @{ Path = "driver\inf\PrintDog-manifest.ini"; Source = Join-Path $PkgStage "PrintDog-manifest.ini" },
+    @{ Path = "driver\inf\PrintDog-pipelineconfig.xml"; Source = Join-Path $PkgStage "PrintDog-pipelineconfig.xml" },
+    @{ Path = "driver\printdog_filter.dll"; Source = $StagedDll },
+    @{ Path = "driver\pdfium.dll"; Source = Join-Path $PkgStage "pdfium.dll" },
+    @{ Path = "driver\PrintDog.cat"; Source = $CatFile },
+    @{ Path = "driver\PrintDog-cert.cer"; Source = $CerFile }
+)
+Write-SigningManifest $ManifestFile $ManifestItems $cert (Join-Path $PkgStage "PrintDog.inf")
+
+# =======================================================================
 # I. 布局部署文件夹
 # =======================================================================
 Write-Host "==> [I] 布局 $DeployDir" -ForegroundColor Cyan
@@ -309,6 +371,7 @@ Copy-Into $StagedDll (Join-Path $DeployDriver "printdog_filter.dll")
 Copy-Into (Join-Path $PkgStage "pdfium.dll") (Join-Path $DeployDriver "pdfium.dll")
 Copy-Into $CatFile (Join-Path $DeployDriver "PrintDog.cat")
 Copy-Into $CerFile (Join-Path $DeployDriver "PrintDog-cert.cer")
+Copy-Into $ManifestFile (Join-Path $DeployDriver "PrintDog-signing-manifest.json")
 
 # INF 文件集 -> driver\inf\。从 $PkgStage 拷而不是 $DriverInfDir：暂存目录里
 # 的 PrintDog.inf 已被 Update-DriverVer 顶过版本号，且 PrintDog.cat 就是按它
@@ -343,6 +406,36 @@ pause
 $asciiEnc = New-Object System.Text.ASCIIEncoding
 [System.IO.File]::WriteAllText((Join-Path $DeployDir "INSTALL.cmd"), (ConvertTo-CrLf $installCmd), $asciiEnc)
 
+# INSTALL-PDFCreator01.cmd —— 业务环境常用队列名入口，避免安装后再手动改名。
+$installPdfCreatorCmd = @'
+@echo off
+REM printdog v4 driver - one-click deploy launcher for printer queue PDFCreator01.
+setlocal
+cd /d "%~dp0"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\v4_deploy.ps1" -PrinterName "PDFCreator01"
+echo.
+echo (If a UAC prompt appeared, the install continues in the elevated window.)
+pause
+'@
+[System.IO.File]::WriteAllText((Join-Path $DeployDir "INSTALL-PDFCreator01.cmd"), (ConvertTo-CrLf $installPdfCreatorCmd), $asciiEnc)
+
+# UNINSTALL.cmd —— 和 INSTALL.cmd 并排放在部署包根目录，避免目标机用户翻
+# scripts\ 目录。实际卸载逻辑仍在 v4_dev_uninstall.ps1，那里负责 UAC 提权、
+# 服务/打印机/驱动/证书/数据目录清理。
+$uninstallCmd = @'
+@echo off
+REM printdog v4 driver - one-click uninstall launcher.
+REM Runs scripts\v4_dev_uninstall.ps1: self-elevates via UAC and removes
+REM the service, printer, v4 driver package, test cert, and C:\printdog data.
+setlocal
+cd /d "%~dp0"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\v4_dev_uninstall.ps1"
+echo.
+echo (If a UAC prompt appeared, the uninstall continues in the elevated window.)
+pause
+'@
+[System.IO.File]::WriteAllText((Join-Path $DeployDir "UNINSTALL.cmd"), (ConvertTo-CrLf $uninstallCmd), $asciiEnc)
+
 # README-DEPLOY.txt —— 含中文，必须 UTF-8 带 BOM。
 $readme = @'
 printdog v4 虚拟打印机 —— 部署包说明
@@ -350,10 +443,13 @@ printdog v4 虚拟打印机 —— 部署包说明
 
 这是一个自包含的部署文件夹：已经在开发机上用 WDK 把驱动签好名、生成好
 驱动目录（.cat）。目标机不需要装 Windows WDK，也不需要 Rust 或 git 仓库。
+driver\PrintDog-signing-manifest.json 记录了本次包内 INF/DLL/CAT/证书的
+SHA256；安装脚本会先校验它，避免误用旧的 PrintDog.cat。
 
 【怎么装】
   1. 把整个 printdog-v4-deploy 文件夹拷到目标机任意位置。
   2. 双击 INSTALL.cmd（会弹一次 UAC 确认框，点“是”）。
+     如果业务程序固定打印到 PDFCreator01，双击 INSTALL-PDFCreator01.cmd。
   3. 如果提示“刚开启了 Windows 测试签名模式，需要重启”：
      重启电脑，然后再双击一次 INSTALL.cmd。脚本是幂等的，会自动跳过
      已完成的步骤并接着做冒烟自测。
@@ -363,17 +459,30 @@ printdog v4 虚拟打印机 —— 部署包说明
   驱动用的是自签证书（不是 WHQL/EV），Windows 必须在“测试签名模式”下
   才肯加载。首次安装脚本会自动 bcdedit /set testsigning on，这需要重启
   一次才生效。本部署包只消除了 WDK 依赖，不消除测试签名。
+  如果机器开着 Secure Boot，Windows 会拒绝开启 testsigning。请先在
+  BIOS/UEFI 里关闭 Secure Boot，重启后再运行 INSTALL.cmd；否则只能换
+  WHQL/EV 正式签名驱动包。
 
 【装完怎么用】
   在任意应用的打印对话框里选 “PrintDog V4”。它不出纸，把打印内容捕获
   成 PDF 存到 C:\printdog\files\jobs\<job_id>\ 下。
+  如果使用 INSTALL-PDFCreator01.cmd，则在应用里选 “PDFCreator01”。
+
+【升级 / 卸载注意】
+  不要手动删除 C:\printdog 当作卸载。Windows 打印机队列、驱动对象、
+  DriverStore 里的 printdog_filter.dll 不在这个目录里。请运行同目录的
+  UNINSTALL.cmd；如果提示打印机正在使用，先关闭正在打印/占用该打印机的
+  应用，再重跑 UNINSTALL.cmd 或 INSTALL.cmd。
 
 【自检 / 排错】
   自检: C:\printdog\printdog.exe --config C:\printdog\printdog.toml driver doctor
   排错: 见 docs\V4_TROUBLESHOOTING.md
   详细测试步骤: 见 docs\V4_DOGFOOD_TEST.md
 
-【卸载】
+【常用入口】
+  双击 INSTALL.cmd                           （根目录一键安装入口：创建 PrintDog V4 队列）
+  双击 INSTALL-PDFCreator01.cmd              （根目录一键安装入口：创建 PDFCreator01 队列）
+  双击 UNINSTALL.cmd                         （根目录一键卸载入口，和 INSTALL.cmd 并排）
   scripts\v4_dev_uninstall.ps1               （一键彻底卸载：服务 + 驱动 + 打印机
                                               + 端口 + 测试证书 + C:\printdog 数据）
   scripts\v4_dev_uninstall.ps1 -KeepData     （保留 C:\printdog 数据目录）

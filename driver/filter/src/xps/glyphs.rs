@@ -939,9 +939,27 @@ mod tests {
     fn parse_indices_reads_glyph_and_advance() {
         let v = parse_indices("21,51;19,51;23").unwrap();
         assert_eq!(v.len(), 3);
-        assert_eq!(v[0], GlyphAdvance { glyph_index: Some(21), advance: Some(51.0) });
-        assert_eq!(v[1], GlyphAdvance { glyph_index: Some(19), advance: Some(51.0) });
-        assert_eq!(v[2], GlyphAdvance { glyph_index: Some(23), advance: None });
+        assert_eq!(
+            v[0],
+            GlyphAdvance {
+                glyph_index: Some(21),
+                advance: Some(51.0)
+            }
+        );
+        assert_eq!(
+            v[1],
+            GlyphAdvance {
+                glyph_index: Some(19),
+                advance: Some(51.0)
+            }
+        );
+        assert_eq!(
+            v[2],
+            GlyphAdvance {
+                glyph_index: Some(23),
+                advance: None
+            }
+        );
     }
 
     #[test]
