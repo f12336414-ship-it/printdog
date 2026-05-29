@@ -121,6 +121,18 @@ where
         tracing::warn!("maintenance cleanup disabled by config");
         None
     };
+    // Requeue jobs orphaned by a panicked worker task. Runs on its own short
+    // cadence (tied to processing_timeout_secs), independent of the infrequent
+    // cleanup loop above. Gated by the same flag for parity with the prior
+    // behaviour where recovery lived inside the cleanup tick.
+    let _stale_recovery_worker = if config.maintenance.enabled {
+        Some(maintenance::spawn_stale_recovery(
+            db.clone(),
+            config.clone(),
+        ))
+    } else {
+        None
+    };
     let _pipe_acceptor = sources::pipe::spawn(
         config.clone(),
         state.jobs.clone(),

@@ -27,6 +27,7 @@ use printdog_wire::frame::{
 };
 use printdog_wire::ticket::{PrintTicket, TicketError};
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::fs::File;
@@ -46,8 +47,45 @@ pub fn spawn(
     queue_signal: QueueSignal,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        if let Err(err) = run(config, jobs, limits, queue_signal).await {
-            tracing::error!(error = %err, "pipe acceptor exited with error");
+        // Supervised retry. Why: previously any error from create_pipe_instance
+        // or a closed semaphore would propagate `?` out of `run`, ending this
+        // task forever. The daemon process kept running but accepted no new
+        // filter connections, so the Spooler queue jammed in Error/Retained
+        // state with no way to recover except a process restart.
+        let initial_backoff = Duration::from_millis(500);
+        let max_backoff = Duration::from_secs(30);
+        // Treat a `run` that survived this long as "healthy"; resetting backoff
+        // after that means a quiet 8-hour daemon doesn't pay a 30s reconnect
+        // delay for its next transient blip.
+        let healthy_threshold = Duration::from_secs(60);
+        let mut backoff = initial_backoff;
+        loop {
+            let run_started = Instant::now();
+            match run(
+                config.clone(),
+                jobs.clone(),
+                limits.clone(),
+                queue_signal.clone(),
+            )
+            .await
+            {
+                Ok(()) => {
+                    tracing::info!("pipe acceptor exited normally");
+                    break;
+                }
+                Err(err) => {
+                    if run_started.elapsed() >= healthy_threshold {
+                        backoff = initial_backoff;
+                    }
+                    tracing::error!(
+                        error = %err,
+                        backoff_ms = backoff.as_millis() as u64,
+                        "pipe acceptor crashed; restarting"
+                    );
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(max_backoff);
+                }
+            }
         }
     })
 }
@@ -112,7 +150,24 @@ async fn run(
             .acquire_owned()
             .await
             .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
-        let server = create_pipe_instance(&pipe_name, max_instances, first, security.as_ref())?;
+        let server = match create_pipe_instance(&pipe_name, max_instances, first, security.as_ref())
+        {
+            Ok(server) => server,
+            Err(err) => {
+                // Transient Windows errors (ERROR_PIPE_BUSY,
+                // ERROR_INSTANCE_NOT_AVAILABLE during a burst, etc.) used to
+                // propagate `?` and kill the acceptor permanently. Log + back
+                // off + retry instead. The outer `spawn` supervisor still
+                // catches anything that escapes `run`.
+                tracing::warn!(
+                    error = %err,
+                    "create_pipe_instance failed; retrying after backoff"
+                );
+                drop(accept_permit);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+        };
         first = false;
 
         // Block until a filter connects. Cancellation here means the
@@ -358,10 +413,81 @@ where
     );
 
     let outcome = jobs.create_job(upload).await?;
+    if !outcome.idempotent {
+        // Mirror to the capture dir off the connection's critical path. Why:
+        // the accept-permit is held until handle_connection returns, so
+        // awaiting the copy here would keep the permit (and thus a listening
+        // pipe instance) busy for the whole copy — throttling intake, and in
+        // the worst case stalling on a slow or networked pdf_dir. The job is
+        // already created and queued; mirroring is best-effort archiving, so
+        // detach it and let the connection complete immediately.
+        let config = config.clone();
+        let job = outcome.job.clone();
+        tokio::spawn(async move {
+            mirror_pdf_to_capture_dir(&config, &job).await;
+        });
+    }
     Ok(ConnectionOutcome::Job {
         job: outcome.job,
         idempotent: outcome.idempotent,
     })
+}
+
+async fn mirror_pdf_to_capture_dir(config: &Config, job: &Job) {
+    // `Config::load` -> `normalize_paths` already trims `pdf_dir` and drops it
+    // to `None` when empty (see `clean_optional_path`), so the value is either
+    // absent or an already-clean path. No need to re-trim/re-filter here.
+    let Some(dir) = config.capture.pdf_dir.as_deref() else {
+        return;
+    };
+
+    let src = Path::new(&job.file_path);
+    let Some(filename) = daemon_capture_filename(job, src) else {
+        return;
+    };
+    let dst = PathBuf::from(dir).join(filename);
+    if src == dst {
+        return;
+    }
+    if let Some(parent) = dst.parent()
+        && let Err(err) = tokio::fs::create_dir_all(parent).await
+    {
+        tracing::warn!(
+            job_id = %job.id,
+            dir = %parent.display(),
+            error = %err,
+            "daemon capture pdf_dir create failed; skipping flat PDF copy"
+        );
+        return;
+    }
+
+    match tokio::fs::copy(src, &dst).await {
+        Ok(bytes) => tracing::info!(
+            job_id = %job.id,
+            source = %src.display(),
+            dest = %dst.display(),
+            bytes,
+            "daemon capture PDF copy written"
+        ),
+        Err(err) => tracing::warn!(
+            job_id = %job.id,
+            source = %src.display(),
+            dest = %dst.display(),
+            error = %err,
+            "daemon capture PDF copy failed"
+        ),
+    }
+}
+
+fn daemon_capture_filename(job: &Job, src: &Path) -> Option<String> {
+    let raw = job
+        .name
+        .as_deref()
+        .or(job.original_filename.as_deref())
+        .or_else(|| src.file_name().and_then(|s| s.to_str()))
+        .unwrap_or(&job.id);
+    let stem = sanitize_capture_pdf_stem(raw).unwrap_or_else(|| fallback_capture_pdf_stem(&job.id));
+    Some(format!("{stem}.pdf"))
 }
 
 async fn with_idle_timeout<F, T, E>(timeout_dur: Duration, fut: F) -> Result<T, AcceptorError>
@@ -374,6 +500,111 @@ where
         Ok(Err(err)) => Err(err.into()),
         Err(_) => Err(AcceptorError::IdleTimeout),
     }
+}
+
+fn sanitize_capture_pdf_stem(name: &str) -> Option<String> {
+    let leaf = name.trim().rsplit('\\').next().unwrap_or(name).trim();
+    let title = strip_pdf_suffix(leaf);
+    let (source_name, from_window_title) = strip_window_app_suffix(title);
+    let source_stem = strip_source_extension(source_name, from_window_title);
+    let mut out = String::with_capacity(source_stem.len());
+    for ch in source_stem.chars() {
+        match ch {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => out.push('_'),
+            c if c.is_control() => out.push('_'),
+            c => out.push(c),
+        }
+    }
+    let trimmed = out.trim().trim_end_matches(|c| c == '.' || c == ' ');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn strip_pdf_suffix(name: &str) -> &str {
+    let trimmed = name.trim();
+    if trimmed.to_ascii_lowercase().ends_with(".pdf") {
+        trimmed[..trimmed.len() - 4].trim()
+    } else {
+        trimmed
+    }
+}
+
+fn strip_window_app_suffix(title: &str) -> (&str, bool) {
+    if let Some((left, _app)) = title.rsplit_once(" - ") {
+        let left = left.trim();
+        if looks_like_filename(left) {
+            return (left, true);
+        }
+    }
+    (title, false)
+}
+
+fn strip_source_extension(name: &str, aggressive: bool) -> &str {
+    let trimmed = name.trim();
+    let Some((base, ext)) = trimmed.rsplit_once('.') else {
+        return trimmed;
+    };
+    let base = base.trim_end();
+    if base.is_empty() {
+        return trimmed;
+    }
+    if is_known_source_extension(ext) || (aggressive && is_likely_extension(ext)) {
+        base
+    } else {
+        trimmed
+    }
+}
+
+fn looks_like_filename(value: &str) -> bool {
+    let Some((base, ext)) = value.rsplit_once('.') else {
+        return false;
+    };
+    !base.trim().is_empty() && is_likely_extension(ext)
+}
+
+fn is_likely_extension(ext: &str) -> bool {
+    let ext = ext.trim();
+    !ext.is_empty()
+        && ext.len() <= 10
+        && ext
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn is_known_source_extension(ext: &str) -> bool {
+    matches!(
+        ext.trim().to_ascii_lowercase().as_str(),
+        "txt"
+            | "log"
+            | "csv"
+            | "rtf"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "pdf"
+            | "xps"
+            | "oxps"
+            | "html"
+            | "htm"
+            | "xml"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "bmp"
+            | "tif"
+            | "tiff"
+    )
+}
+
+fn fallback_capture_pdf_stem(job_id: &str) -> String {
+    let id8 = job_id.split('-').next().unwrap_or(job_id);
+    format!("printdog-{id8}")
 }
 
 fn sanitize_pdf_filename(job_uuid: &str, job_name: &str) -> String {
@@ -475,6 +706,30 @@ mod tests {
     }
 
     #[test]
+    fn capture_filename_preserves_readable_document_name() {
+        assert_eq!(
+            sanitize_capture_pdf_stem("1111.txt - 记事本.pdf").as_deref(),
+            Some("1111")
+        );
+        assert_eq!(
+            sanitize_capture_pdf_stem("1111.txt - 记事本").as_deref(),
+            Some("1111")
+        );
+        assert_eq!(
+            sanitize_capture_pdf_stem("report.docx - Word").as_deref(),
+            Some("report")
+        );
+        assert_eq!(
+            sanitize_capture_pdf_stem("1111.txt").as_deref(),
+            Some("1111")
+        );
+        assert_eq!(
+            sanitize_capture_pdf_stem("Invoice / 042: 中文").as_deref(),
+            Some("Invoice _ 042_ 中文")
+        );
+    }
+
+    #[test]
     fn extract_reason_falls_back_to_unspecified() {
         assert_eq!(extract_abort_reason("not json"), "unspecified");
         assert_eq!(extract_abort_reason("{}"), "unspecified");
@@ -569,6 +824,67 @@ mod tests {
             }
             other => panic!("expected Job outcome, got {other:?}"),
         }
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn handle_connection_mirrors_pdf_to_capture_dir() {
+        let root = test_root("capture-mirror");
+        let storage_root = root.join("files");
+        let capture_root = root.join("flat-capture");
+        let db_path = root.join("printdog.db");
+        tokio::fs::create_dir_all(&storage_root).await.unwrap();
+        crate::storage::ensure_layout(&storage_root).await.unwrap();
+
+        let mut config = Config::default();
+        config.database.path = db_path.to_string_lossy().to_string();
+        config.storage.path = storage_root.to_string_lossy().to_string();
+        config.capture.pdf_dir = Some(capture_root.to_string_lossy().to_string());
+        config.ipp.target_printer = "default".to_string();
+        let config = Arc::new(config);
+
+        let db = Db::open(&db_path).unwrap();
+        db.seed_printers(&config.printers).unwrap();
+        let jobs = JobService::new(db, config.clone());
+
+        let ticket_json = format!(
+            r#"{{"version":1,"job_uuid":"{}","document_name":"1111.txt - 记事本"}}"#,
+            Uuid::new_v4()
+        );
+        let pdf = b"%PDF-1.7\n... mirrored body ...\n%%EOF";
+        let frame_bytes = encode_frame(&ticket_json, pdf, FrameFlags::empty());
+
+        let (mut writer, reader) = tokio::io::duplex(8 * 1024);
+        let outcome = tokio::spawn(handle_connection(
+            Uuid::new_v4(),
+            reader,
+            config.clone(),
+            jobs,
+            Arc::new(Semaphore::new(4)),
+            Arc::new(FrameLimits {
+                max_ticket_bytes: 4 * 1024,
+                max_pdf_bytes: 64 * 1024,
+            }),
+            Duration::from_secs(5),
+        ));
+
+        writer.write_all(&frame_bytes).await.unwrap();
+        writer.shutdown().await.unwrap();
+        let job = match outcome.await.unwrap().expect("handle_connection ok") {
+            ConnectionOutcome::Job { job, .. } => job,
+            _ => panic!("expected job outcome"),
+        };
+
+        // In production the mirror runs in a detached task spawned off the
+        // connection's critical path, so handle_connection returns before the
+        // copy lands. Invoke it directly here for a deterministic assertion.
+        mirror_pdf_to_capture_dir(&config, &job).await;
+
+        let mirrored = tokio::fs::read(capture_root.join("1111.pdf"))
+            .await
+            .unwrap();
+        assert_eq!(mirrored, pdf);
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }

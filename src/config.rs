@@ -30,6 +30,8 @@ pub struct Config {
     #[serde(default)]
     pub local_file: LocalFileConfig,
     #[serde(default)]
+    pub capture: CaptureConfig,
+    #[serde(default)]
     pub client: ClientConfig,
     #[serde(default)]
     pub limits: LimitsConfig,
@@ -270,10 +272,18 @@ impl Config {
         if self.storage.path.is_empty() {
             self.storage.path = "data/files".to_string();
         }
+        self.capture.pdf_dir = clean_optional_path(self.capture.pdf_dir.take());
+        self.capture.log_dir = clean_optional_path(self.capture.log_dir.take());
         if self.client.api_url.is_empty() {
             self.client.api_url = format!("http://{}:{}", self.server.host, self.server.port);
         }
     }
+}
+
+fn clean_optional_path(value: Option<String>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 impl Default for Config {
@@ -290,6 +300,7 @@ impl Default for Config {
             security: SecurityConfig::default(),
             maintenance: MaintenanceConfig::default(),
             local_file: LocalFileConfig::default(),
+            capture: CaptureConfig::default(),
             client: ClientConfig::default(),
             limits: LimitsConfig::default(),
             pipe: PipeConfig::default(),
@@ -523,6 +534,24 @@ pub struct LocalFileConfig {
     pub enabled: bool,
     #[serde(default)]
     pub allowed_roots: Vec<String>,
+}
+
+/// `[capture]` is a config section shared with the print filter (both read the
+/// same `config.toml`). The daemon only consumes `pdf_dir` (to mirror each
+/// rendered PDF to a flat, operator-facing directory). `log_dir`,
+/// `retention_days`, and `log_level` are parsed here purely so the shared file
+/// round-trips without warnings — they configure the filter process, not the
+/// daemon, which is why nothing in this crate reads them.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CaptureConfig {
+    #[serde(default)]
+    pub pdf_dir: Option<String>,
+    #[serde(default)]
+    pub log_dir: Option<String>,
+    #[serde(default)]
+    pub retention_days: Option<u32>,
+    #[serde(default)]
+    pub log_level: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
