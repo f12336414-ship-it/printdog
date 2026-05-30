@@ -1137,6 +1137,7 @@ if ($DaemonStaged) {
     Write-Host "Daemon:    $InstallDir\printdog.exe  (Windows service '$ServiceName', autostart)"
     Write-Host "Config:    $InstallDir\printdog.toml  (add a [capture] section to capture PDF/logs)"
     Write-Host "Health:    http://127.0.0.1:631/health"
+    Write-Host "Admin:     http://127.0.0.1:631/admin/"
     Write-Host ""
     Write-Host "Next:"
     Write-Host "  1. Reboot once to verify auto-start: shutdown /r /t 0"

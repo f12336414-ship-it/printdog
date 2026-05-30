@@ -42,12 +42,21 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn resolve_path(path: Option<&Path>) -> Result<PathBuf> {
+        let path = path.unwrap_or_else(|| Path::new("printdog.toml"));
+        if path.is_absolute() {
+            return Ok(path.to_path_buf());
+        }
+        Ok(env::current_dir()
+            .context("failed to resolve current directory")?
+            .join(path))
+    }
+
     pub fn load(path: Option<&Path>) -> Result<Self> {
-        let default_path = Path::new("printdog.toml");
-        let config_path = path.unwrap_or(default_path);
+        let config_path = Self::resolve_path(path)?;
 
         let mut config = if config_path.exists() {
-            let raw = fs::read_to_string(config_path)
+            let raw = fs::read_to_string(&config_path)
                 .with_context(|| format!("failed to read {}", config_path.display()))?;
             toml::from_str::<Config>(&raw)
                 .with_context(|| format!("failed to parse {}", config_path.display()))?

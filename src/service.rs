@@ -182,8 +182,10 @@ fn run_server(
     status_handle: ServiceStatusHandle,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let config =
-        crate::config::Config::load(config_path).context("failed to load the printdog config")?;
+    let resolved_config_path = crate::config::Config::resolve_path(config_path)
+        .context("failed to resolve the printdog config path")?;
+    let config = crate::config::Config::load(Some(&resolved_config_path))
+        .context("failed to load the printdog config")?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -205,7 +207,12 @@ fn run_server(
         tracing::info!("printdog service is running");
     };
 
-    runtime.block_on(crate::serve(config, shutdown, on_ready))
+    runtime.block_on(crate::serve(
+        config,
+        resolved_config_path,
+        shutdown,
+        on_ready,
+    ))
 }
 
 /// Recover the `--config` value from the process command line. The service is

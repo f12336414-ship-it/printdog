@@ -467,6 +467,9 @@ SHA256；安装脚本会先校验它，避免误用旧的 PrintDog.cat。
   在任意应用的打印对话框里选 “PrintDog V4”。
   如果使用 INSTALL-PDFCreator01.cmd，则在应用里选 “PDFCreator01”。
 
+  本机管理页：
+    http://127.0.0.1:631/admin/
+
   业务输出路径由 C:\printdog\printdog.toml 的 [capture].pdf_dir 决定：
     [capture]
     pdf_dir = "D:/JHCAServices/JHEmrPadOperaTool/PrintPdfTempFiles"
@@ -484,6 +487,7 @@ SHA256；安装脚本会先校验它，避免误用旧的 PrintDog.cat。
   应用，再重跑 UNINSTALL.cmd 或 INSTALL.cmd。
 
 【自检 / 排错】
+  管理: http://127.0.0.1:631/admin/
   自检: C:\printdog\printdog.exe --config C:\printdog\printdog.toml driver doctor
   排错: 见 docs\V4_TROUBLESHOOTING.md
   详细测试步骤: 见 docs\V4_DOGFOOD_TEST.md

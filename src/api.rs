@@ -16,6 +16,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -27,6 +28,7 @@ use tower_http::trace::TraceLayer;
 pub struct AppState {
     pub db: Db,
     pub config: Arc<Config>,
+    pub config_path: Arc<PathBuf>,
     pub jobs: JobService,
     pub ipp: IppRuntime,
     pub queue_signal: QueueSignal,
@@ -48,6 +50,7 @@ pub fn router(state: AppState) -> Router {
             "/ipp/printdog",
             get(crate::ipp::probe).post(crate::ipp::handle),
         )
+        .merge(crate::admin::router())
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(TraceLayer::new_for_http())
         .with_state(state)

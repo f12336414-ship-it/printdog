@@ -1286,6 +1286,7 @@ try {
     Write-Host "Config:     $configPath"
     Write-Host "Logs:       $(Join-Path $InstallDir "logs")\printdog.log.<date>"
     Write-Host "Health:     http://127.0.0.1:$Port/health"
+    Write-Host "Admin:      http://127.0.0.1:$Port/admin/"
     Write-Host "Printer:    $PrinterName"
     Write-Host ""
     Write-Host "Run a print test:"

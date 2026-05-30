@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PrintDog Admin</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f5f7f8;
+      --panel: #ffffff;
+      --line: #d7dde1;
+      --text: #1e2930;
+      --muted: #667781;
+      --accent: #176b5b;
+      --accent-strong: #0f594b;
+      --danger: #b42318;
+      --warn: #a15c05;
+      --code: #111827;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Segoe UI", "Microsoft YaHei", Arial, sans-serif;
+      font-size: 14px;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 14px 22px;
+      border-bottom: 1px solid var(--line);
+      background: #ffffff;
+      position: sticky;
+      top: 0;
+      z-index: 2;
+    }
+    h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 650;
+      letter-spacing: 0;
+    }
+    main {
+      display: grid;
+      grid-template-columns: minmax(340px, 420px) minmax(0, 1fr);
+      min-height: calc(100vh - 58px);
+    }
+    section {
+      padding: 18px 22px;
+      border-right: 1px solid var(--line);
+    }
+    section:last-child { border-right: 0; }
+    .stack { display: grid; gap: 14px; }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 14px;
+    }
+    .panel h2 {
+      margin: 0 0 12px;
+      font-size: 15px;
+      font-weight: 650;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    label {
+      display: grid;
+      gap: 5px;
+      color: var(--muted);
+      font-size: 12px;
+      min-width: 0;
+    }
+    input, select, textarea, button {
+      font: inherit;
+      letter-spacing: 0;
+    }
+    input, select, textarea {
+      width: 100%;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 8px 9px;
+      background: #fff;
+      color: var(--text);
+      min-width: 0;
+    }
+    textarea {
+      min-height: 460px;
+      resize: vertical;
+      font-family: Consolas, "Cascadia Mono", monospace;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+    button {
+      border: 1px solid var(--accent);
+      border-radius: 6px;
+      background: var(--accent);
+      color: #fff;
+      padding: 8px 12px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    button.secondary {
+      background: #fff;
+      color: var(--accent-strong);
+    }
+    button:disabled {
+      opacity: .55;
+      cursor: not-allowed;
+    }
+    .actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .meta {
+      color: var(--muted);
+      font-size: 12px;
+      word-break: break-all;
+    }
+    .status {
+      min-height: 20px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .status.ok { color: var(--accent-strong); }
+    .status.warn { color: var(--warn); }
+    .status.err { color: var(--danger); }
+    .logbar {
+      display: grid;
+      grid-template-columns: 150px 100px minmax(120px, 1fr) auto;
+      gap: 10px;
+      align-items: end;
+      margin-bottom: 12px;
+    }
+    pre {
+      margin: 0;
+      min-height: 520px;
+      max-height: calc(100vh - 195px);
+      overflow: auto;
+      background: var(--code);
+      color: #e5eef5;
+      border-radius: 8px;
+      padding: 12px;
+      font-family: Consolas, "Cascadia Mono", monospace;
+      font-size: 12px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .hidden { display: none; }
+    @media (max-width: 900px) {
+      header { align-items: flex-start; flex-direction: column; }
+      main { grid-template-columns: 1fr; }
+      section { border-right: 0; border-bottom: 1px solid var(--line); }
+      .logbar { grid-template-columns: 1fr 1fr; }
+      .logbar button { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>PrintDog Admin</h1>
+    <div class="actions">
+      <input id="token" type="password" placeholder="API Token">
+      <button id="reload" class="secondary" type="button">刷新</button>
+    </div>
+  </header>
+  <main>
+    <section class="stack">
+      <div class="panel">
+        <h2>运行状态</h2>
+        <div id="status" class="status">加载中...</div>
+        <div id="configPath" class="meta"></div>
+      </div>
+
+      <div class="panel">
+        <h2>常用配置</h2>
+        <div class="stack">
+          <label>PDF 输出目录
+            <input id="pdfDir" placeholder="D:/PrintDogOut">
+          </label>
+          <label>日志目录
+            <input id="logDir" placeholder="D:/PrintDogLogs">
+          </label>
+          <div class="grid">
+            <label>诊断保留天数
+              <input id="retentionDays" type="number" min="0" max="365" step="1">
+            </label>
+            <label>日志级别
+              <select id="logLevel">
+                <option value="">默认</option>
+                <option value="error">error</option>
+                <option value="warn">warn</option>
+                <option value="info">info</option>
+                <option value="debug">debug</option>
+                <option value="trace">trace</option>
+              </select>
+            </label>
+          </div>
+          <div class="actions">
+            <button id="saveCapture" type="button">保存常用配置</button>
+          </div>
+          <div id="saveHint" class="status"></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>高级 TOML</h2>
+        <textarea id="toml" spellcheck="false"></textarea>
+        <div class="actions" style="margin-top:10px">
+          <button id="saveToml" type="button">保存 TOML</button>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <div class="logbar">
+        <label>日志来源
+          <select id="logSource">
+            <option value="daemon">daemon</option>
+            <option value="filter">filter</option>
+            <option value="diagnostics">diagnostics</option>
+          </select>
+        </label>
+        <label>行数
+          <input id="logLines" type="number" min="1" max="2000" step="50" value="200">
+        </label>
+        <label>关键字
+          <input id="logQuery" placeholder="job id / error / perf">
+        </label>
+        <button id="loadLogs" type="button">查询日志</button>
+      </div>
+      <div id="logMeta" class="meta" style="margin-bottom:8px"></div>
+      <pre id="logs">等待查询...</pre>
+    </section>
+  </main>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const state = { config: null };
+
+    function authHeaders(extra = {}) {
+      const token = $("token").value.trim();
+      const headers = { ...extra };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      return headers;
+    }
+
+    async function api(path, options = {}) {
+      const headers = authHeaders(options.headers || {});
+      const response = await fetch(path, { ...options, headers });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(body?.error?.message || `${response.status} ${response.statusText}`);
+      }
+      return body;
+    }
+
+    function setStatus(id, text, kind = "") {
+      const el = $(id);
+      el.textContent = text;
+      el.className = `status ${kind}`;
+    }
+
+    function fillConfig(doc) {
+      state.config = doc;
+      $("toml").value = doc.toml || "";
+      $("configPath").textContent = doc.path ? `配置文件: ${doc.path}` : "";
+      const capture = doc.parsed?.capture || {};
+      $("pdfDir").value = capture.pdf_dir || "";
+      $("logDir").value = capture.log_dir || "";
+      $("retentionDays").value = capture.retention_days ?? "";
+      $("logLevel").value = capture.log_level || "";
+    }
+
+    async function refreshAll(options = {}) {
+      setStatus("status", "加载中...");
+      try {
+        const status = await api("/admin/api/status");
+        setStatus("status", `v${status.version}  ${status.server_host}:${status.server_port}`, "ok");
+        const doc = await api("/admin/api/config");
+        fillConfig(doc);
+        if (!options.preserveSaveHint) {
+          setStatus("saveHint", doc.exists ? "配置已加载" : "配置文件不存在，当前显示默认模板", doc.exists ? "ok" : "warn");
+        }
+      } catch (err) {
+        setStatus("status", err.message, "err");
+      }
+    }
+
+    async function saveCapture() {
+      setStatus("saveHint", "保存中...");
+      const retentionRaw = $("retentionDays").value.trim();
+      try {
+        const result = await api("/admin/api/config/capture", {
+          method: "PUT",
+          headers: { "content-type": "application/json", "x-printdog-admin": "1" },
+          body: JSON.stringify({
+            pdf_dir: $("pdfDir").value,
+            log_dir: $("logDir").value,
+            retention_days: retentionRaw === "" ? null : Number(retentionRaw),
+            log_level: $("logLevel").value
+          })
+        });
+        await refreshAll({ preserveSaveHint: true });
+        setStatus("saveHint", result.restart_message, "warn");
+      } catch (err) {
+        setStatus("saveHint", err.message, "err");
+      }
+    }
+
+    async function saveToml() {
+      setStatus("saveHint", "保存中...");
+      try {
+        const result = await api("/admin/api/config", {
+          method: "PUT",
+          headers: { "content-type": "application/json", "x-printdog-admin": "1" },
+          body: JSON.stringify({ toml: $("toml").value })
+        });
+        await refreshAll({ preserveSaveHint: true });
+        setStatus("saveHint", result.restart_message, "warn");
+      } catch (err) {
+        setStatus("saveHint", err.message, "err");
+      }
+    }
+
+    async function loadLogs() {
+      $("logs").textContent = "查询中...";
+      $("logMeta").textContent = "";
+      const params = new URLSearchParams({
+        source: $("logSource").value,
+        lines: $("logLines").value || "200"
+      });
+      const q = $("logQuery").value.trim();
+      if (q) params.set("q", q);
+      try {
+        const result = await api(`/admin/api/logs?${params}`);
+        $("logMeta").textContent = `${result.source}: ${result.directory}  (${result.lines.length} lines, ${result.files.length} files)`;
+        $("logs").textContent = result.lines.map((line) => `[${line.file}] ${line.text}`).join("\n") || "没有匹配日志";
+      } catch (err) {
+        $("logs").textContent = err.message;
+      }
+    }
+
+    $("reload").addEventListener("click", refreshAll);
+    $("saveCapture").addEventListener("click", saveCapture);
+    $("saveToml").addEventListener("click", saveToml);
+    $("loadLogs").addEventListener("click", loadLogs);
+    $("logQuery").addEventListener("keydown", (event) => {
+      if (event.key === "Enter") loadLogs();
+    });
+
+    refreshAll();
+  </script>
+</body>
+</html>

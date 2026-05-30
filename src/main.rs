@@ -1,3 +1,4 @@
+mod admin;
 mod api;
 mod cli;
 mod config;
@@ -25,6 +26,7 @@ use db::Db;
 use futures_util::FutureExt;
 use services::JobService;
 use std::future::{Future, IntoFuture};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -49,7 +51,8 @@ fn main() -> Result<()> {
 
 fn run(cli: Cli) -> Result<()> {
     let config_path = cli.config.clone();
-    let mut config = Config::load(config_path.as_deref())?;
+    let resolved_config_path = Config::resolve_path(config_path.as_deref())?;
+    let mut config = Config::load(Some(&resolved_config_path))?;
     if let Some(api_url) = cli.api_url {
         config.client.api_url = api_url;
     }
@@ -62,7 +65,7 @@ fn run(cli: Cli) -> Result<()> {
         .build()?;
     runtime.block_on(async move {
         match cli.command.unwrap_or(Commands::Serve) {
-            Commands::Serve => serve(config, shutdown_signal(), || {}).await,
+            Commands::Serve => serve(config, resolved_config_path, shutdown_signal(), || {}).await,
             command => cli::run_client(&config, config_path.as_deref(), command).await,
         }
     })
@@ -71,7 +74,12 @@ fn run(cli: Cli) -> Result<()> {
 /// Run the print server until `shutdown` resolves. `on_ready` fires once the
 /// listener is bound — the Windows service path uses it to report `Running`
 /// to the SCM.
-pub(crate) async fn serve<S>(config: Config, shutdown: S, on_ready: impl FnOnce()) -> Result<()>
+pub(crate) async fn serve<S>(
+    config: Config,
+    config_path: PathBuf,
+    shutdown: S,
+    on_ready: impl FnOnce(),
+) -> Result<()>
 where
     S: Future<Output = ()> + Send + 'static,
 {
@@ -98,6 +106,7 @@ where
     let state = AppState {
         db: db.clone(),
         config: config.clone(),
+        config_path: Arc::new(config_path),
         jobs,
         ipp: ipp::IppRuntime::new(),
         queue_signal: queue_signal.clone(),
@@ -171,7 +180,7 @@ where
     Ok(())
 }
 
-fn validate_config(config: &Config) -> Result<()> {
+pub(crate) fn validate_config(config: &Config) -> Result<()> {
     if config.database.driver != "redb" {
         return Err(anyhow!("PrintDog supports only database.driver = \"redb\""));
     }
