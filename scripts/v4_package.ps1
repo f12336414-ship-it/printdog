@@ -464,9 +464,18 @@ SHA256；安装脚本会先校验它，避免误用旧的 PrintDog.cat。
   WHQL/EV 正式签名驱动包。
 
 【装完怎么用】
-  在任意应用的打印对话框里选 “PrintDog V4”。它不出纸，把打印内容捕获
-  成 PDF 存到 C:\printdog\files\jobs\<job_id>\ 下。
+  在任意应用的打印对话框里选 “PrintDog V4”。
   如果使用 INSTALL-PDFCreator01.cmd，则在应用里选 “PDFCreator01”。
+
+  业务输出路径由 C:\printdog\printdog.toml 的 [capture].pdf_dir 决定：
+    [capture]
+    pdf_dir = "D:/JHCAServices/JHEmrPadOperaTool/PrintPdfTempFiles"
+
+  配了 pdf_dir 后，daemon 进入 capture-only 模式：PDF 直接平铺写到这个
+  业务目录，文件名来自源文件名（例如 1111.txt -> 1111.pdf），job 只记录
+  hash/目标路径等属性并标记 completed，不再额外保存一份内部 jobs/<id> PDF。
+  如果没有配置 pdf_dir，才会使用 C:\printdog\files\jobs\<job_id>\ 作为
+  daemon 的内部任务存储。
 
 【升级 / 卸载注意】
   不要手动删除 C:\printdog 当作卸载。Windows 打印机队列、驱动对象、
