@@ -450,6 +450,7 @@ SHA256；安装脚本会先校验它，避免误用旧的 PrintDog.cat。
   1. 把整个 printdog-v4-deploy 文件夹拷到目标机任意位置。
   2. 双击 INSTALL.cmd（会弹一次 UAC 确认框，点“是”）。
      如果业务程序固定打印到 PDFCreator01，双击 INSTALL-PDFCreator01.cmd。
+     安装成功后会自动打开本机管理页 http://127.0.0.1:631/admin/。
   3. 如果提示“刚开启了 Windows 测试签名模式，需要重启”：
      重启电脑，然后再双击一次 INSTALL.cmd。脚本是幂等的，会自动跳过
      已完成的步骤并接着做冒烟自测。
@@ -469,6 +470,7 @@ SHA256；安装脚本会先校验它，避免误用旧的 PrintDog.cat。
 
   本机管理页：
     http://127.0.0.1:631/admin/
+  INSTALL.cmd 默认会自动打开它；静默部署可改用 scripts\v4_deploy.ps1 -NoOpenAdmin。
 
   业务输出路径由 C:\printdog\printdog.toml 的 [capture].pdf_dir 决定：
     [capture]

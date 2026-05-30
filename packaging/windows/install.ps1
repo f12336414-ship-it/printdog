@@ -14,6 +14,7 @@ param(
     [switch]$SkipWindowsFeature,
     [switch]$KeepServiceOnPrinterFailure,
     [switch]$SkipStartupCheck,
+    [switch]$NoOpenAdmin,
     [ValidateSet("auto", "ipp-url", "internet-port", "printui-class", "connection-name", "printui-connection")]
     [string]$PrinterInstallMethod = "auto",
     [switch]$NoSelfElevate
@@ -46,6 +47,17 @@ $State = [ordered]@{
     ExeBackup = $null
     ConfigBackup = $null
     CreatedConfig = $false
+}
+
+function Open-AdminPage {
+    if ($NoOpenAdmin) { return }
+    $url = "http://127.0.0.1:$Port/admin/"
+    Write-Host "Opening admin page: $url"
+    try {
+        Start-Process -FilePath $url -ErrorAction Stop | Out-Null
+    } catch {
+        Write-Warning "Could not open admin page automatically: $($_.Exception.Message). Open $url manually."
+    }
 }
 
 function Test-IsAdmin {
@@ -1288,6 +1300,7 @@ try {
     Write-Host "Health:     http://127.0.0.1:$Port/health"
     Write-Host "Admin:      http://127.0.0.1:$Port/admin/"
     Write-Host "Printer:    $PrinterName"
+    Open-AdminPage
     Write-Host ""
     Write-Host "Run a print test:"
     Write-Host "  powershell -ExecutionPolicy Bypass -File `"$PackageRoot\print-test.ps1`" -PrinterName `"$PrinterName`" -InstallDir `"$InstallDir`""

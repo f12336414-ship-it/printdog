@@ -59,6 +59,9 @@ must also include driver\PrintDog-signing-manifest.json; the installer
 verifies it before copying the catalog so a stale PrintDog.cat cannot be
 reused with newer INF/DLL files. Lets a clean machine without the Windows
 WDK install the driver.
+
+.PARAMETER NoOpenAdmin
+Do not open the local admin web page after a successful daemon install.
 #>
 param(
     [string]$Configuration = "release",
@@ -70,7 +73,8 @@ param(
     [switch]$SkipTestSigning,
     [switch]$SkipDaemonAutoStart,
     [switch]$ForceConfig,
-    [switch]$PreSigned
+    [switch]$PreSigned,
+    [switch]$NoOpenAdmin
 )
 
 $ErrorActionPreference = "Stop"
@@ -118,6 +122,17 @@ function Find-Tool([string]$name) {
         if ($hit) { return $hit.FullName }
     }
     throw "Required tool not found: $name. Install Windows SDK / WDK and ensure signtool / inf2cat are on PATH."
+}
+
+function Open-AdminPage {
+    if ($NoOpenAdmin -or $SkipDaemonAutoStart) { return }
+    $url = "http://127.0.0.1:631/admin/"
+    Write-Host "==> Opening admin page: $url"
+    try {
+        Start-Process -FilePath $url -ErrorAction Stop | Out-Null
+    } catch {
+        Write-Warning "Could not open admin page automatically: $($_.Exception.Message). Open $url manually."
+    }
 }
 
 function Update-DriverVer([string]$InfPath) {
@@ -1144,6 +1159,7 @@ if ($DaemonStaged) {
     Write-Host "  2. After login, Invoke-RestMethod http://127.0.0.1:631/health"
     Write-Host "  3. Print to '$PrinterName' from Notepad"
     Write-Host "  4. $InstallDir\printdog.exe driver doctor --printer-name `"$PrinterName`"    # 10 checks"
+    Open-AdminPage
 } else {
     Write-Host "Daemon:    NOT staged (-SkipDaemonAutoStart)"
     Write-Host ""

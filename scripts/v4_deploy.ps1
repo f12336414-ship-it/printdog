@@ -34,6 +34,9 @@ printdog v4 — 一键部署测试应用（自动 UAC 提权 + 安装 + 冒烟�
 内部参数：标记本进程是 UAC 提权后新开的副本，结束时暂停窗口让你看清结果。
 正常使用不要手动传这个参数。
 
+.PARAMETER NoOpenAdmin
+安装成功后不自动打开本机管理页。用于静默部署或自动化测试。
+
 .EXAMPLE
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v4_deploy.ps1
 #>
@@ -42,6 +45,7 @@ param(
     [switch]$ForceConfig,
     [string]$PrinterName = "PrintDog V4",
     [string]$PortName = "PRINTDOGV4PORT",
+    [switch]$NoOpenAdmin,
     [switch]$Relaunched
 )
 
@@ -79,6 +83,7 @@ if (-not (Test-Admin)) {
     )
     if ($SkipSmokeTest) { $argList += "-SkipSmokeTest" }
     if ($ForceConfig) { $argList += "-ForceConfig" }
+    if ($NoOpenAdmin) { $argList += "-NoOpenAdmin" }
     $argList += "-PrinterName"
     $argList += $PrinterName
     $argList += "-PortName"
@@ -100,6 +105,17 @@ function Stop-Here([int]$code) {
         Read-Host "按回车键关闭此窗口"
     }
     exit $code
+}
+
+function Open-AdminPage {
+    if ($NoOpenAdmin) { return }
+    $url = "http://127.0.0.1:631/admin/"
+    Write-Host "==> 打开本机管理页: $url" -ForegroundColor Cyan
+    try {
+        Start-Process -FilePath $url -ErrorAction Stop | Out-Null
+    } catch {
+        Write-Warning "无法自动打开管理页：$($_.Exception.Message)。请手动打开 $url"
+    }
 }
 
 # -----------------------------------------------------------------------
@@ -142,6 +158,7 @@ $installArgs = @(
     "-PortName", $PortName
 )
 if ($ForceConfig) { $installArgs += "-ForceConfig" }
+$installArgs += "-NoOpenAdmin"
 & powershell.exe @installArgs
 $installExit = $LASTEXITCODE
 if ($installExit -ne 0) {
@@ -150,6 +167,7 @@ if ($installExit -ne 0) {
     Stop-Here 1
 }
 Write-Host "[OK] 安装步骤完成。" -ForegroundColor Green
+Open-AdminPage
 
 # 2) 测试签名刚开启 → 必须重启后才能继续。
 $tsAfter = Get-TestSigningEnabled
