@@ -5,7 +5,7 @@ printdog is a lightweight print server focused on stable async job handling.
 V1 targets a single-node deployment:
 
 - Rust server
-- SQLite metadata and durable queue
+- redb metadata and durable queue
 - Local file storage
 - REST API
 - CLI

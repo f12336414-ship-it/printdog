@@ -5,15 +5,15 @@ port = 8642
 body_limit_bytes = 536870912
 
 [database]
-driver = "sqlite"
-path = "data/printdog.db"
+driver = "redb"
+path = "data/printdog.redb"
 
 [storage]
 driver = "local"
 path = "data/files"
 
 [queue]
-driver = "sqlite"
+driver = "redb"
 
 [worker]
 enabled = true

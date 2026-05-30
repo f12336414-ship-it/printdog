@@ -41,7 +41,7 @@ C:\printdog\printdog.exe driver doctor
       → 连 \\.\pipe\printdog\spool\v1（NamedPipe，wire v1 帧）
         → daemon (printdog.exe, SYSTEM, BootTrigger task)
           → 落盘 C:\printdog\data\files\jobs\<id>\
-            → SQLite jobs 表 → worker 处理 → completed
+            → redb jobs 记录 → worker 处理 → completed
 ```
 
 任何一节断了都体现成应用打印"转圈"或"已发送但 PrintDog 里没 job"。

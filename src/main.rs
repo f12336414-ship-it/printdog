@@ -172,11 +172,11 @@ where
 }
 
 fn validate_config(config: &Config) -> Result<()> {
-    if config.database.driver != "sqlite" {
-        return Err(anyhow!("V1 supports only database.driver = \"sqlite\""));
+    if config.database.driver != "redb" {
+        return Err(anyhow!("PrintDog supports only database.driver = \"redb\""));
     }
-    if config.queue.driver != "sqlite" {
-        return Err(anyhow!("V1 supports only queue.driver = \"sqlite\""));
+    if config.queue.driver != "redb" {
+        return Err(anyhow!("PrintDog supports only queue.driver = \"redb\""));
     }
     if config.storage.driver != "local" {
         return Err(anyhow!("V1 supports only storage.driver = \"local\""));

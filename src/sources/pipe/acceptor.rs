@@ -960,7 +960,7 @@ mod tests {
     ) -> (PathBuf, Arc<Config>, JobService) {
         let root = test_root(label);
         let storage_root = root.join("files");
-        let db_path = root.join("printdog.db");
+        let db_path = root.join("printdog.redb");
         tokio::fs::create_dir_all(&storage_root).await.unwrap();
         crate::storage::ensure_layout(&storage_root).await.unwrap();
 
@@ -1040,7 +1040,7 @@ mod tests {
         let root = test_root("capture-flat");
         let storage_root = root.join("files");
         let capture_root = root.join("flat-capture");
-        let db_path = root.join("printdog.db");
+        let db_path = root.join("printdog.redb");
         tokio::fs::create_dir_all(&storage_root).await.unwrap();
         crate::storage::ensure_layout(&storage_root).await.unwrap();
 
@@ -1109,7 +1109,7 @@ mod tests {
         let root = test_root("capture-overwrite");
         let storage_root = root.join("files");
         let capture_root = root.join("flat-capture");
-        let db_path = root.join("printdog.db");
+        let db_path = root.join("printdog.redb");
         tokio::fs::create_dir_all(&capture_root).await.unwrap();
         crate::storage::ensure_layout(&storage_root).await.unwrap();
 
@@ -1176,7 +1176,7 @@ mod tests {
         let root = test_root("capture-truncate");
         let storage_root = root.join("files");
         let capture_root = root.join("flat-capture");
-        let db_path = root.join("printdog.db");
+        let db_path = root.join("printdog.redb");
         tokio::fs::create_dir_all(&capture_root).await.unwrap();
         crate::storage::ensure_layout(&storage_root).await.unwrap();
 
@@ -1245,7 +1245,7 @@ mod tests {
         let root = test_root("capture-not-pdf");
         let storage_root = root.join("files");
         let capture_root = root.join("flat-capture");
-        let db_path = root.join("printdog.db");
+        let db_path = root.join("printdog.redb");
         tokio::fs::create_dir_all(&capture_root).await.unwrap();
         crate::storage::ensure_layout(&storage_root).await.unwrap();
 
@@ -1521,7 +1521,7 @@ mod tests {
     /// Real-Named-Pipe round trip: spawns the acceptor with a unique pipe
     /// name, opens the pipe as a client (matching what
     /// `printdog-filter`'s `PipeClient::connect` does), writes a wire-v1
-    /// frame, and verifies a job lands in the SQLite DB.
+    /// frame, and verifies a job lands in the redb database.
     ///
     /// This covers things `tokio::io::duplex` cannot:
     /// - `ServerOptions::first_pipe_instance(true)` semantics

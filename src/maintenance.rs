@@ -12,7 +12,7 @@ use tokio::time::sleep;
 pub fn spawn(db: Db, config: Arc<Config>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            // Catch panics so the maintenance loop survives a poisoned SQLite
+            // Catch panics so the maintenance loop survives a poisoned database
             // mutex or other unexpected unwind. Without this, a single panic
             // in cleanup_once silently ends the task and periodic cleanup
             // stops running — the same failure mode we fixed in the pipe

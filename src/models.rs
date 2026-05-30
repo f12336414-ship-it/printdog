@@ -208,10 +208,6 @@ pub fn now() -> DateTime<Utc> {
     Utc::now()
 }
 
-pub fn parse_time(value: &str) -> Result<DateTime<Utc>> {
-    Ok(DateTime::parse_from_rfc3339(value)?.with_timezone(&Utc))
-}
-
 pub fn format_time(value: DateTime<Utc>) -> String {
     value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }

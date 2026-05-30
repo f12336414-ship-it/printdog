@@ -1,21 +1,103 @@
 use crate::config::PrinterConfig;
 use crate::models::{
     CreateCaptureJobRecord, CreateJobRecord, Job, JobEvent, JobStatus, Printer,
-    WebhookDeliveryRecord, WebhookOutboxItem, format_time, now, parse_time,
+    WebhookDeliveryRecord, WebhookOutboxItem, format_time, now,
 };
 use anyhow::{Context, Result, anyhow};
 use chrono::{Duration as ChronoDuration, Utc};
-use rusqlite::types::Type;
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
-use std::str::FromStr;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+const META: TableDefinition<&str, &str> = TableDefinition::new("meta");
+const SEQUENCES: TableDefinition<&str, u64> = TableDefinition::new("sequences");
+const JOBS: TableDefinition<&str, &[u8]> = TableDefinition::new("jobs");
+const JOBS_BY_CREATED: TableDefinition<&str, &str> = TableDefinition::new("jobs_by_created");
+const JOBS_BY_STATUS_CREATED: TableDefinition<&str, &str> =
+    TableDefinition::new("jobs_by_status_created");
+const JOBS_BY_QUEUE: TableDefinition<&str, &str> = TableDefinition::new("jobs_by_queue");
+const JOBS_BY_TERMINAL_UPDATED: TableDefinition<&str, &str> =
+    TableDefinition::new("jobs_by_terminal_updated");
+const IDEMPOTENCY_KEYS: TableDefinition<&str, &str> = TableDefinition::new("idempotency_keys");
+const EVENTS: TableDefinition<u64, &[u8]> = TableDefinition::new("events");
+const EVENTS_BY_JOB: TableDefinition<&str, u64> = TableDefinition::new("events_by_job");
+const PRINTERS: TableDefinition<&str, &[u8]> = TableDefinition::new("printers");
+const WEBHOOK_OUTBOX: TableDefinition<u64, &[u8]> = TableDefinition::new("webhook_outbox");
+const WEBHOOK_DUE: TableDefinition<&str, u64> = TableDefinition::new("webhook_due");
+const WEBHOOK_DELIVERIES: TableDefinition<u64, &[u8]> = TableDefinition::new("webhook_deliveries");
+const WEBHOOK_DELIVERIES_BY_JOB: TableDefinition<&str, u64> =
+    TableDefinition::new("webhook_deliveries_by_job");
+const ATTEMPTS: TableDefinition<u64, &[u8]> = TableDefinition::new("job_attempts");
+const ATTEMPTS_BY_JOB: TableDefinition<&str, u64> = TableDefinition::new("attempts_by_job");
 
 #[derive(Clone)]
 pub struct Db {
-    conn: Arc<Mutex<Connection>>,
+    backend: Arc<dyn DbBackend>,
+}
+
+trait DbBackend: Send + Sync {
+    fn seed_printers(&self, printers: &[PrinterConfig]) -> Result<()>;
+    fn upsert_printer(
+        &self,
+        name: &str,
+        driver: &str,
+        uri: Option<&str>,
+        enabled: bool,
+    ) -> Result<()>;
+    fn require_enabled_printer(&self, name: &str) -> Result<()>;
+    fn create_job(&self, record: CreateJobRecord) -> Result<Job>;
+    fn create_completed_capture_job(&self, record: CreateCaptureJobRecord) -> Result<Job>;
+    fn find_job_by_idempotency_key(&self, key: &str) -> Result<Option<Job>>;
+    fn get_job(&self, id: &str) -> Result<Job>;
+    fn list_jobs(&self, status: Option<JobStatus>, limit: usize) -> Result<Vec<Job>>;
+    fn list_events(&self, job_id: &str) -> Result<Vec<JobEvent>>;
+    fn list_printers(&self) -> Result<Vec<Printer>>;
+    fn terminal_jobs_older_than(
+        &self,
+        cutoff: chrono::DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<Job>>;
+    fn delete_job(&self, job_id: &str) -> Result<()>;
+    fn set_status(
+        &self,
+        job_id: &str,
+        status: JobStatus,
+        message: &str,
+        details_json: Option<&str>,
+        last_error: Option<&str>,
+    ) -> Result<Job>;
+    fn cancel_job(&self, job_id: &str) -> Result<Job>;
+    fn retry_job(&self, job_id: &str) -> Result<Job>;
+    fn recover_stale_jobs(&self, processing_timeout_secs: i64) -> Result<usize>;
+    fn queued_jobs(&self, limit: usize) -> Result<Vec<Job>>;
+    fn claim_job(&self, job_id: &str) -> Result<Option<Job>>;
+    fn complete_job(&self, job_id: &str) -> Result<Job>;
+    fn cancel_current_attempt(&self, job_id: &str) -> Result<()>;
+    fn fail_or_retry_job(&self, job: &Job, error: &str) -> Result<Job>;
+    fn mark_dispatching(&self, job_id: &str) -> Result<Job>;
+    fn mark_printing(&self, job_id: &str) -> Result<Job>;
+    fn record_webhook_delivery(&self, delivery: WebhookDeliveryRecord) -> Result<()>;
+    fn enqueue_webhook_outbox(
+        &self,
+        job_id: &str,
+        event: &str,
+        url: &str,
+        payload_json: &str,
+        max_attempts: i64,
+    ) -> Result<()>;
+    fn due_webhook_outbox(&self, limit: usize) -> Result<Vec<WebhookOutboxItem>>;
+    fn mark_webhook_outbox_delivered(&self, id: i64) -> Result<()>;
+    fn mark_webhook_outbox_retry(
+        &self,
+        id: i64,
+        attempts: i64,
+        next_attempt_at: chrono::DateTime<Utc>,
+        error: &str,
+    ) -> Result<()>;
+    fn mark_webhook_outbox_failed(&self, id: i64, attempts: i64, error: &str) -> Result<()>;
 }
 
 impl Db {
@@ -31,30 +113,404 @@ impl Db {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
+        static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Weak<dyn DbBackend>>>> = OnceLock::new();
+
+        let key = database_registry_key(path)?;
+        let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut registry = registry
+            .lock()
+            .map_err(|err| anyhow!("database registry lock poisoned: {err}"))?;
+        if let Some(backend) = registry.get(&key).and_then(Weak::upgrade) {
+            return Ok(Self { backend });
+        }
+
+        let backend: Arc<dyn DbBackend> = Arc::new(RedbBackend::open(&key)?);
+        registry.insert(key, Arc::downgrade(&backend));
+        Ok(Self { backend })
+    }
+
+    pub fn seed_printers(&self, printers: &[PrinterConfig]) -> Result<()> {
+        self.backend.seed_printers(printers)
+    }
+
+    pub fn upsert_printer(
+        &self,
+        name: &str,
+        driver: &str,
+        uri: Option<&str>,
+        enabled: bool,
+    ) -> Result<()> {
+        self.backend.upsert_printer(name, driver, uri, enabled)
+    }
+
+    pub fn require_enabled_printer(&self, name: &str) -> Result<()> {
+        self.backend.require_enabled_printer(name)
+    }
+
+    pub fn create_job(&self, record: CreateJobRecord) -> Result<Job> {
+        self.backend.create_job(record)
+    }
+
+    pub fn create_completed_capture_job(&self, record: CreateCaptureJobRecord) -> Result<Job> {
+        self.backend.create_completed_capture_job(record)
+    }
+
+    pub fn find_job_by_idempotency_key(&self, key: &str) -> Result<Option<Job>> {
+        self.backend.find_job_by_idempotency_key(key)
+    }
+
+    pub fn get_job(&self, id: &str) -> Result<Job> {
+        self.backend.get_job(id)
+    }
+
+    pub fn list_jobs(&self, status: Option<JobStatus>, limit: usize) -> Result<Vec<Job>> {
+        self.backend.list_jobs(status, limit)
+    }
+
+    pub fn list_events(&self, job_id: &str) -> Result<Vec<JobEvent>> {
+        self.backend.list_events(job_id)
+    }
+
+    pub fn list_printers(&self) -> Result<Vec<Printer>> {
+        self.backend.list_printers()
+    }
+
+    pub fn terminal_jobs_older_than(
+        &self,
+        cutoff: chrono::DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<Job>> {
+        self.backend.terminal_jobs_older_than(cutoff, limit)
+    }
+
+    pub fn delete_job(&self, job_id: &str) -> Result<()> {
+        self.backend.delete_job(job_id)
+    }
+
+    pub fn cancel_job(&self, job_id: &str) -> Result<Job> {
+        self.backend.cancel_job(job_id)
+    }
+
+    pub fn retry_job(&self, job_id: &str) -> Result<Job> {
+        self.backend.retry_job(job_id)
+    }
+
+    pub fn recover_stale_jobs(&self, processing_timeout_secs: i64) -> Result<usize> {
+        self.backend.recover_stale_jobs(processing_timeout_secs)
+    }
+
+    pub fn queued_jobs(&self, limit: usize) -> Result<Vec<Job>> {
+        self.backend.queued_jobs(limit)
+    }
+
+    pub fn claim_job(&self, job_id: &str) -> Result<Option<Job>> {
+        self.backend.claim_job(job_id)
+    }
+
+    pub fn complete_job(&self, job_id: &str) -> Result<Job> {
+        self.backend.complete_job(job_id)
+    }
+
+    pub fn cancel_current_attempt(&self, job_id: &str) -> Result<()> {
+        self.backend.cancel_current_attempt(job_id)
+    }
+
+    pub fn fail_or_retry_job(&self, job: &Job, error: &str) -> Result<Job> {
+        self.backend.fail_or_retry_job(job, error)
+    }
+
+    pub fn mark_dispatching(&self, job_id: &str) -> Result<Job> {
+        self.backend.mark_dispatching(job_id)
+    }
+
+    pub fn mark_printing(&self, job_id: &str) -> Result<Job> {
+        self.backend.mark_printing(job_id)
+    }
+
+    pub fn record_webhook_delivery(&self, delivery: WebhookDeliveryRecord) -> Result<()> {
+        self.backend.record_webhook_delivery(delivery)
+    }
+
+    pub fn enqueue_webhook_outbox(
+        &self,
+        job_id: &str,
+        event: &str,
+        url: &str,
+        payload_json: &str,
+        max_attempts: i64,
+    ) -> Result<()> {
+        self.backend
+            .enqueue_webhook_outbox(job_id, event, url, payload_json, max_attempts)
+    }
+
+    pub fn due_webhook_outbox(&self, limit: usize) -> Result<Vec<WebhookOutboxItem>> {
+        self.backend.due_webhook_outbox(limit)
+    }
+
+    pub fn mark_webhook_outbox_delivered(&self, id: i64) -> Result<()> {
+        self.backend.mark_webhook_outbox_delivered(id)
+    }
+
+    pub fn mark_webhook_outbox_retry(
+        &self,
+        id: i64,
+        attempts: i64,
+        next_attempt_at: chrono::DateTime<Utc>,
+        error: &str,
+    ) -> Result<()> {
+        self.backend
+            .mark_webhook_outbox_retry(id, attempts, next_attempt_at, error)
+    }
+
+    pub fn mark_webhook_outbox_failed(&self, id: i64, attempts: i64, error: &str) -> Result<()> {
+        self.backend.mark_webhook_outbox_failed(id, attempts, error)
+    }
+}
+
+struct RedbBackend {
+    db: Database,
+    write_lock: Mutex<()>,
+}
+
+impl RedbBackend {
+    fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create database dir {}", parent.display()))?;
         }
-
-        let conn = Connection::open(path)
-            .with_context(|| format!("failed to open database {}", path.display()))?;
-        conn.busy_timeout(Duration::from_secs(30))?;
-        conn.execute_batch(
-            r#"
-            PRAGMA foreign_keys = ON;
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
-            "#,
-        )?;
-
-        let db = Self {
-            conn: Arc::new(Mutex::new(conn)),
+        let db = if path.exists() {
+            Database::open(path)
+        } else {
+            Database::create(path)
+        }
+        .with_context(|| format!("failed to open redb database {}", path.display()))?;
+        let backend = Self {
+            db,
+            write_lock: Mutex::new(()),
         };
-        db.migrate()?;
-        Ok(db)
+        backend.initialize_schema()?;
+        Ok(backend)
     }
 
-    pub fn seed_printers(&self, printers: &[PrinterConfig]) -> Result<()> {
+    fn initialize_schema(&self) -> Result<()> {
+        let _guard = self.write_guard()?;
+        let tx = self.db.begin_write()?;
+        {
+            tx.open_table(META)?;
+            tx.open_table(SEQUENCES)?;
+            tx.open_table(JOBS)?;
+            tx.open_table(JOBS_BY_CREATED)?;
+            tx.open_table(JOBS_BY_STATUS_CREATED)?;
+            tx.open_table(JOBS_BY_QUEUE)?;
+            tx.open_table(JOBS_BY_TERMINAL_UPDATED)?;
+            tx.open_table(IDEMPOTENCY_KEYS)?;
+            tx.open_table(EVENTS)?;
+            tx.open_table(EVENTS_BY_JOB)?;
+            tx.open_table(PRINTERS)?;
+            tx.open_table(WEBHOOK_OUTBOX)?;
+            tx.open_table(WEBHOOK_DUE)?;
+            tx.open_table(WEBHOOK_DELIVERIES)?;
+            tx.open_table(WEBHOOK_DELIVERIES_BY_JOB)?;
+            tx.open_table(ATTEMPTS)?;
+            tx.open_table(ATTEMPTS_BY_JOB)?;
+        }
+        {
+            let mut meta = tx.open_table(META)?;
+            meta.insert("engine", "redb")?;
+            meta.insert("schema_version", "1")?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_guard(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.write_lock
+            .lock()
+            .map_err(|err| anyhow!("database write lock poisoned: {err}"))
+    }
+
+    fn insert_job_indexes(tx: &redb::WriteTransaction, job: &Job) -> Result<()> {
+        {
+            let mut table = tx.open_table(JOBS_BY_CREATED)?;
+            let key = job_created_key(job);
+            table.insert(key.as_str(), job.id.as_str())?;
+        }
+        {
+            let mut table = tx.open_table(JOBS_BY_STATUS_CREATED)?;
+            let key = job_status_created_key(job);
+            table.insert(key.as_str(), job.id.as_str())?;
+        }
+        if job.status == JobStatus::Queued {
+            let mut table = tx.open_table(JOBS_BY_QUEUE)?;
+            let key = job_queue_key(job);
+            table.insert(key.as_str(), job.id.as_str())?;
+        }
+        if job.status.is_terminal() {
+            let mut table = tx.open_table(JOBS_BY_TERMINAL_UPDATED)?;
+            let key = job_terminal_updated_key(job);
+            table.insert(key.as_str(), job.id.as_str())?;
+        }
+        if let Some(key) = job.idempotency_key.as_deref() {
+            let mut table = tx.open_table(IDEMPOTENCY_KEYS)?;
+            table.insert(key, job.id.as_str())?;
+        }
+        Ok(())
+    }
+
+    fn remove_job_indexes(tx: &redb::WriteTransaction, job: &Job) -> Result<()> {
+        {
+            let mut table = tx.open_table(JOBS_BY_CREATED)?;
+            let key = job_created_key(job);
+            table.remove(key.as_str())?;
+        }
+        {
+            let mut table = tx.open_table(JOBS_BY_STATUS_CREATED)?;
+            let key = job_status_created_key(job);
+            table.remove(key.as_str())?;
+        }
+        if job.status == JobStatus::Queued {
+            let mut table = tx.open_table(JOBS_BY_QUEUE)?;
+            let key = job_queue_key(job);
+            table.remove(key.as_str())?;
+        }
+        if job.status.is_terminal() {
+            let mut table = tx.open_table(JOBS_BY_TERMINAL_UPDATED)?;
+            let key = job_terminal_updated_key(job);
+            table.remove(key.as_str())?;
+        }
+        if let Some(key) = job.idempotency_key.as_deref() {
+            let mut table = tx.open_table(IDEMPOTENCY_KEYS)?;
+            table.remove(key)?;
+        }
+        Ok(())
+    }
+
+    fn put_job(tx: &redb::WriteTransaction, job: &Job) -> Result<()> {
+        let bytes = encode(job)?;
+        let mut table = tx.open_table(JOBS)?;
+        table.insert(job.id.as_str(), bytes.as_slice())?;
+        Ok(())
+    }
+
+    fn get_job_in_tx(tx: &redb::ReadTransaction, id: &str) -> Result<Job> {
+        let table = tx.open_table(JOBS)?;
+        match table.get(id)? {
+            Some(value) => decode(value.value()),
+            None => Err(anyhow!("job not found: {id}")),
+        }
+    }
+
+    fn get_job_in_write_tx(tx: &redb::WriteTransaction, id: &str) -> Result<Job> {
+        let table = tx.open_table(JOBS)?;
+        match table.get(id)? {
+            Some(value) => decode(value.value()),
+            None => Err(anyhow!("job not found: {id}")),
+        }
+    }
+
+    fn insert_event(
+        tx: &redb::WriteTransaction,
+        job_id: &str,
+        status: JobStatus,
+        message: &str,
+        details_json: Option<&str>,
+        timestamp: &str,
+    ) -> Result<()> {
+        let id = next_sequence(tx, "events")?;
+        let event = JobEvent {
+            id: id as i64,
+            job_id: job_id.to_string(),
+            status,
+            message: message.to_string(),
+            details_json: details_json.map(ToOwned::to_owned),
+            created_at: parse_stored_time(timestamp)?,
+        };
+        let bytes = encode(&event)?;
+        {
+            let mut table = tx.open_table(EVENTS)?;
+            table.insert(id, bytes.as_slice())?;
+        }
+        {
+            let mut table = tx.open_table(EVENTS_BY_JOB)?;
+            let key = job_child_key(job_id, id);
+            table.insert(key.as_str(), id)?;
+        }
+        Ok(())
+    }
+
+    fn set_status_in_write_tx(
+        tx: &redb::WriteTransaction,
+        job_id: &str,
+        status: JobStatus,
+        message: &str,
+        details_json: Option<&str>,
+        last_error: Option<&str>,
+    ) -> Result<Job> {
+        let timestamp = format_time(now());
+        let mut job = Self::get_job_in_write_tx(tx, job_id)?;
+        Self::remove_job_indexes(tx, &job)?;
+        job.status = status;
+        job.updated_at = parse_stored_time(&timestamp)?;
+        if status == JobStatus::Queued && job.queued_at.is_none() {
+            job.queued_at = Some(parse_stored_time(&timestamp)?);
+        }
+        if matches!(
+            status,
+            JobStatus::Processing | JobStatus::Dispatching | JobStatus::Printing
+        ) && job.started_at.is_none()
+        {
+            job.started_at = Some(parse_stored_time(&timestamp)?);
+        }
+        if status == JobStatus::Completed && job.completed_at.is_none() {
+            job.completed_at = Some(parse_stored_time(&timestamp)?);
+        }
+        if status == JobStatus::Canceled && job.canceled_at.is_none() {
+            job.canceled_at = Some(parse_stored_time(&timestamp)?);
+        }
+        job.last_error = last_error.map(ToOwned::to_owned);
+        Self::put_job(tx, &job)?;
+        Self::insert_job_indexes(tx, &job)?;
+        Self::insert_event(tx, job_id, status, message, details_json, &timestamp)?;
+        Ok(job)
+    }
+
+    fn finish_attempt_in_write_tx(
+        tx: &redb::WriteTransaction,
+        job_id: &str,
+        status: JobStatus,
+        error: Option<&str>,
+    ) -> Result<()> {
+        let prefix = job_child_prefix(job_id);
+        let end = prefix_end(&prefix);
+        let mut last_id = None;
+        {
+            let table = tx.open_table(ATTEMPTS_BY_JOB)?;
+            for row in table.range(prefix.as_str()..end.as_str())? {
+                last_id = Some(row?.1.value());
+            }
+        }
+        let Some(id) = last_id else {
+            return Ok(());
+        };
+        let mut attempt = {
+            let table = tx.open_table(ATTEMPTS)?;
+            let Some(value) = table.get(id)? else {
+                return Ok(());
+            };
+            decode::<AttemptRecord>(value.value())?
+        };
+        attempt.status = status;
+        attempt.finished_at = Some(format_time(now()));
+        attempt.error = error.map(ToOwned::to_owned);
+        let bytes = encode(&attempt)?;
+        let mut table = tx.open_table(ATTEMPTS)?;
+        table.insert(id, bytes.as_slice())?;
+        Ok(())
+    }
+}
+
+impl DbBackend for RedbBackend {
+    fn seed_printers(&self, printers: &[PrinterConfig]) -> Result<()> {
         for printer in printers {
             if !printer.name.trim().is_empty() {
                 self.upsert_printer(
@@ -68,44 +524,59 @@ impl Db {
         Ok(())
     }
 
-    pub fn upsert_printer(
+    fn upsert_printer(
         &self,
         name: &str,
         driver: &str,
         uri: Option<&str>,
         enabled: bool,
     ) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.write_guard()?;
+        let tx = self.db.begin_write()?;
         let timestamp = format_time(now());
-        let conn = self.lock()?;
-        conn.execute(
-            r#"
-            INSERT INTO printers (name, driver, uri, enabled, created_at, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?5)
-            ON CONFLICT(name) DO UPDATE SET
-                driver = excluded.driver,
-                uri = excluded.uri,
-                enabled = excluded.enabled,
-                updated_at = excluded.updated_at
-            "#,
-            params![name, driver, uri, enabled as i64, timestamp],
-        )?;
+        let created_at = {
+            let table = tx.open_table(PRINTERS)?;
+            table
+                .get(name)?
+                .map(|value| decode::<Printer>(value.value()))
+                .transpose()?
+                .map(|printer| printer.created_at)
+                .unwrap_or(parse_stored_time(&timestamp)?)
+        };
+        let printer = Printer {
+            name: name.to_string(),
+            driver: driver.to_string(),
+            uri: uri.map(ToOwned::to_owned),
+            enabled,
+            created_at,
+            updated_at: parse_stored_time(&timestamp)?,
+        };
+        let bytes = encode(&printer)?;
+        {
+            let mut table = tx.open_table(PRINTERS)?;
+            table.insert(name, bytes.as_slice())?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
-    pub fn require_enabled_printer(&self, name: &str) -> Result<()> {
+    fn require_enabled_printer(&self, name: &str) -> Result<()> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(anyhow!("printer is required"));
         }
-        let conn = self.lock()?;
-        let exists = conn
-            .query_row(
-                "SELECT 1 FROM printers WHERE name = ?1 AND enabled = 1",
-                params![trimmed],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(PRINTERS)?;
+        let exists = table
+            .get(trimmed)?
+            .map(|value| decode::<Printer>(value.value()))
+            .transpose()?
+            .map(|printer| printer.enabled)
+            .unwrap_or(false);
         if exists {
             Ok(())
         } else {
@@ -113,43 +584,58 @@ impl Db {
         }
     }
 
-    pub fn create_job(&self, record: CreateJobRecord) -> Result<Job> {
+    fn create_job(&self, record: CreateJobRecord) -> Result<Job> {
         self.require_enabled_printer(&record.printer)?;
+        let _guard = self.write_guard()?;
+        let tx = self.db.begin_write()?;
+        {
+            let table = tx.open_table(JOBS)?;
+            if table.get(record.id.as_str())?.is_some() {
+                return Err(anyhow!("job already exists: {}", record.id));
+            }
+        }
+        if let Some(key) = record.idempotency_key.as_deref() {
+            let table = tx.open_table(IDEMPOTENCY_KEYS)?;
+            if table.get(key)?.is_some() {
+                return Err(anyhow!("idempotency key already exists: {key}"));
+            }
+        }
         let timestamp = format_time(now());
-        let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
-
-        tx.execute(
-            r#"
-            INSERT INTO jobs (
-                id, name, printer, status, original_filename, file_path, metadata_path,
-                content_type, size_bytes, idempotency_key, webhook_url, attempts, max_attempts,
-                last_error, created_at, updated_at, queued_at, started_at, completed_at, canceled_at
-            )
-            VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                ?8, ?9, ?10, ?11, 0, ?12,
-                NULL, ?13, ?13, ?13, NULL, NULL, NULL
-            )
-            "#,
-            params![
-                &record.id,
-                record.name.as_deref(),
-                &record.printer,
-                JobStatus::Queued.as_str(),
-                record.original_filename.as_deref(),
-                &record.file_path,
-                &record.metadata_path,
-                record.content_type.as_deref(),
-                record.size_bytes,
-                record.idempotency_key.as_deref(),
-                record.webhook_url.as_deref(),
-                record.max_attempts,
-                &timestamp
-            ],
-        )?;
-
-        insert_event_tx(
+        let job = Job {
+            id: record.id.clone(),
+            name: record.name,
+            printer: record.printer,
+            status: JobStatus::Queued,
+            original_filename: record.original_filename,
+            file_path: record.file_path,
+            metadata_path: record.metadata_path,
+            content_type: record.content_type,
+            size_bytes: record.size_bytes,
+            idempotency_key: record.idempotency_key,
+            webhook_url: record.webhook_url,
+            attempts: 0,
+            max_attempts: record.max_attempts,
+            last_error: None,
+            created_at: parse_stored_time(&timestamp)?,
+            updated_at: parse_stored_time(&timestamp)?,
+            queued_at: Some(parse_stored_time(&timestamp)?),
+            started_at: None,
+            completed_at: None,
+            canceled_at: None,
+            storage_mode: "internal".to_string(),
+            output_path: None,
+            output_filename: None,
+            output_sha256: None,
+            previous_output_exists: None,
+            previous_output_size_bytes: None,
+            previous_output_sha256: None,
+            previous_output_modified_at: None,
+            source_job_name: None,
+            source_document_name: None,
+        };
+        Self::put_job(&tx, &job)?;
+        Self::insert_job_indexes(&tx, &job)?;
+        Self::insert_event(
             &tx,
             &record.id,
             JobStatus::Received,
@@ -157,7 +643,7 @@ impl Db {
             None,
             &timestamp,
         )?;
-        insert_event_tx(
+        Self::insert_event(
             &tx,
             &record.id,
             JobStatus::Stored,
@@ -165,7 +651,7 @@ impl Db {
             None,
             &timestamp,
         )?;
-        insert_event_tx(
+        Self::insert_event(
             &tx,
             &record.id,
             JobStatus::Queued,
@@ -173,62 +659,55 @@ impl Db {
             None,
             &timestamp,
         )?;
-
         tx.commit()?;
-        drop(conn);
-        self.get_job(&record.id)
+        Ok(job)
     }
 
-    /// Insert a capture-mode job that is already `completed`: the PDF has
-    /// been written to `[capture].pdf_dir` by the caller, so there is no
-    /// internal storage, no `queued` state, and the worker never touches it
-    /// (it only claims `queued`). Records output path/hash + the overwritten
-    /// file's stats for traceability.
-    pub fn create_completed_capture_job(&self, record: CreateCaptureJobRecord) -> Result<Job> {
+    fn create_completed_capture_job(&self, record: CreateCaptureJobRecord) -> Result<Job> {
+        let _guard = self.write_guard()?;
+        let tx = self.db.begin_write()?;
+        {
+            let table = tx.open_table(JOBS)?;
+            if table.get(record.id.as_str())?.is_some() {
+                return Err(anyhow!("job already exists: {}", record.id));
+            }
+        }
         let timestamp = format_time(now());
-        let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
-
-        tx.execute(
-            r#"
-            INSERT INTO jobs (
-                id, name, printer, status, original_filename, file_path, metadata_path,
-                content_type, size_bytes, idempotency_key, webhook_url, attempts, max_attempts,
-                last_error, created_at, updated_at, queued_at, started_at, completed_at, canceled_at,
-                storage_mode, output_path, output_filename, output_sha256,
-                previous_output_exists, previous_output_size_bytes, previous_output_sha256,
-                previous_output_modified_at, source_job_name, source_document_name
-            )
-            VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, '',
-                'application/pdf', ?7, NULL, ?8, 0, 0,
-                NULL, ?9, ?9, NULL, NULL, ?9, NULL,
-                'capture_pdf_dir', ?6, ?5, ?10,
-                ?11, ?12, ?13,
-                ?14, ?15, ?16
-            )
-            "#,
-            params![
-                &record.id,
-                record.name.as_deref(),
-                &record.printer,
-                JobStatus::Completed.as_str(),
-                &record.output_filename,
-                &record.output_path,
-                record.size_bytes,
-                record.webhook_url.as_deref(),
-                &timestamp,
-                &record.output_sha256,
-                record.previous_output_exists as i64,
-                record.previous_output_size_bytes,
-                record.previous_output_sha256.as_deref(),
-                record.previous_output_modified_at.as_deref(),
-                record.source_job_name.as_deref(),
-                record.source_document_name.as_deref(),
-            ],
-        )?;
-
-        insert_event_tx(
+        let job = Job {
+            id: record.id.clone(),
+            name: record.name,
+            printer: record.printer,
+            status: JobStatus::Completed,
+            original_filename: Some(record.output_filename.clone()),
+            file_path: record.output_path.clone(),
+            metadata_path: String::new(),
+            content_type: Some("application/pdf".to_string()),
+            size_bytes: record.size_bytes,
+            idempotency_key: None,
+            webhook_url: record.webhook_url,
+            attempts: 0,
+            max_attempts: 0,
+            last_error: None,
+            created_at: parse_stored_time(&timestamp)?,
+            updated_at: parse_stored_time(&timestamp)?,
+            queued_at: None,
+            started_at: None,
+            completed_at: Some(parse_stored_time(&timestamp)?),
+            canceled_at: None,
+            storage_mode: "capture_pdf_dir".to_string(),
+            output_path: Some(record.output_path),
+            output_filename: Some(record.output_filename),
+            output_sha256: Some(record.output_sha256),
+            previous_output_exists: Some(record.previous_output_exists),
+            previous_output_size_bytes: record.previous_output_size_bytes,
+            previous_output_sha256: record.previous_output_sha256,
+            previous_output_modified_at: record.previous_output_modified_at,
+            source_job_name: record.source_job_name,
+            source_document_name: record.source_document_name,
+        };
+        Self::put_job(&tx, &job)?;
+        Self::insert_job_indexes(&tx, &job)?;
+        Self::insert_event(
             &tx,
             &record.id,
             JobStatus::Received,
@@ -236,7 +715,7 @@ impl Db {
             None,
             &timestamp,
         )?;
-        insert_event_tx(
+        Self::insert_event(
             &tx,
             &record.id,
             JobStatus::Completed,
@@ -244,124 +723,133 @@ impl Db {
             None,
             &timestamp,
         )?;
-
         tx.commit()?;
-        drop(conn);
-        self.get_job(&record.id)
-    }
-
-    pub fn find_job_by_idempotency_key(&self, key: &str) -> Result<Option<Job>> {
-        let conn = self.lock()?;
-        let job = conn
-            .query_row(
-                "SELECT * FROM jobs WHERE idempotency_key = ?1",
-                params![key],
-                row_to_job,
-            )
-            .optional()?;
         Ok(job)
     }
 
-    pub fn get_job(&self, id: &str) -> Result<Job> {
-        let conn = self.lock()?;
-        conn.query_row("SELECT * FROM jobs WHERE id = ?1", params![id], row_to_job)
-            .optional()?
-            .ok_or_else(|| anyhow!("job not found: {id}"))
+    fn find_job_by_idempotency_key(&self, key: &str) -> Result<Option<Job>> {
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(IDEMPOTENCY_KEYS)?;
+        let Some(job_id) = table.get(key)? else {
+            return Ok(None);
+        };
+        Self::get_job_in_tx(&tx, job_id.value()).map(Some)
     }
 
-    pub fn list_jobs(&self, status: Option<JobStatus>, limit: usize) -> Result<Vec<Job>> {
-        let limit = limit.clamp(1, 500) as i64;
-        let conn = self.lock()?;
+    fn get_job(&self, id: &str) -> Result<Job> {
+        let tx = self.db.begin_read()?;
+        Self::get_job_in_tx(&tx, id)
+    }
 
+    fn list_jobs(&self, status: Option<JobStatus>, limit: usize) -> Result<Vec<Job>> {
+        let limit = limit.clamp(1, 500);
+        let tx = self.db.begin_read()?;
+        let mut ids = Vec::new();
         if let Some(status) = status {
-            let mut stmt = conn.prepare(
-                r#"
-                SELECT * FROM jobs
-                WHERE status = ?1
-                ORDER BY created_at DESC
-                LIMIT ?2
-                "#,
-            )?;
-            let jobs = stmt
-                .query_map(params![status.as_str(), limit], row_to_job)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(jobs)
+            let prefix = format!("{}\0", status.as_str());
+            let end = prefix_end(&prefix);
+            let table = tx.open_table(JOBS_BY_STATUS_CREATED)?;
+            for row in table.range(prefix.as_str()..end.as_str())? {
+                ids.push(row?.1.value().to_string());
+            }
         } else {
-            let mut stmt = conn.prepare(
-                r#"
-                SELECT * FROM jobs
-                ORDER BY created_at DESC
-                LIMIT ?1
-                "#,
-            )?;
-            let jobs = stmt
-                .query_map(params![limit], row_to_job)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(jobs)
+            let table = tx.open_table(JOBS_BY_CREATED)?;
+            for row in table.iter()? {
+                ids.push(row?.1.value().to_string());
+            }
         }
+        ids.reverse();
+        let mut jobs = Vec::new();
+        for id in ids.into_iter().take(limit) {
+            jobs.push(Self::get_job_in_tx(&tx, &id)?);
+        }
+        Ok(jobs)
     }
 
-    pub fn list_events(&self, job_id: &str) -> Result<Vec<JobEvent>> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, job_id, status, message, details_json, created_at
-            FROM job_events
-            WHERE job_id = ?1
-            ORDER BY id ASC
-            "#,
-        )?;
-        let events = stmt
-            .query_map(params![job_id], row_to_event)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+    fn list_events(&self, job_id: &str) -> Result<Vec<JobEvent>> {
+        let tx = self.db.begin_read()?;
+        let prefix = job_child_prefix(job_id);
+        let end = prefix_end(&prefix);
+        let ids = {
+            let table = tx.open_table(EVENTS_BY_JOB)?;
+            let mut ids = Vec::new();
+            for row in table.range(prefix.as_str()..end.as_str())? {
+                ids.push(row?.1.value());
+            }
+            ids
+        };
+        let table = tx.open_table(EVENTS)?;
+        let mut events = Vec::new();
+        for id in ids {
+            if let Some(value) = table.get(id)? {
+                events.push(decode(value.value())?);
+            }
+        }
         Ok(events)
     }
 
-    pub fn list_printers(&self) -> Result<Vec<Printer>> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT name, driver, uri, enabled, created_at, updated_at
-            FROM printers
-            ORDER BY name ASC
-            "#,
-        )?;
-        let printers = stmt
-            .query_map([], row_to_printer)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+    fn list_printers(&self) -> Result<Vec<Printer>> {
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(PRINTERS)?;
+        let mut printers = Vec::new();
+        for row in table.iter()? {
+            printers.push(decode::<Printer>(row?.1.value())?);
+        }
+        printers.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(printers)
     }
 
-    pub fn terminal_jobs_older_than(
+    fn terminal_jobs_older_than(
         &self,
         cutoff: chrono::DateTime<Utc>,
         limit: usize,
     ) -> Result<Vec<Job>> {
-        let cutoff = format_time(cutoff);
-        let limit = limit.clamp(1, 1_000) as i64;
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT * FROM jobs
-            WHERE status IN ('completed', 'failed', 'canceled')
-              AND updated_at < ?1
-            ORDER BY updated_at ASC
-            LIMIT ?2
-            "#,
-        )?;
-        let jobs = stmt
-            .query_map(params![cutoff, limit], row_to_job)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let limit = limit.clamp(1, 1_000);
+        let tx = self.db.begin_read()?;
+        let start = "terminal\0".to_string();
+        let end = format!("terminal\0{}\0{}", format_time(cutoff), high_suffix());
+        let mut ids = Vec::new();
+        let table = tx.open_table(JOBS_BY_TERMINAL_UPDATED)?;
+        for row in table.range(start.as_str()..end.as_str())? {
+            ids.push(row?.1.value().to_string());
+            if ids.len() >= limit {
+                break;
+            }
+        }
+        drop(table);
+        let mut jobs = Vec::new();
+        for id in ids {
+            jobs.push(Self::get_job_in_tx(&tx, &id)?);
+        }
         Ok(jobs)
     }
 
-    pub fn delete_job(&self, job_id: &str) -> Result<()> {
-        let conn = self.lock()?;
-        conn.execute("DELETE FROM jobs WHERE id = ?1", params![job_id])?;
+    fn delete_job(&self, job_id: &str) -> Result<()> {
+        let _guard = self.write_guard()?;
+        let tx = self.db.begin_write()?;
+        let job = {
+            let table = tx.open_table(JOBS)?;
+            table
+                .get(job_id)?
+                .map(|value| decode::<Job>(value.value()))
+                .transpose()?
+        };
+        if let Some(job) = job {
+            Self::remove_job_indexes(&tx, &job)?;
+        }
+        {
+            let mut table = tx.open_table(JOBS)?;
+            table.remove(job_id)?;
+        }
+        remove_child_records(&tx, EVENTS_BY_JOB, EVENTS, job_id)?;
+        remove_child_records(&tx, ATTEMPTS_BY_JOB, ATTEMPTS, job_id)?;
+        remove_child_records(&tx, WEBHOOK_DELIVERIES_BY_JOB, WEBHOOK_DELIVERIES, job_id)?;
+        remove_webhooks_for_job(&tx, job_id)?;
+        tx.commit()?;
         Ok(())
     }
 
-    pub fn set_status(
+    fn set_status(
         &self,
         job_id: &str,
         status: JobStatus,
@@ -369,52 +857,15 @@ impl Db {
         details_json: Option<&str>,
         last_error: Option<&str>,
     ) -> Result<Job> {
-        let timestamp = format_time(now());
-        let queued_at = (status == JobStatus::Queued).then(|| timestamp.clone());
-        let started_at = matches!(
-            status,
-            JobStatus::Processing | JobStatus::Dispatching | JobStatus::Printing
-        )
-        .then(|| timestamp.clone());
-        let completed_at = (status == JobStatus::Completed).then(|| timestamp.clone());
-        let canceled_at = (status == JobStatus::Canceled).then(|| timestamp.clone());
-
-        let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
-        let changed = tx.execute(
-            r#"
-            UPDATE jobs
-            SET
-                status = ?1,
-                updated_at = ?2,
-                queued_at = COALESCE(?3, queued_at),
-                started_at = COALESCE(?4, started_at),
-                completed_at = COALESCE(?5, completed_at),
-                canceled_at = COALESCE(?6, canceled_at),
-                last_error = ?7
-            WHERE id = ?8
-            "#,
-            params![
-                status.as_str(),
-                timestamp,
-                queued_at,
-                started_at,
-                completed_at,
-                canceled_at,
-                last_error,
-                job_id
-            ],
-        )?;
-        if changed == 0 {
-            return Err(anyhow!("job not found: {job_id}"));
-        }
-        insert_event_tx(&tx, job_id, status, message, details_json, &timestamp)?;
+        let _guard = self.write_guard()?;
+        let tx = self.db.begin_write()?;
+        let job =
+            Self::set_status_in_write_tx(&tx, job_id, status, message, details_json, last_error)?;
         tx.commit()?;
-        drop(conn);
-        self.get_job(job_id)
+        Ok(job)
     }
 
-    pub fn cancel_job(&self, job_id: &str) -> Result<Job> {
+    fn cancel_job(&self, job_id: &str) -> Result<Job> {
         let job = self.get_job(job_id)?;
         if job.status.is_terminal() {
             return Ok(job);
@@ -422,8 +873,10 @@ impl Db {
         self.set_status(job_id, JobStatus::Canceled, "job canceled", None, None)
     }
 
-    pub fn retry_job(&self, job_id: &str) -> Result<Job> {
-        let job = self.get_job(job_id)?;
+    fn retry_job(&self, job_id: &str) -> Result<Job> {
+        let _guard = self.write_guard()?;
+        let tx = self.db.begin_write()?;
+        let mut job = Self::get_job_in_write_tx(&tx, job_id)?;
         if !matches!(
             job.status,
             JobStatus::Failed | JobStatus::Canceled | JobStatus::NeedsAttention
@@ -433,27 +886,19 @@ impl Db {
                 job.status
             ));
         }
-
         let timestamp = format_time(now());
-        let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
-        tx.execute(
-            r#"
-            UPDATE jobs
-            SET
-                status = ?1,
-                attempts = 0,
-                last_error = NULL,
-                queued_at = ?2,
-                started_at = NULL,
-                completed_at = NULL,
-                canceled_at = NULL,
-                updated_at = ?2
-            WHERE id = ?3
-            "#,
-            params![JobStatus::Queued.as_str(), timestamp, job_id],
-        )?;
-        insert_event_tx(
+        Self::remove_job_indexes(&tx, &job)?;
+        job.status = JobStatus::Queued;
+        job.attempts = 0;
+        job.last_error = None;
+        job.queued_at = Some(parse_stored_time(&timestamp)?);
+        job.started_at = None;
+        job.completed_at = None;
+        job.canceled_at = None;
+        job.updated_at = parse_stored_time(&timestamp)?;
+        Self::put_job(&tx, &job)?;
+        Self::insert_job_indexes(&tx, &job)?;
+        Self::insert_event(
             &tx,
             job_id,
             JobStatus::Queued,
@@ -462,27 +907,26 @@ impl Db {
             &timestamp,
         )?;
         tx.commit()?;
-        drop(conn);
-        self.get_job(job_id)
+        Ok(job)
     }
 
-    pub fn recover_stale_jobs(&self, processing_timeout_secs: i64) -> Result<usize> {
+    fn recover_stale_jobs(&self, processing_timeout_secs: i64) -> Result<usize> {
         let cutoff = Utc::now() - ChronoDuration::seconds(processing_timeout_secs.max(1));
-        let cutoff = format_time(cutoff);
-        let ids = {
-            let conn = self.lock()?;
-            let mut stmt = conn.prepare(
-                r#"
-                SELECT id
-                FROM jobs
-                WHERE status IN ('processing', 'dispatching', 'printing')
-                  AND updated_at < ?1
-                "#,
-            )?;
-            stmt.query_map(params![cutoff], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(JOBS)?;
+        let mut ids = Vec::new();
+        for row in table.iter()? {
+            let job = decode::<Job>(row?.1.value())?;
+            if matches!(
+                job.status,
+                JobStatus::Processing | JobStatus::Dispatching | JobStatus::Printing
+            ) && job.updated_at < cutoff
+            {
+                ids.push(job.id);
+            }
+        }
+        drop(table);
+        drop(tx);
         for id in &ids {
             self.set_status(
                 id,
@@ -492,63 +936,48 @@ impl Db {
                 Some("recovered stale in-flight job"),
             )?;
         }
-
         Ok(ids.len())
     }
 
-    pub fn queued_jobs(&self, limit: usize) -> Result<Vec<Job>> {
-        let limit = limit.clamp(1, 500) as i64;
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT * FROM jobs
-            WHERE status = 'queued'
-            ORDER BY queued_at ASC, created_at ASC
-            LIMIT ?1
-            "#,
-        )?;
-        let jobs = stmt
-            .query_map(params![limit], row_to_job)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+    fn queued_jobs(&self, limit: usize) -> Result<Vec<Job>> {
+        let limit = limit.clamp(1, 500);
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(JOBS_BY_QUEUE)?;
+        let mut ids = Vec::new();
+        for row in table.iter()? {
+            ids.push(row?.1.value().to_string());
+            if ids.len() >= limit {
+                break;
+            }
+        }
+        drop(table);
+        let mut jobs = Vec::new();
+        for id in ids {
+            jobs.push(Self::get_job_in_tx(&tx, &id)?);
+        }
         Ok(jobs)
     }
 
-    pub fn claim_job(&self, job_id: &str) -> Result<Option<Job>> {
-        let timestamp = format_time(now());
-        let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
-        let current = tx
-            .query_row(
-                "SELECT * FROM jobs WHERE id = ?1 AND status = 'queued'",
-                params![job_id],
-                row_to_job,
-            )
-            .optional()?;
-
-        let Some(current) = current else {
-            tx.commit()?;
-            return Ok(None);
+    fn claim_job(&self, job_id: &str) -> Result<Option<Job>> {
+        let _guard = self.write_guard()?;
+        let tx = self.db.begin_write()?;
+        let mut job = match Self::get_job_in_write_tx(&tx, job_id) {
+            Ok(job) if job.status == JobStatus::Queued => job,
+            Ok(_) | Err(_) => {
+                tx.commit()?;
+                return Ok(None);
+            }
         };
-
-        let attempt_no = current.attempts + 1;
-        let changed = tx.execute(
-            r#"
-            UPDATE jobs
-            SET status = ?1, attempts = ?2, updated_at = ?3, started_at = ?3, last_error = NULL
-            WHERE id = ?4 AND status = 'queued'
-            "#,
-            params![
-                JobStatus::Processing.as_str(),
-                attempt_no,
-                timestamp,
-                job_id
-            ],
-        )?;
-        if changed == 0 {
-            tx.commit()?;
-            return Ok(None);
-        }
-        insert_event_tx(
+        let timestamp = format_time(now());
+        Self::remove_job_indexes(&tx, &job)?;
+        job.status = JobStatus::Processing;
+        job.attempts += 1;
+        job.updated_at = parse_stored_time(&timestamp)?;
+        job.started_at = Some(parse_stored_time(&timestamp)?);
+        job.last_error = None;
+        Self::put_job(&tx, &job)?;
+        Self::insert_job_indexes(&tx, &job)?;
+        Self::insert_event(
             &tx,
             job_id,
             JobStatus::Processing,
@@ -556,68 +985,92 @@ impl Db {
             None,
             &timestamp,
         )?;
-        tx.execute(
-            r#"
-            INSERT INTO job_attempts (job_id, attempt_no, status, started_at, finished_at, error)
-            VALUES (?1, ?2, ?3, ?4, NULL, NULL)
-            "#,
-            params![
-                job_id,
-                attempt_no,
-                JobStatus::Processing.as_str(),
-                timestamp
-            ],
+        let attempt_id = next_sequence(&tx, "attempts")?;
+        let attempt = AttemptRecord {
+            id: attempt_id,
+            job_id: job_id.to_string(),
+            attempt_no: job.attempts,
+            status: JobStatus::Processing,
+            started_at: timestamp,
+            finished_at: None,
+            error: None,
+        };
+        let bytes = encode(&attempt)?;
+        {
+            let mut table = tx.open_table(ATTEMPTS)?;
+            table.insert(attempt_id, bytes.as_slice())?;
+        }
+        {
+            let mut table = tx.open_table(ATTEMPTS_BY_JOB)?;
+            let key = job_child_key(job_id, attempt_id);
+            table.insert(key.as_str(), attempt_id)?;
+        }
+        tx.commit()?;
+        Ok(Some(job))
+    }
+
+    fn complete_job(&self, job_id: &str) -> Result<Job> {
+        let _guard = self.write_guard()?;
+        let tx = self.db.begin_write()?;
+        Self::finish_attempt_in_write_tx(&tx, job_id, JobStatus::Completed, None)?;
+        let job = Self::set_status_in_write_tx(
+            &tx,
+            job_id,
+            JobStatus::Completed,
+            "job completed",
+            None,
+            None,
         )?;
         tx.commit()?;
-        drop(conn);
-        Ok(Some(self.get_job(job_id)?))
+        Ok(job)
     }
 
-    pub fn complete_job(&self, job_id: &str) -> Result<Job> {
-        self.finish_attempt(job_id, JobStatus::Completed, None)?;
-        self.set_status(job_id, JobStatus::Completed, "job completed", None, None)
-    }
-
-    pub fn cancel_current_attempt(&self, job_id: &str) -> Result<()> {
-        self.finish_attempt(
+    fn cancel_current_attempt(&self, job_id: &str) -> Result<()> {
+        let _guard = self.write_guard()?;
+        let tx = self.db.begin_write()?;
+        Self::finish_attempt_in_write_tx(
+            &tx,
             job_id,
             JobStatus::Canceled,
             Some("job canceled while processing"),
-        )
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
-    pub fn fail_or_retry_job(&self, job: &Job, error: &str) -> Result<Job> {
-        self.finish_attempt(job.id.as_str(), JobStatus::Failed, Some(error))?;
-        if job.attempts < job.max_attempts {
-            let details = serde_json::json!({
-                "attempt": job.attempts,
-                "max_attempts": job.max_attempts
-            })
-            .to_string();
-            self.set_status(
+    fn fail_or_retry_job(&self, job: &Job, error: &str) -> Result<Job> {
+        let _guard = self.write_guard()?;
+        let tx = self.db.begin_write()?;
+        Self::finish_attempt_in_write_tx(&tx, job.id.as_str(), JobStatus::Failed, Some(error))?;
+        let details = serde_json::json!({
+            "attempt": job.attempts,
+            "max_attempts": job.max_attempts
+        })
+        .to_string();
+        let updated = if job.attempts < job.max_attempts {
+            Self::set_status_in_write_tx(
+                &tx,
                 &job.id,
                 JobStatus::Queued,
                 "print attempt failed; job queued for retry",
                 Some(&details),
                 Some(error),
-            )
+            )?
         } else {
-            let details = serde_json::json!({
-                "attempt": job.attempts,
-                "max_attempts": job.max_attempts
-            })
-            .to_string();
-            self.set_status(
+            Self::set_status_in_write_tx(
+                &tx,
                 &job.id,
                 JobStatus::Failed,
                 "job failed",
                 Some(&details),
                 Some(error),
-            )
-        }
+            )?
+        };
+        tx.commit()?;
+        Ok(updated)
     }
 
-    pub fn mark_dispatching(&self, job_id: &str) -> Result<Job> {
+    fn mark_dispatching(&self, job_id: &str) -> Result<Job> {
         self.set_status(
             job_id,
             JobStatus::Dispatching,
@@ -627,7 +1080,7 @@ impl Db {
         )
     }
 
-    pub fn mark_printing(&self, job_id: &str) -> Result<Job> {
+    fn mark_printing(&self, job_id: &str) -> Result<Job> {
         self.set_status(
             job_id,
             JobStatus::Printing,
@@ -637,31 +1090,36 @@ impl Db {
         )
     }
 
-    pub fn record_webhook_delivery(&self, delivery: WebhookDeliveryRecord) -> Result<()> {
-        let timestamp = format_time(now());
-        let conn = self.lock()?;
-        conn.execute(
-            r#"
-            INSERT INTO webhook_deliveries (
-                job_id, event, url, attempt, status_code, response_body, error, created_at
-            )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-            "#,
-            params![
-                delivery.job_id,
-                delivery.event,
-                delivery.url,
-                delivery.attempt,
-                delivery.status_code,
-                delivery.response_body,
-                delivery.error,
-                timestamp
-            ],
-        )?;
+    fn record_webhook_delivery(&self, delivery: WebhookDeliveryRecord) -> Result<()> {
+        let _guard = self.write_guard()?;
+        let tx = self.db.begin_write()?;
+        let id = next_sequence(&tx, "webhook_deliveries")?;
+        let stored = StoredWebhookDelivery {
+            id,
+            job_id: delivery.job_id,
+            event: delivery.event,
+            url: delivery.url,
+            attempt: delivery.attempt,
+            status_code: delivery.status_code,
+            response_body: delivery.response_body,
+            error: delivery.error,
+            created_at: format_time(now()),
+        };
+        let bytes = encode(&stored)?;
+        {
+            let mut table = tx.open_table(WEBHOOK_DELIVERIES)?;
+            table.insert(id, bytes.as_slice())?;
+        }
+        {
+            let mut table = tx.open_table(WEBHOOK_DELIVERIES_BY_JOB)?;
+            let key = job_child_key(&stored.job_id, id);
+            table.insert(key.as_str(), id)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
-    pub fn enqueue_webhook_outbox(
+    fn enqueue_webhook_outbox(
         &self,
         job_id: &str,
         event: &str,
@@ -669,416 +1127,330 @@ impl Db {
         payload_json: &str,
         max_attempts: i64,
     ) -> Result<()> {
+        let _guard = self.write_guard()?;
+        let tx = self.db.begin_write()?;
+        let id = next_sequence(&tx, "webhook_outbox")?;
         let timestamp = format_time(now());
-        let conn = self.lock()?;
-        conn.execute(
-            r#"
-            INSERT INTO webhook_outbox (
-                job_id, event, url, payload_json, status, attempts, max_attempts,
-                next_attempt_at, last_error, created_at, updated_at, delivered_at
-            )
-            VALUES (?1, ?2, ?3, ?4, 'pending', 0, ?5, ?6, NULL, ?6, ?6, NULL)
-            "#,
-            params![
-                job_id,
-                event,
-                url,
-                payload_json,
-                max_attempts.max(1),
-                timestamp
-            ],
-        )?;
+        let item = WebhookOutboxRecord {
+            id,
+            job_id: job_id.to_string(),
+            event: event.to_string(),
+            url: url.to_string(),
+            payload_json: payload_json.to_string(),
+            status: "pending".to_string(),
+            attempts: 0,
+            max_attempts: max_attempts.max(1),
+            next_attempt_at: timestamp.clone(),
+            last_error: None,
+            created_at: timestamp.clone(),
+            updated_at: timestamp,
+            delivered_at: None,
+        };
+        put_webhook_outbox(&tx, &item)?;
+        insert_webhook_due(&tx, &item)?;
+        tx.commit()?;
         Ok(())
     }
 
-    pub fn due_webhook_outbox(&self, limit: usize) -> Result<Vec<WebhookOutboxItem>> {
-        let limit = limit.clamp(1, 500) as i64;
-        let timestamp = format_time(now());
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, job_id, event, url, payload_json, attempts, max_attempts, next_attempt_at
-            FROM webhook_outbox
-            WHERE status = 'pending' AND next_attempt_at <= ?1
-            ORDER BY next_attempt_at ASC, id ASC
-            LIMIT ?2
-            "#,
-        )?;
-        let items = stmt
-            .query_map(params![timestamp, limit], row_to_webhook_outbox)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(items)
+    fn due_webhook_outbox(&self, limit: usize) -> Result<Vec<WebhookOutboxItem>> {
+        let limit = limit.clamp(1, 500);
+        let tx = self.db.begin_read()?;
+        let start = "due\0".to_string();
+        let end = format!("due\0{}\0{}", format_time(now()), high_suffix());
+        let table = tx.open_table(WEBHOOK_DUE)?;
+        let mut ids = Vec::new();
+        for row in table.range(start.as_str()..end.as_str())? {
+            ids.push(row?.1.value());
+            if ids.len() >= limit {
+                break;
+            }
+        }
+        drop(table);
+        let table = tx.open_table(WEBHOOK_OUTBOX)?;
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(value) = table.get(id)? {
+                let item = decode::<WebhookOutboxRecord>(value.value())?;
+                if item.status == "pending" {
+                    out.push(item.into_outbox_item()?);
+                }
+            }
+        }
+        Ok(out)
     }
 
-    pub fn mark_webhook_outbox_delivered(&self, id: i64) -> Result<()> {
+    fn mark_webhook_outbox_delivered(&self, id: i64) -> Result<()> {
+        let _guard = self.write_guard()?;
+        let tx = self.db.begin_write()?;
+        let mut item = get_webhook_outbox(&tx, id as u64)?;
+        remove_webhook_due(&tx, &item)?;
         let timestamp = format_time(now());
-        let conn = self.lock()?;
-        conn.execute(
-            r#"
-            UPDATE webhook_outbox
-            SET status = 'delivered',
-                updated_at = ?1,
-                delivered_at = ?1,
-                last_error = NULL
-            WHERE id = ?2
-            "#,
-            params![timestamp, id],
-        )?;
+        item.status = "delivered".to_string();
+        item.updated_at = timestamp.clone();
+        item.delivered_at = Some(timestamp);
+        item.last_error = None;
+        put_webhook_outbox(&tx, &item)?;
+        tx.commit()?;
         Ok(())
     }
 
-    pub fn mark_webhook_outbox_retry(
+    fn mark_webhook_outbox_retry(
         &self,
         id: i64,
         attempts: i64,
         next_attempt_at: chrono::DateTime<Utc>,
         error: &str,
     ) -> Result<()> {
-        let timestamp = format_time(now());
-        let next_attempt_at = format_time(next_attempt_at);
-        let conn = self.lock()?;
-        conn.execute(
-            r#"
-            UPDATE webhook_outbox
-            SET attempts = ?1,
-                next_attempt_at = ?2,
-                last_error = ?3,
-                updated_at = ?4
-            WHERE id = ?5
-            "#,
-            params![attempts, next_attempt_at, error, timestamp, id],
-        )?;
+        let _guard = self.write_guard()?;
+        let tx = self.db.begin_write()?;
+        let mut item = get_webhook_outbox(&tx, id as u64)?;
+        remove_webhook_due(&tx, &item)?;
+        item.attempts = attempts;
+        item.next_attempt_at = format_time(next_attempt_at);
+        item.last_error = Some(error.to_string());
+        item.updated_at = format_time(now());
+        put_webhook_outbox(&tx, &item)?;
+        insert_webhook_due(&tx, &item)?;
+        tx.commit()?;
         Ok(())
     }
 
-    pub fn mark_webhook_outbox_failed(&self, id: i64, attempts: i64, error: &str) -> Result<()> {
-        let timestamp = format_time(now());
-        let conn = self.lock()?;
-        conn.execute(
-            r#"
-            UPDATE webhook_outbox
-            SET status = 'failed',
-                attempts = ?1,
-                last_error = ?2,
-                updated_at = ?3
-            WHERE id = ?4
-            "#,
-            params![attempts, error, timestamp, id],
-        )?;
+    fn mark_webhook_outbox_failed(&self, id: i64, attempts: i64, error: &str) -> Result<()> {
+        let _guard = self.write_guard()?;
+        let tx = self.db.begin_write()?;
+        let mut item = get_webhook_outbox(&tx, id as u64)?;
+        remove_webhook_due(&tx, &item)?;
+        item.status = "failed".to_string();
+        item.attempts = attempts;
+        item.last_error = Some(error.to_string());
+        item.updated_at = format_time(now());
+        put_webhook_outbox(&tx, &item)?;
+        tx.commit()?;
         Ok(())
-    }
-
-    fn finish_attempt(&self, job_id: &str, status: JobStatus, error: Option<&str>) -> Result<()> {
-        let timestamp = format_time(now());
-        let conn = self.lock()?;
-        conn.execute(
-            r#"
-            UPDATE job_attempts
-            SET status = ?1, finished_at = ?2, error = ?3
-            WHERE id = (
-                SELECT id
-                FROM job_attempts
-                WHERE job_id = ?4
-                ORDER BY id DESC
-                LIMIT 1
-            )
-            "#,
-            params![status.as_str(), timestamp, error, job_id],
-        )?;
-        Ok(())
-    }
-
-    fn migrate(&self) -> Result<()> {
-        let conn = self.lock()?;
-        conn.execute_batch(
-            r#"
-            CREATE TABLE IF NOT EXISTS jobs (
-                id TEXT PRIMARY KEY,
-                name TEXT,
-                printer TEXT NOT NULL,
-                status TEXT NOT NULL,
-                original_filename TEXT,
-                file_path TEXT NOT NULL,
-                metadata_path TEXT NOT NULL,
-                content_type TEXT,
-                size_bytes INTEGER NOT NULL,
-                idempotency_key TEXT UNIQUE,
-                webhook_url TEXT,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                max_attempts INTEGER NOT NULL DEFAULT 3,
-                last_error TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                queued_at TEXT,
-                started_at TEXT,
-                completed_at TEXT,
-                canceled_at TEXT
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_jobs_status_queue
-                ON jobs(status, queued_at, created_at);
-
-            CREATE TABLE IF NOT EXISTS job_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                job_id TEXT NOT NULL,
-                status TEXT NOT NULL,
-                message TEXT NOT NULL,
-                details_json TEXT,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE CASCADE
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_job_events_job_id
-                ON job_events(job_id, id);
-
-            CREATE TABLE IF NOT EXISTS printers (
-                name TEXT PRIMARY KEY,
-                driver TEXT NOT NULL,
-                uri TEXT,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS job_attempts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                job_id TEXT NOT NULL,
-                attempt_no INTEGER NOT NULL,
-                status TEXT NOT NULL,
-                started_at TEXT NOT NULL,
-                finished_at TEXT,
-                error TEXT,
-                FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE CASCADE
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_job_attempts_job_id
-                ON job_attempts(job_id, attempt_no);
-
-            CREATE TABLE IF NOT EXISTS webhook_deliveries (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                job_id TEXT NOT NULL,
-                event TEXT NOT NULL,
-                url TEXT NOT NULL,
-                attempt INTEGER NOT NULL,
-                status_code INTEGER,
-                response_body TEXT,
-                error TEXT,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE CASCADE
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_job_id
-                ON webhook_deliveries(job_id, id);
-
-            CREATE TABLE IF NOT EXISTS webhook_outbox (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                job_id TEXT NOT NULL,
-                event TEXT NOT NULL,
-                url TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                status TEXT NOT NULL,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                max_attempts INTEGER NOT NULL DEFAULT 3,
-                next_attempt_at TEXT NOT NULL,
-                last_error TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                delivered_at TEXT,
-                FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE CASCADE
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_webhook_outbox_due
-                ON webhook_outbox(status, next_attempt_at, id);
-
-            CREATE TABLE IF NOT EXISTS schema_migrations (
-                version INTEGER PRIMARY KEY,
-                name TEXT NOT NULL,
-                applied_at TEXT NOT NULL
-            );
-
-            INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
-            VALUES (1, 'initial_schema', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
-            "#,
-        )?;
-
-        // v2 — capture-mode columns on `jobs`. Added idempotently (skip when
-        // the column already exists) so both fresh and pre-existing databases
-        // converge without a real migration runner.
-        ensure_column(
-            &conn,
-            "jobs",
-            "storage_mode",
-            "TEXT NOT NULL DEFAULT 'internal'",
-        )?;
-        ensure_column(&conn, "jobs", "output_path", "TEXT")?;
-        ensure_column(&conn, "jobs", "output_filename", "TEXT")?;
-        ensure_column(&conn, "jobs", "output_sha256", "TEXT")?;
-        ensure_column(&conn, "jobs", "previous_output_exists", "INTEGER")?;
-        ensure_column(&conn, "jobs", "previous_output_size_bytes", "INTEGER")?;
-        ensure_column(&conn, "jobs", "previous_output_sha256", "TEXT")?;
-        ensure_column(&conn, "jobs", "previous_output_modified_at", "TEXT")?;
-        ensure_column(&conn, "jobs", "source_job_name", "TEXT")?;
-        ensure_column(&conn, "jobs", "source_document_name", "TEXT")?;
-        conn.execute(
-            r#"
-            INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
-            VALUES (2, 'capture_mode_columns', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-            "#,
-            [],
-        )?;
-        Ok(())
-    }
-
-    fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
-        self.conn
-            .lock()
-            .map_err(|err| anyhow!("database lock poisoned: {err}"))
     }
 }
 
-fn insert_event_tx(
-    tx: &Transaction<'_>,
-    job_id: &str,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AttemptRecord {
+    id: u64,
+    job_id: String,
+    attempt_no: i64,
     status: JobStatus,
-    message: &str,
-    details_json: Option<&str>,
-    timestamp: &str,
-) -> Result<()> {
-    tx.execute(
-        r#"
-        INSERT INTO job_events (job_id, status, message, details_json, created_at)
-        VALUES (?1, ?2, ?3, ?4, ?5)
-        "#,
-        params![job_id, status.as_str(), message, details_json, timestamp],
-    )?;
+    started_at: String,
+    finished_at: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredWebhookDelivery {
+    id: u64,
+    job_id: String,
+    event: String,
+    url: String,
+    attempt: i64,
+    status_code: Option<i64>,
+    response_body: Option<String>,
+    error: Option<String>,
+    created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WebhookOutboxRecord {
+    id: u64,
+    job_id: String,
+    event: String,
+    url: String,
+    payload_json: String,
+    status: String,
+    attempts: i64,
+    max_attempts: i64,
+    next_attempt_at: String,
+    last_error: Option<String>,
+    created_at: String,
+    updated_at: String,
+    delivered_at: Option<String>,
+}
+
+impl WebhookOutboxRecord {
+    fn into_outbox_item(self) -> Result<WebhookOutboxItem> {
+        Ok(WebhookOutboxItem {
+            id: self.id as i64,
+            job_id: self.job_id,
+            event: self.event,
+            url: self.url,
+            payload_json: self.payload_json,
+            attempts: self.attempts,
+            max_attempts: self.max_attempts,
+            next_attempt_at: parse_stored_time(&self.next_attempt_at)?,
+        })
+    }
+}
+
+fn database_registry_key(path: &Path) -> Result<PathBuf> {
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let Some(parent) = path.parent() else {
+        return Ok(path);
+    };
+    fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create database dir {}", parent.display()))?;
+    let parent = fs::canonicalize(parent)
+        .with_context(|| format!("failed to canonicalize database dir {}", parent.display()))?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("database path has no file name: {}", path.display()))?;
+    Ok(parent.join(file_name))
+}
+
+fn next_sequence(tx: &redb::WriteTransaction, name: &str) -> Result<u64> {
+    let mut table = tx.open_table(SEQUENCES)?;
+    let next = table.get(name)?.map(|value| value.value() + 1).unwrap_or(1);
+    table.insert(name, next)?;
+    Ok(next)
+}
+
+fn put_webhook_outbox(tx: &redb::WriteTransaction, item: &WebhookOutboxRecord) -> Result<()> {
+    let bytes = encode(item)?;
+    let mut table = tx.open_table(WEBHOOK_OUTBOX)?;
+    table.insert(item.id, bytes.as_slice())?;
     Ok(())
 }
 
-fn row_to_job(row: &Row<'_>) -> rusqlite::Result<Job> {
-    let status: String = row.get("status")?;
-    let created_at: String = row.get("created_at")?;
-    let updated_at: String = row.get("updated_at")?;
-    Ok(Job {
-        id: row.get("id")?,
-        name: row.get("name")?,
-        printer: row.get("printer")?,
-        status: parse_status(&status)?,
-        original_filename: row.get("original_filename")?,
-        file_path: row.get("file_path")?,
-        metadata_path: row.get("metadata_path")?,
-        content_type: row.get("content_type")?,
-        size_bytes: row.get("size_bytes")?,
-        idempotency_key: row.get("idempotency_key")?,
-        webhook_url: row.get("webhook_url")?,
-        attempts: row.get("attempts")?,
-        max_attempts: row.get("max_attempts")?,
-        last_error: row.get("last_error")?,
-        created_at: parse_sql_time(&created_at)?,
-        updated_at: parse_sql_time(&updated_at)?,
-        queued_at: optional_time(row, "queued_at")?,
-        started_at: optional_time(row, "started_at")?,
-        completed_at: optional_time(row, "completed_at")?,
-        canceled_at: optional_time(row, "canceled_at")?,
-        storage_mode: row.get("storage_mode")?,
-        output_path: row.get("output_path")?,
-        output_filename: row.get("output_filename")?,
-        output_sha256: row.get("output_sha256")?,
-        previous_output_exists: optional_bool(row, "previous_output_exists")?,
-        previous_output_size_bytes: row.get("previous_output_size_bytes")?,
-        previous_output_sha256: row.get("previous_output_sha256")?,
-        previous_output_modified_at: row.get("previous_output_modified_at")?,
-        source_job_name: row.get("source_job_name")?,
-        source_document_name: row.get("source_document_name")?,
-    })
+fn get_webhook_outbox(tx: &redb::WriteTransaction, id: u64) -> Result<WebhookOutboxRecord> {
+    let table = tx.open_table(WEBHOOK_OUTBOX)?;
+    let Some(value) = table.get(id)? else {
+        return Err(anyhow!("webhook outbox item not found: {id}"));
+    };
+    decode(value.value())
 }
 
-fn row_to_event(row: &Row<'_>) -> rusqlite::Result<JobEvent> {
-    let status: String = row.get("status")?;
-    let created_at: String = row.get("created_at")?;
-    Ok(JobEvent {
-        id: row.get("id")?,
-        job_id: row.get("job_id")?,
-        status: parse_status(&status)?,
-        message: row.get("message")?,
-        details_json: row.get("details_json")?,
-        created_at: parse_sql_time(&created_at)?,
-    })
+fn insert_webhook_due(tx: &redb::WriteTransaction, item: &WebhookOutboxRecord) -> Result<()> {
+    if item.status != "pending" {
+        return Ok(());
+    }
+    let mut table = tx.open_table(WEBHOOK_DUE)?;
+    let key = webhook_due_key(item);
+    table.insert(key.as_str(), item.id)?;
+    Ok(())
 }
 
-fn row_to_printer(row: &Row<'_>) -> rusqlite::Result<Printer> {
-    let created_at: String = row.get("created_at")?;
-    let updated_at: String = row.get("updated_at")?;
-    let enabled: i64 = row.get("enabled")?;
-    Ok(Printer {
-        name: row.get("name")?,
-        driver: row.get("driver")?,
-        uri: row.get("uri")?,
-        enabled: enabled != 0,
-        created_at: parse_sql_time(&created_at)?,
-        updated_at: parse_sql_time(&updated_at)?,
-    })
+fn remove_webhook_due(tx: &redb::WriteTransaction, item: &WebhookOutboxRecord) -> Result<()> {
+    let mut table = tx.open_table(WEBHOOK_DUE)?;
+    let key = webhook_due_key(item);
+    table.remove(key.as_str())?;
+    Ok(())
 }
 
-fn row_to_webhook_outbox(row: &Row<'_>) -> rusqlite::Result<WebhookOutboxItem> {
-    let next_attempt_at: String = row.get("next_attempt_at")?;
-    Ok(WebhookOutboxItem {
-        id: row.get("id")?,
-        job_id: row.get("job_id")?,
-        event: row.get("event")?,
-        url: row.get("url")?,
-        payload_json: row.get("payload_json")?,
-        attempts: row.get("attempts")?,
-        max_attempts: row.get("max_attempts")?,
-        next_attempt_at: parse_sql_time(&next_attempt_at)?,
-    })
-}
-
-fn parse_status(value: &str) -> rusqlite::Result<JobStatus> {
-    JobStatus::from_str(value).map_err(|err| conversion_error(err.to_string()))
-}
-
-fn parse_sql_time(value: &str) -> rusqlite::Result<chrono::DateTime<Utc>> {
-    parse_time(value).map_err(|err| conversion_error(err.to_string()))
-}
-
-fn optional_time(row: &Row<'_>, column: &str) -> rusqlite::Result<Option<chrono::DateTime<Utc>>> {
-    let value: Option<String> = row.get(column)?;
-    value.as_deref().map(parse_sql_time).transpose()
-}
-
-fn optional_bool(row: &Row<'_>, column: &str) -> rusqlite::Result<Option<bool>> {
-    let value: Option<i64> = row.get(column)?;
-    Ok(value.map(|v| v != 0))
-}
-
-/// Add `column` to `table` if it does not already exist. Idempotent so both
-/// fresh and pre-existing databases converge. `table`/`column`/`decl` are
-/// compile-time literals from this module, never user input, so the inline
-/// formatting is safe.
-fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let existing: Vec<String> = stmt
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(stmt);
-    if !existing.iter().any(|name| name == column) {
-        conn.execute(
-            &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
-            [],
-        )?;
+fn remove_webhooks_for_job(tx: &redb::WriteTransaction, job_id: &str) -> Result<()> {
+    let ids = {
+        let table = tx.open_table(WEBHOOK_OUTBOX)?;
+        let mut ids = Vec::new();
+        for row in table.iter()? {
+            let item = decode::<WebhookOutboxRecord>(row?.1.value())?;
+            if item.job_id == job_id {
+                ids.push(item.id);
+            }
+        }
+        ids
+    };
+    for id in ids {
+        let item = get_webhook_outbox(tx, id)?;
+        remove_webhook_due(tx, &item)?;
+        let mut table = tx.open_table(WEBHOOK_OUTBOX)?;
+        table.remove(id)?;
     }
     Ok(())
 }
 
-fn conversion_error(message: String) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(
-        0,
-        Type::Text,
-        Box::new(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            message,
-        )),
+fn remove_child_records(
+    tx: &redb::WriteTransaction,
+    by_parent: TableDefinition<&str, u64>,
+    records: TableDefinition<u64, &[u8]>,
+    parent_id: &str,
+) -> Result<()> {
+    let prefix = job_child_prefix(parent_id);
+    let end = prefix_end(&prefix);
+    let mut entries = Vec::new();
+    {
+        let table = tx.open_table(by_parent)?;
+        for row in table.range(prefix.as_str()..end.as_str())? {
+            let row = row?;
+            entries.push((row.0.value().to_string(), row.1.value()));
+        }
+    }
+    for (key, id) in entries {
+        {
+            let mut table = tx.open_table(by_parent)?;
+            table.remove(key.as_str())?;
+        }
+        {
+            let mut table = tx.open_table(records)?;
+            table.remove(id)?;
+        }
+    }
+    Ok(())
+}
+
+fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    serde_json::to_vec(value).context("failed to encode database value")
+}
+
+fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    serde_json::from_slice(bytes).context("failed to decode database value")
+}
+
+fn parse_stored_time(value: &str) -> Result<chrono::DateTime<Utc>> {
+    Ok(chrono::DateTime::parse_from_rfc3339(value)?.with_timezone(&Utc))
+}
+
+fn job_created_key(job: &Job) -> String {
+    format!("{}\0{}", format_time(job.created_at), job.id)
+}
+
+fn job_status_created_key(job: &Job) -> String {
+    format!(
+        "{}\0{}\0{}",
+        job.status.as_str(),
+        format_time(job.created_at),
+        job.id
     )
+}
+
+fn job_queue_key(job: &Job) -> String {
+    let queued_at = job.queued_at.unwrap_or(job.created_at);
+    format!(
+        "{}\0{}\0{}",
+        format_time(queued_at),
+        format_time(job.created_at),
+        job.id
+    )
+}
+
+fn job_terminal_updated_key(job: &Job) -> String {
+    format!("terminal\0{}\0{}", format_time(job.updated_at), job.id)
+}
+
+fn webhook_due_key(item: &WebhookOutboxRecord) -> String {
+    format!("due\0{}\0{:020}", item.next_attempt_at, item.id)
+}
+
+fn job_child_prefix(job_id: &str) -> String {
+    format!("{job_id}\0")
+}
+
+fn job_child_key(job_id: &str, id: u64) -> String {
+    format!("{job_id}\0{id:020}")
+}
+
+fn prefix_end(prefix: &str) -> String {
+    format!("{prefix}{}", high_suffix())
+}
+
+fn high_suffix() -> &'static str {
+    "\u{10ffff}"
 }
 
 #[cfg(test)]
@@ -1117,6 +1489,7 @@ mod tests {
             "job_test"
         );
 
+        drop(db);
         let _ = fs::remove_file(db_path);
     }
 
@@ -1142,10 +1515,40 @@ mod tests {
 
         assert!(error.to_string().contains("unknown or disabled printer"));
 
+        drop(db);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn queued_jobs_are_ordered_by_queue_time() {
+        let db_path = temp_db_path();
+        let db = Db::open(&db_path).unwrap();
+        db.upsert_printer("default", "system", None, true).unwrap();
+        for id in ["job_a", "job_b"] {
+            db.create_job(CreateJobRecord {
+                id: id.to_string(),
+                name: None,
+                printer: "default".to_string(),
+                original_filename: Some(format!("{id}.pdf")),
+                file_path: format!("data/files/jobs/{id}/input.pdf"),
+                metadata_path: format!("data/files/jobs/{id}/metadata.json"),
+                content_type: Some("application/pdf".to_string()),
+                size_bytes: 4,
+                idempotency_key: None,
+                webhook_url: None,
+                max_attempts: 3,
+            })
+            .unwrap();
+        }
+        let jobs = db.queued_jobs(10).unwrap();
+        assert_eq!(jobs[0].id, "job_a");
+        assert_eq!(jobs[1].id, "job_b");
+
+        drop(db);
         let _ = fs::remove_file(db_path);
     }
 
     fn temp_db_path() -> PathBuf {
-        std::env::temp_dir().join(format!("printdog-test-{}.db", uuid::Uuid::new_v4()))
+        std::env::temp_dir().join(format!("printdog-test-{}.redb", uuid::Uuid::new_v4()))
     }
 }

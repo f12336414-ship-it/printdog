@@ -108,7 +108,7 @@
 - mock filter 写一个 50 KB PDF 帧到 `\\.\pipe\printdog\spool\<uuid>`，daemon 能：
   1. 接收并解帧
   2. 落盘到 `data/files/jobs/<job_id>/`
-  3. 写入 SQLite，状态从 `Received` → `Stored` → `Queued`
+  3. 写入 redb，状态从 `Received` → `Stored` → `Queued`
   4. worker 拿到（dry-run 模式直接 completed）
   5. webhook 触发（如果配了）
 - `scripts/e2e.ps1` 新增的 v4 pipe smoke 用例通过

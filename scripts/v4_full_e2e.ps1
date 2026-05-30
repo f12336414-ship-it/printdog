@@ -206,7 +206,7 @@ Add-Summary "§0 prerequisites" $prereqStatus $prereqNote
 # Why this exists: P3-6 first real-machine run got blocked because a
 # successful job from a prior session left a spool entry in
 # `Error, Printing, Retained` at queue position 1. The v4 filter wrote a
-# valid frame to the daemon (job landed in SQLite), but it never wrote the
+# valid frame to the daemon (job landed in redb), but it never wrote the
 # spooler-facing IPrintWriteStream output that the v4 pipeline expects,
 # so the spooler kept the spool file Retained and tried to retry it forever.
 # Every retry loaded the DLL, called ClassFactory::CreateInstance, then

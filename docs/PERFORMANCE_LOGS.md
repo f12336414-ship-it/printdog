@@ -102,7 +102,7 @@ worker 处理 job 的总耗时。重点看：
 
 - `perf ipp.read_body.duration_ms` 高：慢在 Windows 打印栈到 PrintDog 的传输/渲染，常见于 PWG Raster 或大图。
 - `perf job.create.persist_ms` 高：慢在磁盘写入或杀毒软件扫描。
-- `perf job.create.db_create_ms` 高：慢在 SQLite 写入、锁等待或磁盘。
+- `perf job.create.db_create_ms` 高：慢在 redb 写入、锁等待或磁盘。
 - `perf worker.claim.queue_wait_ms` 高：慢在排队或 worker 未及时唤醒。
 - `perf print.dispatch.duration_ms` 高：慢在实际打印命令、系统关联程序、物理打印机或后端转换。
 - `perf worker.process.total_since_created_ms` 高但前面都低：通常是 webhook、重试、打印失败恢复或外部程序阻塞。

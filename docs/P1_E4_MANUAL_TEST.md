@@ -204,7 +204,7 @@ echo "EXITCODE=$LASTEXITCODE"
 
 ## 4. 测试 B：手动打印端到端
 
-这是 P1 链路的最终验证：应用 → spooler → filter → pipe → daemon → SQLite → completed job。
+这是 P1 链路的最终验证：应用 → spooler → filter → pipe → daemon → redb → completed job。
 
 ### 4.1 准备 daemon 配置
 
@@ -506,7 +506,7 @@ pnputil /delete-driver oemNN.inf /uninstall /force
 不应该发生。如果遇到：
 
 1. 收 daemon 完整 stderr（`06_daemon.log`）
-2. 收 `data/printdog.db`（zip 后报告）
+2. 收 `data/printdog.redb`（zip 后报告）
 3. `printdog --config printdog.toml jobs --limit 50` 输出
 4. **不要重启 daemon**，先报告
 

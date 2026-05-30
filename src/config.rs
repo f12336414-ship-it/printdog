@@ -100,7 +100,7 @@ impl Config {
         }
         if let Ok(value) = env::var("PRINTDOG_DATA_DIR") {
             self.database.path = PathBuf::from(&value)
-                .join("printdog.db")
+                .join("printdog.redb")
                 .to_string_lossy()
                 .to_string();
             self.storage.path = PathBuf::from(value)
@@ -111,7 +111,7 @@ impl Config {
         if let Ok(value) =
             env::var("PRINTDOG_DATABASE_URL").or_else(|_| env::var("PRINTDOG_DATABASE_PATH"))
         {
-            self.database.path = value.trim_start_matches("sqlite://").to_string();
+            self.database.path = value.trim_start_matches("redb://").to_string();
         }
         if let Ok(value) = env::var("PRINTDOG_STORAGE_DIR") {
             self.storage.path = value;
@@ -275,7 +275,7 @@ impl Config {
 
     fn normalize_paths(&mut self) {
         if self.database.path.is_empty() {
-            self.database.path = "data/printdog.db".to_string();
+            self.database.path = "data/printdog.redb".to_string();
         }
         if self.storage.path.is_empty() {
             self.storage.path = "data/files".to_string();
@@ -339,7 +339,7 @@ impl Default for ServerConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DatabaseConfig {
-    #[serde(default = "default_sqlite_driver")]
+    #[serde(default = "default_redb_driver")]
     pub driver: String,
     #[serde(default = "default_database_path")]
     pub path: String,
@@ -348,7 +348,7 @@ pub struct DatabaseConfig {
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
-            driver: default_sqlite_driver(),
+            driver: default_redb_driver(),
             path: default_database_path(),
         }
     }
@@ -373,14 +373,14 @@ impl Default for StorageConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueConfig {
-    #[serde(default = "default_sqlite_driver")]
+    #[serde(default = "default_redb_driver")]
     pub driver: String,
 }
 
 impl Default for QueueConfig {
     fn default() -> Self {
         Self {
-            driver: default_sqlite_driver(),
+            driver: default_redb_driver(),
         }
     }
 }
@@ -703,8 +703,8 @@ fn default_body_limit_bytes() -> usize {
     512 * 1024 * 1024
 }
 
-fn default_sqlite_driver() -> String {
-    "sqlite".to_string()
+fn default_redb_driver() -> String {
+    "redb".to_string()
 }
 
 fn default_local_driver() -> String {
@@ -712,7 +712,7 @@ fn default_local_driver() -> String {
 }
 
 fn default_database_path() -> String {
-    "data/printdog.db".to_string()
+    "data/printdog.redb".to_string()
 }
 
 fn default_storage_path() -> String {

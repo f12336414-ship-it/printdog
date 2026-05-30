@@ -8,7 +8,7 @@ printdog 第一版先做轻量、稳定的服务端，不做虚拟打印机、�
 
 - 单机部署
 - 单 binary
-- 默认 SQLite
+- 默认 redb
 - 本地文件存储
 - REST API 提交和查询任务
 - CLI 提交、查询、取消、重试任务
@@ -24,7 +24,7 @@ CLI / API Client
 Rust HTTP Server
   |
   v
-SQLite
+redb
   |
   v
 Local File Storage
@@ -41,7 +41,7 @@ IPP / CUPS / Platform Print Command
 1. 配置系统
    - `printdog.toml`
    - 环境变量覆盖
-   - 默认 SQLite + 本地存储
+   - 默认 redb + 本地存储
    - 预留 store、queue、storage driver 配置
 
 2. HTTP API
@@ -65,7 +65,7 @@ IPP / CUPS / Platform Print Command
    printdog health
    ```
 
-4. SQLite 数据层
+4. redb 数据层
    - `jobs`
    - `job_events`
    - `printers`
@@ -75,7 +75,7 @@ IPP / CUPS / Platform Print Command
 5. 本地文件存储
    ```text
    data/
-     printdog.db
+     printdog.redb
      files/
        jobs/
          job_123/
@@ -84,7 +84,7 @@ IPP / CUPS / Platform Print Command
    ```
 
 6. 持久化队列
-   - SQLite `jobs` 表作为默认队列
+   - redb jobs 记录作为默认队列
    - worker 后台领取 `queued` 任务
    - 同一台打印机默认串行
    - 不同打印机可并发
@@ -138,7 +138,7 @@ IPP / CUPS / Platform Print Command
 ## 交付顺序
 
 1. 项目骨架和配置加载
-2. SQLite schema 和数据访问接口
+2. redb schema 和数据访问接口
 3. 文件上传和任务创建 API
 4. 后台 worker 消费队列
 5. 基础打印适配

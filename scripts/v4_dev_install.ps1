@@ -852,7 +852,7 @@ function Get-ConfigSection([string]$Content, [string]$SectionName) {
 }
 
 function New-DaemonConfig([string]$ConfigPath, [string]$Root, [string]$ExistingCaptureSection = "") {
-    $dataDir = To-TomlPath (Join-Path $Root "data\printdog.db")
+    $dataDir = To-TomlPath (Join-Path $Root "data\printdog.redb")
     $filesDir = To-TomlPath (Join-Path $Root "files")
     # v4-friendly defaults:
     #   pipe.enabled         = true   ← required for v4 filter ↔ daemon
@@ -866,7 +866,7 @@ port = 631
 body_limit_bytes = 536870912
 
 [database]
-driver = "sqlite"
+driver = "redb"
 path = "$dataDir"
 
 [storage]
@@ -874,7 +874,7 @@ driver = "local"
 path = "$filesDir"
 
 [queue]
-driver = "sqlite"
+driver = "redb"
 
 [worker]
 enabled = true
@@ -932,6 +932,8 @@ function Test-V4FriendlyDaemonConfig([string]$Content) {
 
     $requiredPatterns = @(
         '(?ms)^\s*\[server\][^\[]*?host\s*=\s*"?127\.0\.0\.1"?',
+        '(?ms)^\s*\[database\][^\[]*?driver\s*=\s*"?redb"?',
+        '(?ms)^\s*\[queue\][^\[]*?driver\s*=\s*"?redb"?',
         '(?ms)^\s*\[ipp\][^\[]*?enabled\s*=\s*false',
         '(?ms)^\s*\[pipe\][^\[]*?enabled\s*=\s*true',
         '(?ms)^\s*\[security\][^\[]*?require_auth\s*=\s*false'
@@ -1033,7 +1035,7 @@ re-run with -SkipDaemonAutoStart.
         Write-Host "    Keeping existing $configPath (use -ForceConfig to overwrite)"
         $existing = Get-Content $configPath -Raw -ErrorAction SilentlyContinue
         if (-not (Test-V4FriendlyDaemonConfig $existing)) {
-            throw "Existing $configPath is not v4-friendly ([server].host=127.0.0.1, [ipp].enabled=false, [pipe].enabled=true, [security].require_auth=false are required). Re-run with -ForceConfig to rewrite the config, or edit the file by hand."
+            throw "Existing $configPath is not v4-friendly ([database].driver=redb, [queue].driver=redb, [server].host=127.0.0.1, [ipp].enabled=false, [pipe].enabled=true, [security].require_auth=false are required). Re-run with -ForceConfig to rewrite the config, or edit the file by hand."
         }
     } else {
         $preservedCapture = ""

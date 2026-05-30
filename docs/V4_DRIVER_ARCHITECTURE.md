@@ -257,7 +257,7 @@ src/
 ├── ipp.rs               IPP source（现有）
 ├── services/
 │   └── job_service.rs   应用编排（现有）
-├── db.rs                SQLite 持久化
+├── db.rs                redb 持久化
 ├── storage.rs           本地文件
 ├── worker.rs            队列消费
 ├── print.rs             派发策略
@@ -349,7 +349,7 @@ pub struct LimitGuards {
 ┌──────────▼───────────────┐
 │ Worker + Dispatcher      │  worker.rs + print.rs
 └──────────┬───────────────┘
-           │ EventBus trait（v1.0 用 SQLite outbox）
+           │ EventBus trait（v1.0 用 redb outbox）
 ┌──────────▼───────────────┐
 │ Notifier                 │  webhook.rs
 └──────────────────────────┘

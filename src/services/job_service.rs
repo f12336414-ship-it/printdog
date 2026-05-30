@@ -681,7 +681,7 @@ mod tests {
         let root = test_root("allowed-local-path");
         let allowed = root.join("allowed");
         let storage_root = root.join("files");
-        let db_path = root.join("data").join("printdog.db");
+        let db_path = root.join("data").join("printdog.redb");
         tokio::fs::create_dir_all(&allowed).await.unwrap();
         let source = allowed.join("invoice.pdf");
         tokio::fs::write(&source, b"%PDF-1.7\nbody").await.unwrap();
@@ -718,7 +718,7 @@ mod tests {
         let allowed = root.join("allowed");
         let outside = root.join("outside");
         let storage_root = root.join("files");
-        let db_path = root.join("data").join("printdog.db");
+        let db_path = root.join("data").join("printdog.redb");
         tokio::fs::create_dir_all(&allowed).await.unwrap();
         tokio::fs::create_dir_all(&outside).await.unwrap();
         let source = outside.join("invoice.pdf");
@@ -754,7 +754,7 @@ mod tests {
     async fn completed_capture_job_enqueues_terminal_webhook() {
         let root = test_root("capture-webhook");
         let storage_root = root.join("files");
-        let db_path = root.join("data").join("printdog.db");
+        let db_path = root.join("data").join("printdog.redb");
         let db = Db::open(&db_path).unwrap();
 
         let mut config = Config::default();

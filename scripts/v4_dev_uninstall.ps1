@@ -13,7 +13,7 @@ PrintDog left on the machine:
   6. Remove legacy PrintDog firewall rules.
   7. Remove the machine PRINTDOG_CONFIG environment variable.
   8. Delete the install directory (C:\printdog) and %ProgramData%\printdog,
-     including the SQLite DB, captured PDFs, logs, and config.
+     including the redb database, captured PDFs, logs, and config.
 
 The script self-elevates via UAC when not already running as admin.
 

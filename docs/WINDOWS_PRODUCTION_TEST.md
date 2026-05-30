@@ -69,15 +69,15 @@ port = 631
 body_limit_bytes = 536870912
 
 [database]
-driver = "sqlite"
-path = "C:/printdog/data/printdog.db"
+driver = "redb"
+path = "C:/printdog/data/printdog.redb"
 
 [storage]
 driver = "local"
 path = "C:/printdog/files"
 
 [queue]
-driver = "sqlite"
+driver = "redb"
 
 [worker]
 enabled = true
@@ -484,7 +484,7 @@ args = ["--printer", "{printer}", "--file", "{file}", "--job-id", "{job_id}"]
 
 必须一起备份：
 
-- `C:\printdog\data\printdog.db`
+- `C:\printdog\data\printdog.redb`
 - `C:\printdog\files\jobs\`
 
 这两个是一组数据，恢复时要保持一致。

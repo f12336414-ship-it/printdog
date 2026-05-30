@@ -32,7 +32,7 @@ src/config.rs                    TOML/env 配置模型
 src/api.rs                       REST API，multipart 上传，job 查询/取消/重试
 src/ipp.rs                       IPP 虚拟打印入口，支持 Print-Job、Create-Job、Send-Document 等
 src/services/job_service.rs      应用层编排：校验 printer、幂等、落盘、入库
-src/db.rs                        SQLite schema、迁移、job/printer/event/outbox 操作
+src/db.rs                        redb 持久化、job/printer/event/outbox 操作
 src/storage.rs                   本地文件存储，tmp upload、job 目录、metadata
 src/worker.rs                    队列 worker，支持即时唤醒 QueueSignal
 src/print.rs                     dry-run/system/command 打印分发
@@ -80,7 +80,7 @@ scripts/package-windows.ps1      打 Windows zip 包
   - metadata 写入 `metadata.json`
   - tmp 上传放到 `[storage].path/tmp`
 - 数据库：
-  - SQLite
+  - redb
   - jobs、job_events、printers、job_attempts、webhook_outbox、webhook_deliveries
 - worker：
   - 已从单纯轮询改成 `QueueSignal` 即时唤醒
@@ -360,7 +360,7 @@ perf worker.process       worker 总处理耗时
 ```text
 api/ipp        协议入口
 JobService     应用编排
-Db             SQLite 持久化
+Db             redb 持久化
 storage        文件持久化
 worker         队列消费
 print          打印分发策略

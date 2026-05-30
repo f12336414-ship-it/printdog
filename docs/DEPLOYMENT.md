@@ -1,6 +1,6 @@
 # printdog 打包和部署
 
-本文档覆盖 V1 的单机部署方式：一个 `printdog` binary、SQLite 元数据、本地文件存储、后台 worker 和可选 webhook。
+本文档覆盖 V1 的单机部署方式：一个 `printdog` binary、redb 元数据、本地文件存储、后台 worker 和可选 webhook。
 
 ## 运行环境
 
@@ -48,8 +48,8 @@ Copy-Item printdog.example.toml printdog.toml
 
 ```toml
 [database]
-driver = "sqlite"
-path = "data/printdog.db"
+driver = "redb"
+path = "data/printdog.redb"
 
 [storage]
 driver = "local"
@@ -116,7 +116,7 @@ Windows 会忽略 `Add-Printer -Name`，打印机名称由 IPP 属性里的 `pri
 
 ```text
 data/
-  printdog.db
+  printdog.redb
   files/
     jobs/
       job_xxx/
@@ -125,7 +125,7 @@ data/
     tmp/
 ```
 
-生产部署时应备份整个 `data/` 目录。SQLite 数据库和 `files/jobs/` 里的 PDF 是一组数据，恢复时需要保持一致。
+生产部署时应备份整个 `data/` 目录。redb 数据库和 `files/jobs/` 里的 PDF 是一组数据，恢复时需要保持一致。
 
 ## 生产安全
 
@@ -180,7 +180,7 @@ printdog --api-token "$PRINTDOG_API_TOKEN" jobs
 
 ## webhook outbox
 
-任务进入 `completed`、`failed` 或 `canceled` 后，webhook 会先写入 SQLite `webhook_outbox`，再由后台投递 worker 发送。服务重启后，未送达的 pending webhook 会继续投递。每次投递尝试会写入 `webhook_deliveries`。
+任务进入 `completed`、`failed` 或 `canceled` 后，webhook 会先写入 redb outbox，再由后台投递 worker 发送。服务重启后，未送达的 pending webhook 会继续投递。每次投递尝试会写入 `webhook_deliveries`。
 
 ```toml
 [webhook]
@@ -214,7 +214,7 @@ cleanup_batch_size = 100
 - `PRINTDOG_PORT`: 监听端口
 - `PRINTDOG_BODY_LIMIT_BYTES`: 上传请求体大小上限，默认 512 MiB
 - `PRINTDOG_DATA_DIR`: 同时设置数据库和文件存储根目录
-- `PRINTDOG_DATABASE_PATH`: SQLite 文件路径
+- `PRINTDOG_DATABASE_PATH`: redb 文件路径
 - `PRINTDOG_STORAGE_DIR`: 文件存储目录
 - `PRINTDOG_API_URL`: CLI 默认服务地址
 - `PRINTDOG_API_TOKEN`: 服务端和 CLI 共用的 API token
@@ -313,7 +313,7 @@ LocalSystem 账户运行、不依赖 Print Spooler、崩溃后自动重启。`in
 - `cargo test` 通过。
 - `printdog.toml` 中真实打印机已配置。
 - 生产暴露前已设置 `security.require_auth = true` 和高强度 `api_token`。
-- 首次生产运行前已用 `dry-run` 提交 PDF 验证 API、SQLite 和文件存储。
+- 首次生产运行前已用 `dry-run` 提交 PDF 验证 API、redb 和文件存储。
 - `data/` 已纳入备份。
 - webhook 目标可访问，并已确认 outbox 和失败投递记录会写入数据库。
 - 保留期清理策略符合业务审计要求。

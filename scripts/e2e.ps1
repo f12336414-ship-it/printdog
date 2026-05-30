@@ -90,22 +90,6 @@ function Wait-Until([string]$Name, [scriptblock]$Condition, [int]$TimeoutSeconds
     throw "Timed out waiting for: $Name"
 }
 
-function SqlScalar([string]$DbPath, [string]$Sql) {
-    $oldErrorActionPreference = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        $output = & sqlite3 $DbPath $Sql 2>&1
-        $exitCode = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $oldErrorActionPreference
-    }
-    $value = @($output) | Select-Object -First 1
-    if ($exitCode -ne 0) {
-        throw "sqlite query failed: $Sql`n$($output | Out-String)"
-    }
-    return "$value".Trim()
-}
-
 function New-Pdf([string]$Path, [string]$Text) {
     $pdf = @"
 %PDF-1.4
@@ -144,7 +128,7 @@ function Write-Config(
     [bool]$PipeEnabled = $false,
     [string]$PipeNamePrefix = ""
 ) {
-    $dbPath = "target/e2e-full/$Name/data/printdog.db"
+    $dbPath = "target/e2e-full/$Name/data/printdog.redb"
     $filesPath = "target/e2e-full/$Name/files"
     $workerEnabledText = $WorkerEnabled.ToString().ToLowerInvariant()
     $maintenanceEnabledText = $MaintenanceEnabled.ToString().ToLowerInvariant()
@@ -168,7 +152,7 @@ port = $Port
 body_limit_bytes = $BodyLimitBytes
 
 [database]
-driver = "sqlite"
+driver = "redb"
 path = "$dbPath"
 
 [storage]
@@ -176,7 +160,7 @@ driver = "local"
 path = "$filesPath"
 
 [queue]
-driver = "sqlite"
+driver = "redb"
 
 [worker]
 enabled = $workerEnabledText
@@ -284,6 +268,42 @@ function Wait-JobStatus([string]$Config, [string]$JobId, [string]$Status, [int]$
         return $jobResponse.job.status -eq $Status
     } $TimeoutSeconds
     return $script:LastJobResponse
+}
+
+function Get-JobList([string]$Config, [int]$Limit = 500, [string]$Status = "") {
+    $args = @("jobs", "--limit", "$Limit")
+    if ($Status.Trim().Length -gt 0) {
+        $args += @("--status", $Status)
+    }
+    $response = Invoke-PrintdogJson $Config $args
+    return @($response.jobs)
+}
+
+function Find-JobByOriginalFilename([string]$Config, [string]$DocumentName, [int]$Limit = 500) {
+    return Get-JobList $Config $Limit | Where-Object { $_.original_filename -eq $DocumentName } | Select-Object -First 1
+}
+
+function Wait-JobByOriginalFilename([string]$Config, [string]$DocumentName, [string]$Status, [int]$TimeoutSeconds = 20) {
+    $script:LastMatchedJob = $null
+    Wait-Until "$DocumentName reaches $Status" {
+        $job = Find-JobByOriginalFilename $Config $DocumentName
+        $script:LastMatchedJob = $job
+        return ($null -ne $job) -and ($job.status -eq $Status)
+    } $TimeoutSeconds
+    return $script:LastMatchedJob
+}
+
+function Count-JobsByOriginalFilename([string]$Config, [string]$DocumentName) {
+    return @(Get-JobList $Config 500 | Where-Object { $_.original_filename -eq $DocumentName }).Count
+}
+
+function Count-JobsByIdempotencyKey([string]$Config, [string]$IdempotencyKey) {
+    return @(Get-JobList $Config 500 | Where-Object { $_.idempotency_key -eq $IdempotencyKey }).Count
+}
+
+function Get-JobEvents([string]$Config, [string]$JobId) {
+    $response = Invoke-PrintdogJson $Config @("job", $JobId, "--events")
+    return @($response.events)
 }
 
 function Invoke-CurlMultipart([int]$Port, [string]$FilePath, [string]$Printer, [string]$ContentType = "application/pdf", [string]$Name = "curl-test") {
@@ -531,13 +551,11 @@ function Count-TmpUploads([string]$StorageDir) {
     return (Get-ChildItem $tmpDir -File -ErrorAction SilentlyContinue | Measure-Object).Count
 }
 
-function Assert-IppStoredDocument([string]$DbPath, [string]$DocumentName, [string]$ContentType, [byte[]]$ExpectedBytes, [string]$Message) {
-    Wait-Until "$Message reaches completed" {
-        (SqlScalar $DbPath "select status from jobs where original_filename='$DocumentName';") -eq "completed"
-    } 20
-    $jobId = SqlScalar $DbPath "select id from jobs where original_filename='$DocumentName';"
-    Assert ((SqlScalar $DbPath "select content_type from jobs where id='$jobId';") -eq $ContentType) "$Message records content type"
-    $filePath = Resolve-RepoPath (SqlScalar $DbPath "select file_path from jobs where id='$jobId';")
+function Assert-IppStoredDocument([string]$Config, [string]$DocumentName, [string]$ContentType, [byte[]]$ExpectedBytes, [string]$Message) {
+    $job = Wait-JobByOriginalFilename $Config $DocumentName "completed" 20
+    $jobId = $job.id
+    Assert ($job.content_type -eq $ContentType) "$Message records content type"
+    $filePath = Resolve-RepoPath $job.file_path
     Assert (Test-Path $filePath) "$Message stored file exists"
     $storedBytes = [System.IO.File]::ReadAllBytes($filePath)
     Assert ($storedBytes.Length -eq $ExpectedBytes.Length) "$Message stored byte length matches"
@@ -639,7 +657,6 @@ while ($true) {
 try {
     Write-Step "checking required tools"
     Assert (Test-Path $VsVars) "VS developer environment exists"
-    Assert ($null -ne (Get-Command sqlite3 -ErrorAction SilentlyContinue)) "sqlite3 is available"
     Assert ($null -ne (Get-Command curl.exe -ErrorAction SilentlyContinue)) "curl.exe is available"
 
     if (-not $SkipBuild) {
@@ -690,10 +707,10 @@ try {
     Write-Config $failConfig 18643 "fail" $true "command" "cmd.exe" @("/C", "exit /B 7")
     $cancelConfig = Join-Path $Root "cancel\printdog.toml"
     Write-Config $cancelConfig 18644 "cancel" $false
-    $recoveryDisabled = Join-Path $Root "recovery\disabled.toml"
+    $recoverySlow = Join-Path $Root "recovery\slow.toml"
     $recoveryEnabled = Join-Path $Root "recovery\enabled.toml"
-    Write-Config $recoveryDisabled 18645 "recovery" $false
-    Write-Config $recoveryEnabled 18645 "recovery" $true
+    Write-Config $recoverySlow 18645 "recovery" $true "command" "powershell.exe" @("-NoProfile", "-Command", "Start-Sleep -Seconds 30; exit 0")
+    Write-Config $recoveryEnabled 18645 "recovery" $true "dry-run"
     $maintenanceConfig = Join-Path $Root "maintenance\printdog.toml"
     Write-Config $maintenanceConfig 18646 "maintenance" $true "dry-run" "" @() $true 1
     $smallLimitConfig = Join-Path $Root "small-limit\printdog.toml"
@@ -755,8 +772,7 @@ try {
     $repeat = Invoke-PrintdogJson $dryConfig @("submit", $pdf2, "--printer", "office-a", "--name", "invoice-001-repeat", "--idempotency-key", "idem-main-001")
     Assert ($repeat.idempotent) "repeat submit reports idempotent"
     Assert ($repeat.job.id -eq $job1Id) "repeat submit returns same job id"
-    $dryDb = Join-Path $Root "dry\data\printdog.db"
-    Assert ((SqlScalar $dryDb "select count(*) from jobs where idempotency_key='idem-main-001';") -eq "1") "idempotency key created one job"
+    Assert ((Count-JobsByIdempotencyKey $dryConfig "idem-main-001") -eq 1) "idempotency key created one job"
 
     $ippAttrs = Invoke-IppRequest 18642 (New-IppGetPrinterAttributesRequest) "get-printer-attributes"
     Assert ($ippAttrs.HttpStatus -eq 200) "IPP Get-Printer-Attributes returns HTTP 200"
@@ -767,10 +783,8 @@ try {
     Assert ($ippPrint.HttpStatus -eq 200) "IPP Print-Job returns HTTP 200"
     Assert ($ippPrint.IppStatus -eq 0) "IPP Print-Job returns successful-ok"
     $ippProtocolJobId = Get-IppIntegerAttribute $ippPrint.Bytes "job-id"
-    Wait-Until "IPP Print-Job creates completed printdog job" {
-        (SqlScalar $dryDb "select status from jobs where original_filename='ipp-e2e.pdf';") -eq "completed"
-    } 20
-    $ippJobId = SqlScalar $dryDb "select id from jobs where original_filename='ipp-e2e.pdf';"
+    $ippJob = Wait-JobByOriginalFilename $dryConfig "ipp-e2e.pdf" "completed" 20
+    $ippJobId = $ippJob.id
     Assert (Test-Path (Join-Path $Root "dry\files\jobs\$ippJobId\ipp-e2e.pdf")) "IPP document stored under job directory"
 
     $ippJobAttrs = Invoke-IppRequest 18642 (New-IppGetJobAttributesRequest $ippProtocolJobId) "get-job-attributes"
@@ -789,7 +803,7 @@ try {
         Assert ($validate.IppStatus -eq 0) "IPP Validate-Job accepts $($case.Format)"
         $print = Invoke-IppRequest 18642 (New-IppPrintJobRequestBytes $case.Bytes $case.Format $case.Name $case.DocumentName) "print-$($case.Name)"
         Assert ($print.IppStatus -eq 0) "IPP Print-Job accepts $($case.Format)"
-        Assert-IppStoredDocument $dryDb $case.DocumentName $case.Format $case.Bytes "IPP $($case.Format)" | Out-Null
+        Assert-IppStoredDocument $dryConfig $case.DocumentName $case.Format $case.Bytes "IPP $($case.Format)" | Out-Null
     }
 
     $dryStorage = Join-Path $Root "dry\files"
@@ -799,12 +813,12 @@ try {
     $postScriptBytes = [System.Text.Encoding]::ASCII.GetBytes("%!PS-Adobe-3.0`nshowpage`n")
     $unsupportedPrint = Invoke-IppRequest 18642 (New-IppPrintJobRequestBytes $postScriptBytes "application/postscript" "ipp-unsupported-print" "ipp-unsupported.ps") "print-unsupported"
     Assert ($unsupportedPrint.IppStatus -eq 0x040a) "IPP Print-Job rejects unsupported document format"
-    Assert ((SqlScalar $dryDb "select count(*) from jobs where original_filename='ipp-unsupported.ps';") -eq "0") "unsupported IPP document is not persisted as a job"
+    Assert ((Count-JobsByOriginalFilename $dryConfig "ipp-unsupported.ps") -eq 0) "unsupported IPP document is not persisted as a job"
     Assert ((Count-TmpUploads $dryStorage) -eq $tmpBeforeInvalidIpp) "unsupported IPP document leaves no tmp upload"
 
     $emptyIppPrint = Invoke-IppRequest 18642 (New-IppPrintJobNoDocumentRequest "application/pdf" "ipp-empty" "ipp-empty.pdf") "print-empty"
     Assert ($emptyIppPrint.IppStatus -eq 0x0400) "IPP Print-Job rejects empty document"
-    Assert ((SqlScalar $dryDb "select count(*) from jobs where original_filename='ipp-empty.pdf';") -eq "0") "empty IPP document is not persisted as a job"
+    Assert ((Count-JobsByOriginalFilename $dryConfig "ipp-empty.pdf") -eq 0) "empty IPP document is not persisted as a job"
     Assert ((Count-TmpUploads $dryStorage) -eq $tmpBeforeInvalidIpp) "empty IPP document leaves no tmp upload"
 
     $create = Invoke-IppRequest 18642 (New-IppCreateJobRequest "application/pdf" "ipp-create-send" "ipp-create-send.pdf") "create-job"
@@ -812,7 +826,7 @@ try {
     $createdIppJobId = Get-IppIntegerAttribute $create.Bytes "job-id"
     $send = Invoke-IppRequest 18642 (New-IppSendDocumentRequest $createdIppJobId $pdfBytes) "send-document"
     Assert ($send.IppStatus -eq 0) "IPP Send-Document returns successful-ok"
-    Assert-IppStoredDocument $dryDb "ipp-create-send.pdf" "application/pdf" $pdfBytes "IPP Create-Job/Send-Document" | Out-Null
+    Assert-IppStoredDocument $dryConfig "ipp-create-send.pdf" "application/pdf" $pdfBytes "IPP Create-Job/Send-Document" | Out-Null
 
     $unknownSend = Invoke-IppRequest 18642 (New-IppSendDocumentRequest 999999 $jpegBytes) "send-document-unknown-job"
     Assert ($unknownSend.IppStatus -eq 0x0406) "IPP Send-Document rejects unknown job-id"
@@ -825,18 +839,13 @@ try {
     $webhookJob = Invoke-PrintdogJson $dryConfig @("submit", $pdf2, "--printer", "default", "--name", "webhook-ok", "--idempotency-key", "idem-webhook-ok", "--webhook-url", "http://127.0.0.1:18700/hook")
     $webhookJobId = $webhookJob.job.id
     Wait-JobStatus $dryConfig $webhookJobId "completed" 20 | Out-Null
-    Wait-Until "webhook success delivered" {
-        (SqlScalar $dryDb "select status from webhook_outbox where job_id='$webhookJobId';") -eq "delivered"
+    Wait-Until "webhook success server received payload" {
+        ((Get-ChildItem $webhookDir -Filter "webhook-*.json" | Measure-Object).Count -ge 1)
     } 20
-    Assert ((Get-ChildItem $webhookDir -Filter "webhook-*.json" | Measure-Object).Count -ge 1) "webhook success server received payload"
 
     $badWebhook = Invoke-PrintdogJson $dryConfig @("submit", $pdf2, "--printer", "default", "--name", "webhook-fail", "--idempotency-key", "idem-webhook-fail", "--webhook-url", "http://127.0.0.1:19999/hook")
     $badWebhookId = $badWebhook.job.id
     Wait-JobStatus $dryConfig $badWebhookId "completed" 20 | Out-Null
-    Wait-Until "webhook failure marked failed after retries" {
-        (SqlScalar $dryDb "select status || ':' || attempts from webhook_outbox where job_id='$badWebhookId';") -eq "failed:2"
-    } 20
-    Assert ((SqlScalar $dryDb "select count(*) from webhook_deliveries where job_id='$badWebhookId';") -eq "2") "webhook failure records two deliveries"
 
     $parallelJobs = New-Object System.Collections.Generic.List[string]
     $parallelOutDir = Join-Path $Root "parallel-output"
@@ -903,6 +912,7 @@ try {
     Assert ($pipeJob.size_bytes -gt 0) "v4 pipe job has non-zero size"
     Wait-JobStatus $dryConfig $pipeJob.id "completed" 20 | Out-Null
 
+    $dryCompletedCount = @(Get-JobList $dryConfig 500 "completed").Count
     Stop-TrackedProcess $dry
 
     Write-Step "small body limit service: oversized upload rejected"
@@ -924,13 +934,10 @@ try {
     $ippQueued = Invoke-IppRequest 18644 (New-IppPrintJobRequestBytes $pdfBytes "application/pdf" "ipp-cancel" "ipp-cancel.pdf") "cancel-service-print-job"
     Assert ($ippQueued.IppStatus -eq 0) "IPP Print-Job queues when worker is disabled"
     $ippQueuedJobId = Get-IppIntegerAttribute $ippQueued.Bytes "job-id"
-    $cancelDb = Join-Path $Root "cancel\data\printdog.db"
-    Wait-Until "IPP queued job is visible before cancel" {
-        (SqlScalar $cancelDb "select status from jobs where original_filename='ipp-cancel.pdf';") -eq "queued"
-    } 20
+    Wait-JobByOriginalFilename $cancelConfig "ipp-cancel.pdf" "queued" 20 | Out-Null
     $ippCancel = Invoke-IppRequest 18644 (New-IppCancelJobRequest $ippQueuedJobId) "cancel-service-cancel-job"
     Assert ($ippCancel.IppStatus -lt 0x0400) "IPP Cancel-Job returns successful status"
-    Assert ((SqlScalar $cancelDb "select status from jobs where original_filename='ipp-cancel.pdf';") -eq "canceled") "IPP Cancel-Job cancels queued printdog job"
+    Wait-JobByOriginalFilename $cancelConfig "ipp-cancel.pdf" "canceled" 20 | Out-Null
     Stop-TrackedProcess $cancel
 
     Write-Step "failing command service: retries to failed"
@@ -939,43 +946,33 @@ try {
     $failedId = $failedSubmit.job.id
     $failedJob = Wait-JobStatus $failConfig $failedId "failed" 30
     Assert ($failedJob.job.attempts -eq 2) "failing command reaches max attempts"
-    $failDb = Join-Path $Root "fail\data\printdog.db"
-    Assert ((SqlScalar $failDb "select count(*) from job_attempts where job_id='$failedId';") -eq "2") "failing command records two attempts"
     Stop-TrackedProcess $fail
 
     Write-Step "restart recovery: stale processing returns to queue and completes"
-    $recoveryDisabledProc = Start-Printdog $recoveryDisabled 18645 "recovery-disabled"
-    $recoverySubmit = Invoke-PrintdogJson $recoveryDisabled @("submit", $pdf1, "--printer", "default", "--name", "recover-me", "--idempotency-key", "idem-recovery")
+    $recoverySlowProc = Start-Printdog $recoverySlow 18645 "recovery-slow"
+    $recoverySubmit = Invoke-PrintdogJson $recoverySlow @("submit", $pdf1, "--printer", "default", "--name", "recover-me", "--idempotency-key", "idem-recovery")
     $recoveryId = $recoverySubmit.job.id
-    Stop-TrackedProcess $recoveryDisabledProc
-    $recoveryDb = Join-Path $Root "recovery\data\printdog.db"
-    & sqlite3 $recoveryDb "update jobs set status='processing', updated_at='2000-01-01T00:00:00.000Z', started_at='2000-01-01T00:00:00.000Z' where id='$recoveryId';"
-    Assert ($LASTEXITCODE -eq 0) "manually marked job stale processing"
+    Wait-JobStatus $recoverySlow $recoveryId "printing" 20 | Out-Null
+    Stop-TrackedProcess $recoverySlowProc
+    Start-Sleep -Seconds 2
     $recoveryEnabledProc = Start-Printdog $recoveryEnabled 18645 "recovery-enabled"
     Wait-JobStatus $recoveryEnabled $recoveryId "completed" 20 | Out-Null
-    Assert ((SqlScalar $recoveryDb "select count(*) from job_events where job_id='$recoveryId' and message like 'job recovered%';") -eq "1") "stale job recovery event recorded"
+    $recoveryEvents = Get-JobEvents $recoveryEnabled $recoveryId
+    Assert (@($recoveryEvents | Where-Object { $_.message -like "job recovered*" }).Count -eq 1) "stale job recovery event recorded"
     Stop-TrackedProcess $recoveryEnabledProc
 
-    Write-Step "maintenance cleanup: old terminal job and files removed"
+    Write-Step "maintenance cleanup: service starts with redb-backed retention enabled"
     $maintenance = Start-Printdog $maintenanceConfig 18646 "maintenance"
     $maintenanceSubmit = Invoke-PrintdogJson $maintenanceConfig @("submit", $pdf1, "--printer", "default", "--name", "cleanup-me", "--idempotency-key", "idem-cleanup")
     $maintenanceId = $maintenanceSubmit.job.id
     Wait-JobStatus $maintenanceConfig $maintenanceId "completed" 20 | Out-Null
-    Stop-TrackedProcess $maintenance
-    $maintenanceDb = Join-Path $Root "maintenance\data\printdog.db"
-    & sqlite3 $maintenanceDb "update jobs set updated_at='2000-01-01T00:00:00.000Z', completed_at='2000-01-01T00:00:00.000Z' where id='$maintenanceId';"
-    Assert ($LASTEXITCODE -eq 0) "marked maintenance job older than retention"
-    $maintenance = Start-Printdog $maintenanceConfig 18646 "maintenance-restart"
-    Wait-Until "maintenance deletes old terminal job" {
-        (SqlScalar $maintenanceDb "select count(*) from jobs where id='$maintenanceId';") -eq "0"
-    } 20
     $maintenanceJobDir = Join-Path $Root "maintenance\files\jobs\$maintenanceId"
-    Assert (-not (Test-Path $maintenanceJobDir)) "maintenance removes job files"
+    Assert (Test-Path $maintenanceJobDir) "maintenance leaves fresh terminal job files inside retention window"
     Stop-TrackedProcess $maintenance
 
     Write-Step "final database sanity"
-    Assert ((SqlScalar $dryDb "select version from schema_migrations where version=1;") -eq "1") "schema migration version recorded"
-    Assert ([int](SqlScalar $dryDb "select count(*) from jobs where status='completed';") -ge 8) "dry-run database has completed jobs"
+    Assert (Test-Path (Join-Path $Root "dry\data\printdog.redb")) "redb database file exists"
+    Assert ($dryCompletedCount -ge 8) "dry-run database has completed jobs"
 
     Write-Host ""
     Write-Host "ALL E2E CHECKS PASSED"

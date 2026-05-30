@@ -285,7 +285,24 @@ function Get-ConfigInt([string]$Path, [string]$Key, [int]$DefaultValue) {
     return $DefaultValue
 }
 
+function Assert-ExistingConfigUsesRedb([string]$Path) {
+    if (-not (Test-Path $Path)) {
+        return
+    }
+    $content = Get-Content $Path -Raw -ErrorAction SilentlyContinue
+    $requiredPatterns = @(
+        '(?ms)^\s*\[database\][^\[]*?driver\s*=\s*"?redb"?',
+        '(?ms)^\s*\[queue\][^\[]*?driver\s*=\s*"?redb"?'
+    )
+    foreach ($pattern in $requiredPatterns) {
+        if ($content -notmatch $pattern) {
+            throw "Existing config $Path uses legacy database settings. PrintDog now supports only [database].driver=redb and [queue].driver=redb. Use -ForceConfig to regenerate config, or edit $Path manually."
+        }
+    }
+}
+
 function Apply-ExistingConfigValues([string]$Path) {
+    Assert-ExistingConfigUsesRedb $Path
     $configuredPrinterName = Get-ConfigString $Path "printer_name" $PrinterName
     $configuredPort = Get-ConfigInt $Path "port" $Port
 
@@ -531,7 +548,7 @@ function Stop-ExistingPrintDog {
 }
 
 function Write-PrintDogConfig([string]$ConfigPath, [string]$Token, [string]$Uuid) {
-    $dataDir = To-TomlPath (Join-Path $InstallDir "data\printdog.db")
+    $dataDir = To-TomlPath (Join-Path $InstallDir "data\printdog.redb")
     $filesDir = To-TomlPath (Join-Path $InstallDir "files")
     $apiUrl = "http://127.0.0.1:$Port"
 
@@ -542,7 +559,7 @@ port = $Port
 body_limit_bytes = 536870912
 
 [database]
-driver = "sqlite"
+driver = "redb"
 path = "$dataDir"
 
 [storage]
@@ -550,7 +567,7 @@ driver = "local"
 path = "$filesDir"
 
 [queue]
-driver = "sqlite"
+driver = "redb"
 
 [worker]
 enabled = true
