@@ -21,11 +21,15 @@ const JOBS_BY_STATUS_CREATED: TableDefinition<&str, &str> =
 const JOBS_BY_QUEUE: TableDefinition<&str, &str> = TableDefinition::new("jobs_by_queue");
 const JOBS_BY_TERMINAL_UPDATED: TableDefinition<&str, &str> =
     TableDefinition::new("jobs_by_terminal_updated");
+const JOBS_BY_IN_FLIGHT_UPDATED: TableDefinition<&str, &str> =
+    TableDefinition::new("jobs_by_in_flight_updated");
 const IDEMPOTENCY_KEYS: TableDefinition<&str, &str> = TableDefinition::new("idempotency_keys");
 const EVENTS: TableDefinition<u64, &[u8]> = TableDefinition::new("events");
 const EVENTS_BY_JOB: TableDefinition<&str, u64> = TableDefinition::new("events_by_job");
 const PRINTERS: TableDefinition<&str, &[u8]> = TableDefinition::new("printers");
 const WEBHOOK_OUTBOX: TableDefinition<u64, &[u8]> = TableDefinition::new("webhook_outbox");
+const WEBHOOK_OUTBOX_BY_JOB: TableDefinition<&str, u64> =
+    TableDefinition::new("webhook_outbox_by_job");
 const WEBHOOK_DUE: TableDefinition<&str, u64> = TableDefinition::new("webhook_due");
 const WEBHOOK_DELIVERIES: TableDefinition<u64, &[u8]> = TableDefinition::new("webhook_deliveries");
 const WEBHOOK_DELIVERIES_BY_JOB: TableDefinition<&str, u64> =
@@ -283,6 +287,23 @@ impl RedbBackend {
         } else {
             Database::create(path)
         }
+        .or_else(|mut err| {
+            for _ in 0..5 {
+                if !err.to_string().contains("Database already open") {
+                    return Err(err);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                match if path.exists() {
+                    Database::open(path)
+                } else {
+                    Database::create(path)
+                } {
+                    Ok(db) => return Ok(db),
+                    Err(next_err) => err = next_err,
+                }
+            }
+            Err(err)
+        })
         .with_context(|| format!("failed to open redb database {}", path.display()))?;
         let backend = Self {
             db,
@@ -303,11 +324,13 @@ impl RedbBackend {
             tx.open_table(JOBS_BY_STATUS_CREATED)?;
             tx.open_table(JOBS_BY_QUEUE)?;
             tx.open_table(JOBS_BY_TERMINAL_UPDATED)?;
+            tx.open_table(JOBS_BY_IN_FLIGHT_UPDATED)?;
             tx.open_table(IDEMPOTENCY_KEYS)?;
             tx.open_table(EVENTS)?;
             tx.open_table(EVENTS_BY_JOB)?;
             tx.open_table(PRINTERS)?;
             tx.open_table(WEBHOOK_OUTBOX)?;
+            tx.open_table(WEBHOOK_OUTBOX_BY_JOB)?;
             tx.open_table(WEBHOOK_DUE)?;
             tx.open_table(WEBHOOK_DELIVERIES)?;
             tx.open_table(WEBHOOK_DELIVERIES_BY_JOB)?;
@@ -319,6 +342,7 @@ impl RedbBackend {
             meta.insert("engine", "redb")?;
             meta.insert("schema_version", "1")?;
         }
+        Self::refresh_derived_indexes(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -350,6 +374,11 @@ impl RedbBackend {
             let key = job_terminal_updated_key(job);
             table.insert(key.as_str(), job.id.as_str())?;
         }
+        if is_in_flight_status(job.status) {
+            let mut table = tx.open_table(JOBS_BY_IN_FLIGHT_UPDATED)?;
+            let key = job_in_flight_updated_key(job);
+            table.insert(key.as_str(), job.id.as_str())?;
+        }
         if let Some(key) = job.idempotency_key.as_deref() {
             let mut table = tx.open_table(IDEMPOTENCY_KEYS)?;
             table.insert(key, job.id.as_str())?;
@@ -378,6 +407,11 @@ impl RedbBackend {
             let key = job_terminal_updated_key(job);
             table.remove(key.as_str())?;
         }
+        if is_in_flight_status(job.status) {
+            let mut table = tx.open_table(JOBS_BY_IN_FLIGHT_UPDATED)?;
+            let key = job_in_flight_updated_key(job);
+            table.remove(key.as_str())?;
+        }
         if let Some(key) = job.idempotency_key.as_deref() {
             let mut table = tx.open_table(IDEMPOTENCY_KEYS)?;
             table.remove(key)?;
@@ -389,6 +423,52 @@ impl RedbBackend {
         let bytes = encode(job)?;
         let mut table = tx.open_table(JOBS)?;
         table.insert(job.id.as_str(), bytes.as_slice())?;
+        Ok(())
+    }
+
+    fn refresh_derived_indexes(tx: &redb::WriteTransaction) -> Result<()> {
+        let jobs = {
+            let table = tx.open_table(JOBS)?;
+            let mut jobs = Vec::new();
+            for row in table.iter()? {
+                jobs.push(decode::<Job>(row?.1.value())?);
+            }
+            jobs
+        };
+        for job in jobs {
+            if is_in_flight_status(job.status) {
+                let mut table = tx.open_table(JOBS_BY_IN_FLIGHT_UPDATED)?;
+                let key = job_in_flight_updated_key(&job);
+                table.insert(key.as_str(), job.id.as_str())?;
+            }
+        }
+
+        let outbox = {
+            let table = tx.open_table(WEBHOOK_OUTBOX)?;
+            let mut outbox = Vec::new();
+            for row in table.iter()? {
+                outbox.push(decode::<WebhookOutboxRecord>(row?.1.value())?);
+            }
+            outbox
+        };
+        for item in outbox {
+            insert_webhook_outbox_by_job(tx, &item)?;
+        }
+
+        let deliveries = {
+            let table = tx.open_table(WEBHOOK_DELIVERIES)?;
+            let mut deliveries = Vec::new();
+            for row in table.iter()? {
+                deliveries.push(decode::<StoredWebhookDelivery>(row?.1.value())?);
+            }
+            deliveries
+        };
+        for delivery in deliveries {
+            let mut table = tx.open_table(WEBHOOK_DELIVERIES_BY_JOB)?;
+            let key = job_child_key(&delivery.job_id, delivery.id);
+            table.insert(key.as_str(), delivery.id)?;
+        }
+
         Ok(())
     }
 
@@ -749,18 +829,23 @@ impl DbBackend for RedbBackend {
             let prefix = format!("{}\0", status.as_str());
             let end = prefix_end(&prefix);
             let table = tx.open_table(JOBS_BY_STATUS_CREATED)?;
-            for row in table.range(prefix.as_str()..end.as_str())? {
+            for row in table.range(prefix.as_str()..end.as_str())?.rev() {
                 ids.push(row?.1.value().to_string());
+                if ids.len() >= limit {
+                    break;
+                }
             }
         } else {
             let table = tx.open_table(JOBS_BY_CREATED)?;
-            for row in table.iter()? {
+            for row in table.iter()?.rev() {
                 ids.push(row?.1.value().to_string());
+                if ids.len() >= limit {
+                    break;
+                }
             }
         }
-        ids.reverse();
         let mut jobs = Vec::new();
-        for id in ids.into_iter().take(limit) {
+        for id in ids {
             jobs.push(Self::get_job_in_tx(&tx, &id)?);
         }
         Ok(jobs)
@@ -912,31 +997,42 @@ impl DbBackend for RedbBackend {
 
     fn recover_stale_jobs(&self, processing_timeout_secs: i64) -> Result<usize> {
         let cutoff = Utc::now() - ChronoDuration::seconds(processing_timeout_secs.max(1));
-        let tx = self.db.begin_read()?;
-        let table = tx.open_table(JOBS)?;
-        let mut ids = Vec::new();
-        for row in table.iter()? {
-            let job = decode::<Job>(row?.1.value())?;
-            if matches!(
-                job.status,
-                JobStatus::Processing | JobStatus::Dispatching | JobStatus::Printing
-            ) && job.updated_at < cutoff
-            {
-                ids.push(job.id);
+        let _guard = self.write_guard()?;
+        let tx = self.db.begin_write()?;
+        let start = "inflight\0".to_string();
+        let end = format!("inflight\0{}\0{}", format_time(cutoff), high_suffix());
+        let mut candidates = Vec::new();
+        {
+            let table = tx.open_table(JOBS_BY_IN_FLIGHT_UPDATED)?;
+            for row in table.range(start.as_str()..end.as_str())? {
+                let row = row?;
+                candidates.push((row.0.value().to_string(), row.1.value().to_string()));
             }
         }
-        drop(table);
-        drop(tx);
-        for id in &ids {
-            self.set_status(
+        let mut recovered = 0;
+        for (index_key, id) in &candidates {
+            {
+                let mut table = tx.open_table(JOBS_BY_IN_FLIGHT_UPDATED)?;
+                table.remove(index_key.as_str())?;
+            }
+            let Ok(job) = Self::get_job_in_write_tx(&tx, id) else {
+                continue;
+            };
+            if !is_in_flight_status(job.status) || job.updated_at >= cutoff {
+                continue;
+            }
+            Self::set_status_in_write_tx(
+                &tx,
                 id,
                 JobStatus::Queued,
                 "job recovered after service restart or timeout",
                 None,
                 Some("recovered stale in-flight job"),
             )?;
+            recovered += 1;
         }
-        Ok(ids.len())
+        tx.commit()?;
+        Ok(recovered)
     }
 
     fn queued_jobs(&self, limit: usize) -> Result<Vec<Job>> {
@@ -1147,6 +1243,7 @@ impl DbBackend for RedbBackend {
             delivered_at: None,
         };
         put_webhook_outbox(&tx, &item)?;
+        insert_webhook_outbox_by_job(&tx, &item)?;
         insert_webhook_due(&tx, &item)?;
         tx.commit()?;
         Ok(())
@@ -1319,6 +1416,16 @@ fn put_webhook_outbox(tx: &redb::WriteTransaction, item: &WebhookOutboxRecord) -
     Ok(())
 }
 
+fn insert_webhook_outbox_by_job(
+    tx: &redb::WriteTransaction,
+    item: &WebhookOutboxRecord,
+) -> Result<()> {
+    let mut table = tx.open_table(WEBHOOK_OUTBOX_BY_JOB)?;
+    let key = job_child_key(&item.job_id, item.id);
+    table.insert(key.as_str(), item.id)?;
+    Ok(())
+}
+
 fn get_webhook_outbox(tx: &redb::WriteTransaction, id: u64) -> Result<WebhookOutboxRecord> {
     let table = tx.open_table(WEBHOOK_OUTBOX)?;
     let Some(value) = table.get(id)? else {
@@ -1345,22 +1452,31 @@ fn remove_webhook_due(tx: &redb::WriteTransaction, item: &WebhookOutboxRecord) -
 }
 
 fn remove_webhooks_for_job(tx: &redb::WriteTransaction, job_id: &str) -> Result<()> {
-    let ids = {
-        let table = tx.open_table(WEBHOOK_OUTBOX)?;
-        let mut ids = Vec::new();
-        for row in table.iter()? {
-            let item = decode::<WebhookOutboxRecord>(row?.1.value())?;
-            if item.job_id == job_id {
-                ids.push(item.id);
-            }
+    let entries = {
+        let prefix = job_child_prefix(job_id);
+        let end = prefix_end(&prefix);
+        let table = tx.open_table(WEBHOOK_OUTBOX_BY_JOB)?;
+        let mut entries = Vec::new();
+        for row in table.range(prefix.as_str()..end.as_str())? {
+            let row = row?;
+            entries.push((row.0.value().to_string(), row.1.value()));
         }
-        ids
+        entries
     };
-    for id in ids {
-        let item = get_webhook_outbox(tx, id)?;
-        remove_webhook_due(tx, &item)?;
-        let mut table = tx.open_table(WEBHOOK_OUTBOX)?;
-        table.remove(id)?;
+    for (key, id) in entries {
+        if let Some(item) = {
+            let table = tx.open_table(WEBHOOK_OUTBOX)?;
+            table
+                .get(id)?
+                .map(|value| decode::<WebhookOutboxRecord>(value.value()))
+                .transpose()?
+        } {
+            remove_webhook_due(tx, &item)?;
+            let mut table = tx.open_table(WEBHOOK_OUTBOX)?;
+            table.remove(id)?;
+        }
+        let mut table = tx.open_table(WEBHOOK_OUTBOX_BY_JOB)?;
+        table.remove(key.as_str())?;
     }
     Ok(())
 }
@@ -1431,6 +1547,17 @@ fn job_queue_key(job: &Job) -> String {
 
 fn job_terminal_updated_key(job: &Job) -> String {
     format!("terminal\0{}\0{}", format_time(job.updated_at), job.id)
+}
+
+fn is_in_flight_status(status: JobStatus) -> bool {
+    matches!(
+        status,
+        JobStatus::Processing | JobStatus::Dispatching | JobStatus::Printing
+    )
+}
+
+fn job_in_flight_updated_key(job: &Job) -> String {
+    format!("inflight\0{}\0{}", format_time(job.updated_at), job.id)
 }
 
 fn webhook_due_key(item: &WebhookOutboxRecord) -> String {
@@ -1525,20 +1652,7 @@ mod tests {
         let db = Db::open(&db_path).unwrap();
         db.upsert_printer("default", "system", None, true).unwrap();
         for id in ["job_a", "job_b"] {
-            db.create_job(CreateJobRecord {
-                id: id.to_string(),
-                name: None,
-                printer: "default".to_string(),
-                original_filename: Some(format!("{id}.pdf")),
-                file_path: format!("data/files/jobs/{id}/input.pdf"),
-                metadata_path: format!("data/files/jobs/{id}/metadata.json"),
-                content_type: Some("application/pdf".to_string()),
-                size_bytes: 4,
-                idempotency_key: None,
-                webhook_url: None,
-                max_attempts: 3,
-            })
-            .unwrap();
+            db.create_job(create_job_record(id)).unwrap();
         }
         let jobs = db.queued_jobs(10).unwrap();
         assert_eq!(jobs[0].id, "job_a");
@@ -1546,6 +1660,136 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn recover_stale_jobs_requeues_only_still_stale_inflight_jobs() {
+        let db_path = temp_db_path();
+        let backend = backend_with_default_printer(&db_path);
+        backend.create_job(create_job_record("job_stale")).unwrap();
+        backend.claim_job("job_stale").unwrap().unwrap();
+        force_job_updated_at(
+            &backend,
+            "job_stale",
+            Utc::now() - ChronoDuration::seconds(30),
+        );
+
+        assert_eq!(backend.recover_stale_jobs(1).unwrap(), 1);
+        let job = backend.get_job("job_stale").unwrap();
+        assert_eq!(job.status, JobStatus::Queued);
+        assert_eq!(
+            backend
+                .list_events("job_stale")
+                .unwrap()
+                .last()
+                .unwrap()
+                .message,
+            "job recovered after service restart or timeout"
+        );
+
+        drop(backend);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn recover_stale_jobs_rechecks_state_before_requeue() {
+        let db_path = temp_db_path();
+        let backend = backend_with_default_printer(&db_path);
+        backend.create_job(create_job_record("job_done")).unwrap();
+        backend.claim_job("job_done").unwrap().unwrap();
+        backend.complete_job("job_done").unwrap();
+
+        insert_stale_inflight_candidate(&backend, "job_done");
+
+        assert_eq!(backend.recover_stale_jobs(1).unwrap(), 0);
+        let job = backend.get_job("job_done").unwrap();
+        assert_eq!(job.status, JobStatus::Completed);
+
+        drop(backend);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn delete_job_removes_webhook_outbox_by_job_index_entries() {
+        let db_path = temp_db_path();
+        let backend = backend_with_default_printer(&db_path);
+        backend
+            .create_job(create_job_record("job_webhook"))
+            .unwrap();
+        backend
+            .enqueue_webhook_outbox("job_webhook", "completed", "http://127.0.0.1/hook", "{}", 3)
+            .unwrap();
+
+        backend.delete_job("job_webhook").unwrap();
+
+        let tx = backend.db.begin_read().unwrap();
+        assert_eq!(row_count(&tx, WEBHOOK_OUTBOX), 0);
+        assert_eq!(row_count(&tx, WEBHOOK_OUTBOX_BY_JOB), 0);
+
+        drop(tx);
+        drop(backend);
+        let _ = fs::remove_file(db_path);
+    }
+
+    fn backend_with_default_printer(path: &Path) -> RedbBackend {
+        let backend = RedbBackend::open(path).unwrap();
+        backend
+            .upsert_printer("default", "system", None, true)
+            .unwrap();
+        backend
+    }
+
+    fn create_job_record(id: &str) -> CreateJobRecord {
+        CreateJobRecord {
+            id: id.to_string(),
+            name: None,
+            printer: "default".to_string(),
+            original_filename: Some(format!("{id}.pdf")),
+            file_path: format!("data/files/jobs/{id}/input.pdf"),
+            metadata_path: format!("data/files/jobs/{id}/metadata.json"),
+            content_type: Some("application/pdf".to_string()),
+            size_bytes: 4,
+            idempotency_key: None,
+            webhook_url: None,
+            max_attempts: 3,
+        }
+    }
+
+    fn force_job_updated_at(
+        backend: &RedbBackend,
+        job_id: &str,
+        updated_at: chrono::DateTime<Utc>,
+    ) {
+        let _guard = backend.write_guard().unwrap();
+        let tx = backend.db.begin_write().unwrap();
+        let mut job = RedbBackend::get_job_in_write_tx(&tx, job_id).unwrap();
+        RedbBackend::remove_job_indexes(&tx, &job).unwrap();
+        job.updated_at = updated_at;
+        RedbBackend::put_job(&tx, &job).unwrap();
+        RedbBackend::insert_job_indexes(&tx, &job).unwrap();
+        tx.commit().unwrap();
+    }
+
+    fn insert_stale_inflight_candidate(backend: &RedbBackend, job_id: &str) {
+        let _guard = backend.write_guard().unwrap();
+        let tx = backend.db.begin_write().unwrap();
+        let mut job = RedbBackend::get_job_in_write_tx(&tx, job_id).unwrap();
+        job.status = JobStatus::Printing;
+        job.updated_at = Utc::now() - ChronoDuration::seconds(30);
+        let key = job_in_flight_updated_key(&job);
+        {
+            let mut table = tx.open_table(JOBS_BY_IN_FLIGHT_UPDATED).unwrap();
+            table.insert(key.as_str(), job.id.as_str()).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    fn row_count<K, V>(tx: &redb::ReadTransaction, table: TableDefinition<K, V>) -> usize
+    where
+        K: redb::Key + 'static,
+        V: redb::Value + 'static,
+    {
+        tx.open_table(table).unwrap().iter().unwrap().count()
     }
 
     fn temp_db_path() -> PathBuf {
