@@ -27,14 +27,18 @@ use printdog_wire::frame::{
     read_trailer,
 };
 use printdog_wire::ticket::{PrintTicket, TicketError};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::fs::File;
-use tokio::io::{AsyncRead, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
 /// Suffix appended to the configured `pipe.name_prefix` to form the actual
@@ -472,22 +476,33 @@ where
 
     tokio::fs::create_dir_all(dir).await?;
 
-    let mut tmp_file = File::create(&tmp).await?;
+    // Same output name means intentional overwrite; serialize the whole
+    // capture so older same-name jobs cannot publish after newer ones.
+    let output_lock = capture_output_lock(&dst);
+    let _output_guard = output_lock.lock().await;
+
+    let tmp_file = File::create(&tmp).await?;
+    let mut hashing_file = HashingWriter::new(tmp_file);
     let pdf_started = Instant::now();
     let copied = match with_idle_timeout(
         idle_timeout,
-        read_pdf_into(reader, header.pdf_len, &mut tmp_file, frame_limits),
+        read_pdf_into(reader, header.pdf_len, &mut hashing_file, frame_limits),
     )
     .await
     {
         Ok(copied) => copied,
         Err(err) => {
+            drop(hashing_file);
             storage::remove_file_if_exists(&tmp).await;
             return Err(err);
         }
     };
-    tmp_file.flush().await?;
-    drop(tmp_file);
+    if let Err(err) = hashing_file.flush().await {
+        drop(hashing_file);
+        storage::remove_file_if_exists(&tmp).await;
+        return Err(AcceptorError::Io(err));
+    }
+    let output_sha256 = hashing_file.finalize_hex();
     let pdf_ms = perf::elapsed_ms(pdf_started);
 
     if let Err(err) = with_idle_timeout(idle_timeout, read_trailer(reader)).await {
@@ -504,13 +519,13 @@ where
         )));
     }
 
-    let output_sha256 = match storage::sha256_file(&tmp).await {
-        Ok(hash) => hash,
-        Err(err) => {
-            storage::remove_file_if_exists(&tmp).await;
-            return Err(AcceptorError::Io(io::Error::other(err.to_string())));
-        }
-    };
+    if !pdf_starts_with_header(&tmp).await {
+        storage::remove_file_if_exists(&tmp).await;
+        return Err(AcceptorError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "capture payload is not a PDF",
+        )));
+    }
 
     // Record what we are about to overwrite (best-effort) before the rename.
     let previous = read_previous_output(&dst).await;
@@ -593,6 +608,89 @@ async fn read_previous_output(dst: &Path) -> Option<PreviousOutput> {
         sha256,
         modified_at,
     })
+}
+
+type CaptureOutputLock = Arc<AsyncMutex<()>>;
+
+fn capture_output_lock(path: &Path) -> CaptureOutputLock {
+    static LOCKS: OnceLock<StdMutex<HashMap<String, CaptureOutputLock>>> = OnceLock::new();
+    let key = capture_output_lock_key(path);
+    let locks = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut locks = locks.lock().unwrap_or_else(|err| err.into_inner());
+    locks
+        .entry(key)
+        .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+        .clone()
+}
+
+fn capture_output_lock_key(path: &Path) -> String {
+    let absolute = if path.is_absolute() {
+        PathBuf::from(path)
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| PathBuf::from(path))
+    };
+    let key = absolute.to_string_lossy().replace('/', "\\");
+    #[cfg(windows)]
+    {
+        key.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        key
+    }
+}
+
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finalize_hex(self) -> String {
+        let digest = self.hasher.finalize();
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        hex
+    }
+}
+
+impl<W> AsyncWrite for HashingWriter<W>
+where
+    W: AsyncWrite + Unpin,
+{
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(written)) => {
+                self.hasher.update(&buf[..written]);
+                Poll::Ready(Ok(written))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 async fn with_idle_timeout<F, T, E>(timeout_dur: Duration, fut: F) -> Result<T, AcceptorError>
@@ -1127,6 +1225,74 @@ mod tests {
 
         // Existing PDF untouched; no orphan temp left behind.
         assert_eq!(tokio::fs::read(&dst).await.unwrap(), good);
+        let mut entries = tokio::fs::read_dir(&capture_root).await.unwrap();
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(
+                !name.ends_with(".tmp"),
+                "capture temp file left behind: {name}"
+            );
+        }
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    /// Capture-only mode still rejects non-PDF payloads. The internal queued
+    /// path got this from JobService validation; capture mode bypasses that
+    /// path, so the acceptor must protect the final business file itself.
+    #[tokio::test]
+    async fn handle_connection_capture_rejects_non_pdf_and_preserves_existing() {
+        let root = test_root("capture-not-pdf");
+        let storage_root = root.join("files");
+        let capture_root = root.join("flat-capture");
+        let db_path = root.join("printdog.db");
+        tokio::fs::create_dir_all(&capture_root).await.unwrap();
+        crate::storage::ensure_layout(&storage_root).await.unwrap();
+
+        let dst = capture_root.join("1111.pdf");
+        let good = b"%PDF-1.7\nGOOD existing\n%%EOF";
+        tokio::fs::write(&dst, good).await.unwrap();
+
+        let mut config = Config::default();
+        config.database.path = db_path.to_string_lossy().to_string();
+        config.storage.path = storage_root.to_string_lossy().to_string();
+        config.capture.pdf_dir = Some(capture_root.to_string_lossy().to_string());
+        config.ipp.target_printer = "default".to_string();
+        let config = Arc::new(config);
+
+        let db = Db::open(&db_path).unwrap();
+        db.seed_printers(&config.printers).unwrap();
+        let jobs = JobService::new(db.clone(), config.clone());
+
+        let ticket_json = format!(
+            r#"{{"version":1,"job_uuid":"{}","document_name":"1111.txt - Notepad"}}"#,
+            Uuid::new_v4()
+        );
+        let not_pdf = b"this is not a pdf\n%%EOF";
+        let frame_bytes = encode_frame(&ticket_json, not_pdf, FrameFlags::empty());
+
+        let (mut writer, reader) = tokio::io::duplex(8 * 1024);
+        let outcome = tokio::spawn(handle_connection(
+            Uuid::new_v4(),
+            reader,
+            config.clone(),
+            jobs,
+            Arc::new(Semaphore::new(4)),
+            Arc::new(FrameLimits {
+                max_ticket_bytes: 4 * 1024,
+                max_pdf_bytes: 64 * 1024,
+            }),
+            Duration::from_secs(5),
+        ));
+        writer.write_all(&frame_bytes).await.unwrap();
+        writer.shutdown().await.unwrap();
+        assert!(
+            outcome.await.unwrap().is_err(),
+            "non-PDF capture payload must error"
+        );
+
+        assert_eq!(tokio::fs::read(&dst).await.unwrap(), good);
+        assert!(db.list_jobs(None, 10).unwrap().is_empty());
         let mut entries = tokio::fs::read_dir(&capture_root).await.unwrap();
         while let Some(entry) = entries.next_entry().await.unwrap() {
             let name = entry.file_name().to_string_lossy().to_string();

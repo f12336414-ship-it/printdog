@@ -403,6 +403,8 @@ impl JobService {
             .db
             .blocking(move |db| db.create_completed_capture_job(record))
             .await?;
+        webhook::enqueue_terminal_delivery(self.db.clone(), self.config.clone(), job.clone())
+            .await?;
         Ok(job)
     }
 
@@ -671,6 +673,7 @@ struct UploadMetadata {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::db::Db;
     use uuid::Uuid;
 
     #[tokio::test]
@@ -743,6 +746,48 @@ mod tests {
                 .to_string()
                 .contains("outside configured allowed_roots")
         );
+
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn completed_capture_job_enqueues_terminal_webhook() {
+        let root = test_root("capture-webhook");
+        let storage_root = root.join("files");
+        let db_path = root.join("data").join("printdog.db");
+        let db = Db::open(&db_path).unwrap();
+
+        let mut config = Config::default();
+        config.database.path = db_path.to_string_lossy().to_string();
+        config.storage.path = storage_root.to_string_lossy().to_string();
+        config.webhook.url = Some("http://127.0.0.1:9/hook".to_string());
+        let service = JobService::new(db.clone(), Arc::new(config));
+
+        let job = service
+            .create_completed_capture_job(CaptureJobInput {
+                job_id: "job_capture_webhook".to_string(),
+                name: Some("1111.txt - Notepad".to_string()),
+                printer: "default".to_string(),
+                size_bytes: 24,
+                output_path: "D:/out/1111.pdf".to_string(),
+                output_filename: "1111.pdf".to_string(),
+                output_sha256: "a".repeat(64),
+                previous_output_exists: false,
+                previous_output_size_bytes: None,
+                previous_output_sha256: None,
+                previous_output_modified_at: None,
+                source_job_name: None,
+                source_document_name: Some("1111.txt - Notepad".to_string()),
+                webhook_url: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(job.status, JobStatus::Completed);
+        let outbox = db.due_webhook_outbox(10).unwrap();
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(outbox[0].job_id, "job_capture_webhook");
+        assert_eq!(outbox[0].event, "completed");
 
         let _ = tokio::fs::remove_dir_all(root).await;
     }
