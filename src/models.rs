@@ -88,6 +88,41 @@ pub struct Job {
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
     pub canceled_at: Option<DateTime<Utc>>,
+    /// How this job's bytes are stored. `internal` = the daemon's own
+    /// `data/files/jobs/<id>/` layout (queued + printed by the worker).
+    /// `capture_pdf_dir` = written straight to `[capture].pdf_dir` as a flat
+    /// PDF and marked `completed` (capture-only, no downstream print).
+    #[serde(default = "default_storage_mode")]
+    pub storage_mode: String,
+    /// Capture-mode output: absolute path / leaf name / sha256 of the flat
+    /// PDF written to the business directory. `None` for `internal` jobs.
+    #[serde(default)]
+    pub output_path: Option<String>,
+    #[serde(default)]
+    pub output_filename: Option<String>,
+    #[serde(default)]
+    pub output_sha256: Option<String>,
+    /// State of the destination file *before* this capture overwrote it, for
+    /// traceability across same-name overwrites. All `None` when nothing was
+    /// overwritten (or for `internal` jobs).
+    #[serde(default)]
+    pub previous_output_exists: Option<bool>,
+    #[serde(default)]
+    pub previous_output_size_bytes: Option<i64>,
+    #[serde(default)]
+    pub previous_output_sha256: Option<String>,
+    #[serde(default)]
+    pub previous_output_modified_at: Option<String>,
+    /// Source identifiers carried from the print ticket: the effective job
+    /// name and the raw document name (e.g. `1111.txt - 记事本`).
+    #[serde(default)]
+    pub source_job_name: Option<String>,
+    #[serde(default)]
+    pub source_document_name: Option<String>,
+}
+
+pub fn default_storage_mode() -> String {
+    "internal".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +158,27 @@ pub struct CreateJobRecord {
     pub idempotency_key: Option<String>,
     pub webhook_url: Option<String>,
     pub max_attempts: i64,
+}
+
+/// DB insert payload for a capture-mode (`storage_mode = capture_pdf_dir`)
+/// job. The PDF is already written to the business directory by the caller;
+/// this only records the completed job row + queryable metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateCaptureJobRecord {
+    pub id: String,
+    pub name: Option<String>,
+    pub printer: String,
+    pub size_bytes: i64,
+    pub output_path: String,
+    pub output_filename: String,
+    pub output_sha256: String,
+    pub previous_output_exists: bool,
+    pub previous_output_size_bytes: Option<i64>,
+    pub previous_output_sha256: Option<String>,
+    pub previous_output_modified_at: Option<String>,
+    pub source_job_name: Option<String>,
+    pub source_document_name: Option<String>,
+    pub webhook_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

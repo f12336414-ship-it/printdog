@@ -74,6 +74,14 @@ impl Config {
         PathBuf::from(&self.storage.path)
     }
 
+    /// The configured `[capture].pdf_dir`, or `None`. When `Some`, the daemon
+    /// runs in capture-only mode: pipe PDFs are written straight to this
+    /// business directory and marked `completed`, with no internal storage and
+    /// no downstream print. `normalize_paths` has already trimmed/emptied it.
+    pub fn capture_pdf_dir(&self) -> Option<&str> {
+        self.capture.pdf_dir.as_deref()
+    }
+
     fn apply_env(&mut self) {
         if let Ok(value) = env::var("PRINTDOG_HOST") {
             self.server.host = value;
@@ -537,11 +545,13 @@ pub struct LocalFileConfig {
 }
 
 /// `[capture]` is a config section shared with the print filter (both read the
-/// same `config.toml`). The daemon only consumes `pdf_dir` (to mirror each
-/// rendered PDF to a flat, operator-facing directory). `log_dir`,
-/// `retention_days`, and `log_level` are parsed here purely so the shared file
-/// round-trips without warnings — they configure the filter process, not the
-/// daemon, which is why nothing in this crate reads them.
+/// same `config.toml`). The daemon only consumes `pdf_dir`: when set, it runs
+/// in capture-only mode — each pipe PDF is written straight to this flat,
+/// operator-facing directory and recorded as a `completed` job, with no
+/// internal storage copy and no downstream print. `log_dir`, `retention_days`,
+/// and `log_level` are parsed here purely so the shared file round-trips
+/// without warnings — they configure the filter process, not the daemon, which
+/// is why nothing in this crate reads them.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CaptureConfig {
     #[serde(default)]

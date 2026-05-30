@@ -1,7 +1,7 @@
 use crate::config::PrinterConfig;
 use crate::models::{
-    CreateJobRecord, Job, JobEvent, JobStatus, Printer, WebhookDeliveryRecord, WebhookOutboxItem,
-    format_time, now, parse_time,
+    CreateCaptureJobRecord, CreateJobRecord, Job, JobEvent, JobStatus, Printer,
+    WebhookDeliveryRecord, WebhookOutboxItem, format_time, now, parse_time,
 };
 use anyhow::{Context, Result, anyhow};
 use chrono::{Duration as ChronoDuration, Utc};
@@ -170,6 +170,77 @@ impl Db {
             &record.id,
             JobStatus::Queued,
             "job queued",
+            None,
+            &timestamp,
+        )?;
+
+        tx.commit()?;
+        drop(conn);
+        self.get_job(&record.id)
+    }
+
+    /// Insert a capture-mode job that is already `completed`: the PDF has
+    /// been written to `[capture].pdf_dir` by the caller, so there is no
+    /// internal storage, no `queued` state, and the worker never touches it
+    /// (it only claims `queued`). Records output path/hash + the overwritten
+    /// file's stats for traceability.
+    pub fn create_completed_capture_job(&self, record: CreateCaptureJobRecord) -> Result<Job> {
+        let timestamp = format_time(now());
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        tx.execute(
+            r#"
+            INSERT INTO jobs (
+                id, name, printer, status, original_filename, file_path, metadata_path,
+                content_type, size_bytes, idempotency_key, webhook_url, attempts, max_attempts,
+                last_error, created_at, updated_at, queued_at, started_at, completed_at, canceled_at,
+                storage_mode, output_path, output_filename, output_sha256,
+                previous_output_exists, previous_output_size_bytes, previous_output_sha256,
+                previous_output_modified_at, source_job_name, source_document_name
+            )
+            VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, '',
+                'application/pdf', ?7, NULL, ?8, 0, 0,
+                NULL, ?9, ?9, NULL, NULL, ?9, NULL,
+                'capture_pdf_dir', ?6, ?5, ?10,
+                ?11, ?12, ?13,
+                ?14, ?15, ?16
+            )
+            "#,
+            params![
+                &record.id,
+                record.name.as_deref(),
+                &record.printer,
+                JobStatus::Completed.as_str(),
+                &record.output_filename,
+                &record.output_path,
+                record.size_bytes,
+                record.webhook_url.as_deref(),
+                &timestamp,
+                &record.output_sha256,
+                record.previous_output_exists as i64,
+                record.previous_output_size_bytes,
+                record.previous_output_sha256.as_deref(),
+                record.previous_output_modified_at.as_deref(),
+                record.source_job_name.as_deref(),
+                record.source_document_name.as_deref(),
+            ],
+        )?;
+
+        insert_event_tx(
+            &tx,
+            &record.id,
+            JobStatus::Received,
+            "capture job received",
+            None,
+            &timestamp,
+        )?;
+        insert_event_tx(
+            &tx,
+            &record.id,
+            JobStatus::Completed,
+            "capture PDF written to business directory",
             None,
             &timestamp,
         )?;
@@ -829,6 +900,32 @@ impl Db {
             VALUES (1, 'initial_schema', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
             "#,
         )?;
+
+        // v2 — capture-mode columns on `jobs`. Added idempotently (skip when
+        // the column already exists) so both fresh and pre-existing databases
+        // converge without a real migration runner.
+        ensure_column(
+            &conn,
+            "jobs",
+            "storage_mode",
+            "TEXT NOT NULL DEFAULT 'internal'",
+        )?;
+        ensure_column(&conn, "jobs", "output_path", "TEXT")?;
+        ensure_column(&conn, "jobs", "output_filename", "TEXT")?;
+        ensure_column(&conn, "jobs", "output_sha256", "TEXT")?;
+        ensure_column(&conn, "jobs", "previous_output_exists", "INTEGER")?;
+        ensure_column(&conn, "jobs", "previous_output_size_bytes", "INTEGER")?;
+        ensure_column(&conn, "jobs", "previous_output_sha256", "TEXT")?;
+        ensure_column(&conn, "jobs", "previous_output_modified_at", "TEXT")?;
+        ensure_column(&conn, "jobs", "source_job_name", "TEXT")?;
+        ensure_column(&conn, "jobs", "source_document_name", "TEXT")?;
+        conn.execute(
+            r#"
+            INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+            VALUES (2, 'capture_mode_columns', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            "#,
+            [],
+        )?;
         Ok(())
     }
 
@@ -882,6 +979,16 @@ fn row_to_job(row: &Row<'_>) -> rusqlite::Result<Job> {
         started_at: optional_time(row, "started_at")?,
         completed_at: optional_time(row, "completed_at")?,
         canceled_at: optional_time(row, "canceled_at")?,
+        storage_mode: row.get("storage_mode")?,
+        output_path: row.get("output_path")?,
+        output_filename: row.get("output_filename")?,
+        output_sha256: row.get("output_sha256")?,
+        previous_output_exists: optional_bool(row, "previous_output_exists")?,
+        previous_output_size_bytes: row.get("previous_output_size_bytes")?,
+        previous_output_sha256: row.get("previous_output_sha256")?,
+        previous_output_modified_at: row.get("previous_output_modified_at")?,
+        source_job_name: row.get("source_job_name")?,
+        source_document_name: row.get("source_document_name")?,
     })
 }
 
@@ -937,6 +1044,30 @@ fn parse_sql_time(value: &str) -> rusqlite::Result<chrono::DateTime<Utc>> {
 fn optional_time(row: &Row<'_>, column: &str) -> rusqlite::Result<Option<chrono::DateTime<Utc>>> {
     let value: Option<String> = row.get(column)?;
     value.as_deref().map(parse_sql_time).transpose()
+}
+
+fn optional_bool(row: &Row<'_>, column: &str) -> rusqlite::Result<Option<bool>> {
+    let value: Option<i64> = row.get(column)?;
+    Ok(value.map(|v| v != 0))
+}
+
+/// Add `column` to `table` if it does not already exist. Idempotent so both
+/// fresh and pre-existing databases converge. `table`/`column`/`decl` are
+/// compile-time literals from this module, never user input, so the inline
+/// formatting is safe.
+fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let existing: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    if !existing.iter().any(|name| name == column) {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn conversion_error(message: String) -> rusqlite::Error {

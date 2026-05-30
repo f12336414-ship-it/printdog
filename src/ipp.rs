@@ -1514,6 +1514,16 @@ mod tests {
             started_at: None,
             completed_at: None,
             canceled_at: None,
+            storage_mode: "internal".to_string(),
+            output_path: None,
+            output_filename: None,
+            output_sha256: None,
+            previous_output_exists: None,
+            previous_output_size_bytes: None,
+            previous_output_sha256: None,
+            previous_output_modified_at: None,
+            source_job_name: None,
+            source_document_name: None,
         }
     }
 

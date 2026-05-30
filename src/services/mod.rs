@@ -1,3 +1,5 @@
 mod job_service;
 
-pub use job_service::{JobService, JobServiceError, LocalFileJobInput, PendingJobUpload};
+pub use job_service::{
+    CaptureJobInput, JobService, JobServiceError, LocalFileJobInput, PendingJobUpload,
+};

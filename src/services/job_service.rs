@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::db::Db;
-use crate::models::{CreateJobRecord, Job, JobStatus, now};
+use crate::models::{CreateCaptureJobRecord, CreateJobRecord, Job, JobStatus, now};
 use crate::{perf, storage, webhook};
 use anyhow::anyhow;
 use serde::Serialize;
@@ -375,6 +375,37 @@ impl JobService {
         self.create_job(upload).await
     }
 
+    /// Record a capture-mode job whose PDF the caller has already written to
+    /// `[capture].pdf_dir`. No internal storage, no `persist_upload`, and no
+    /// enabled-printer requirement (capture-only does not print). The row is
+    /// inserted directly as `completed`.
+    pub async fn create_completed_capture_job(
+        &self,
+        input: CaptureJobInput,
+    ) -> Result<Job, JobServiceError> {
+        let record = CreateCaptureJobRecord {
+            id: input.job_id,
+            name: input.name,
+            printer: input.printer,
+            size_bytes: input.size_bytes,
+            output_path: input.output_path,
+            output_filename: input.output_filename,
+            output_sha256: input.output_sha256,
+            previous_output_exists: input.previous_output_exists,
+            previous_output_size_bytes: input.previous_output_size_bytes,
+            previous_output_sha256: input.previous_output_sha256,
+            previous_output_modified_at: input.previous_output_modified_at,
+            source_job_name: input.source_job_name,
+            source_document_name: input.source_document_name,
+            webhook_url: input.webhook_url,
+        };
+        let job = self
+            .db
+            .blocking(move |db| db.create_completed_capture_job(record))
+            .await?;
+        Ok(job)
+    }
+
     pub async fn cancel_job(&self, id: &str) -> Result<Job, JobServiceError> {
         let id = id.to_string();
         let job = self
@@ -396,6 +427,27 @@ impl JobService {
             .await
             .map_err(JobServiceError::bad_request)
     }
+}
+
+/// Service-level input for a capture-mode completed job. The PDF bytes have
+/// already been written to the business directory by the pipe acceptor; this
+/// carries only the metadata to persist.
+#[derive(Debug, Clone)]
+pub struct CaptureJobInput {
+    pub job_id: String,
+    pub name: Option<String>,
+    pub printer: String,
+    pub size_bytes: i64,
+    pub output_path: String,
+    pub output_filename: String,
+    pub output_sha256: String,
+    pub previous_output_exists: bool,
+    pub previous_output_size_bytes: Option<i64>,
+    pub previous_output_sha256: Option<String>,
+    pub previous_output_modified_at: Option<String>,
+    pub source_job_name: Option<String>,
+    pub source_document_name: Option<String>,
+    pub webhook_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]

@@ -1,8 +1,10 @@
 use anyhow::{Context, Result};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 pub fn new_job_id() -> String {
@@ -95,6 +97,78 @@ pub async fn remove_file_if_exists(path: &Path) {
     if path.exists() {
         let _ = fs::remove_file(path).await;
     }
+}
+
+/// Same-directory temp file for an atomic capture write:
+/// `<dir>/.printdog-<job_id>-<stem>.pdf.tmp`. Living in the destination
+/// directory lets the final `rename` be an atomic same-volume replace.
+pub fn capture_tmp_path(dir: &Path, job_id: &str, stem: &str) -> PathBuf {
+    dir.join(format!(".printdog-{job_id}-{stem}.pdf.tmp"))
+}
+
+/// Stream a file through SHA-256 and return the lowercase hex digest, without
+/// loading the whole file into memory.
+pub async fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)
+        .await
+        .with_context(|| format!("failed to open {} for hashing", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buf)
+            .await
+            .with_context(|| format!("failed to read {} for hashing", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+/// Remove orphaned capture temp files (`.printdog-*.tmp`) older than `max_age`
+/// from a business `pdf_dir`. These are half-written files left by a crash
+/// mid-capture. The finished `*.pdf` outputs are never touched.
+pub async fn remove_stale_capture_tmp(dir: &Path, max_age: Duration) -> Result<usize> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+
+    let mut removed = 0;
+    let mut entries = fs::read_dir(dir)
+        .await
+        .with_context(|| format!("failed to read {}", dir.display()))?;
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !(name.starts_with(".printdog-") && name.ends_with(".tmp")) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata().await else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        if modified.elapsed().unwrap_or_default() >= max_age {
+            let _ = fs::remove_file(entry.path()).await;
+            removed += 1;
+        }
+    }
+
+    Ok(removed)
 }
 
 pub async fn remove_job_dir_if_exists(storage_root: &Path, job_id: &str) {

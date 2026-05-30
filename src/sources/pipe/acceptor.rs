@@ -19,15 +19,16 @@ use super::acl::{PipeSecurity, build_v4_pipe_security};
 use crate::config::Config;
 use crate::models::Job;
 use crate::runtime::LimitGuards;
-use crate::services::{JobService, JobServiceError, PendingJobUpload};
+use crate::services::{CaptureJobInput, JobService, JobServiceError, PendingJobUpload};
 use crate::worker::QueueSignal;
 use crate::{perf, storage};
 use printdog_wire::frame::{
-    FrameError, FrameFlags, FrameLimits, read_header, read_pdf_into, read_ticket, read_trailer,
+    FrameError, FrameFlags, FrameHeader, FrameLimits, read_header, read_pdf_into, read_ticket,
+    read_trailer,
 };
 use printdog_wire::ticket::{PrintTicket, TicketError};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::fs::File;
@@ -360,6 +361,28 @@ where
 
     let printer_target = config.ipp.target_printer.clone();
     let job_name = ticket.effective_job_name();
+
+    // Capture-only mode: when `[capture].pdf_dir` is set, write the PDF
+    // straight to the business directory and record a `completed` job. No
+    // internal storage, no worker, no downstream print. `_upload_permit`
+    // stays held across this await (released when handle_connection returns).
+    if let Some(pdf_dir) = config.capture_pdf_dir() {
+        return write_capture_pdf(
+            connection_id,
+            &mut reader,
+            &header,
+            &frame_limits,
+            idle_timeout,
+            &jobs,
+            pdf_dir,
+            &ticket,
+            &job_name,
+            printer_target,
+            permit_wait_ms,
+        )
+        .await;
+    }
+
     let input_filename = sanitize_pdf_filename(&ticket.job_uuid, &job_name);
     let mut upload: PendingJobUpload = jobs.new_document_upload(None, input_filename.clone(), true);
     upload.printer = Some(printer_target);
@@ -413,81 +436,163 @@ where
     );
 
     let outcome = jobs.create_job(upload).await?;
-    if !outcome.idempotent {
-        // Mirror to the capture dir off the connection's critical path. Why:
-        // the accept-permit is held until handle_connection returns, so
-        // awaiting the copy here would keep the permit (and thus a listening
-        // pipe instance) busy for the whole copy — throttling intake, and in
-        // the worst case stalling on a slow or networked pdf_dir. The job is
-        // already created and queued; mirroring is best-effort archiving, so
-        // detach it and let the connection complete immediately.
-        let config = config.clone();
-        let job = outcome.job.clone();
-        tokio::spawn(async move {
-            mirror_pdf_to_capture_dir(&config, &job).await;
-        });
-    }
     Ok(ConnectionOutcome::Job {
         job: outcome.job,
         idempotent: outcome.idempotent,
     })
 }
 
-async fn mirror_pdf_to_capture_dir(config: &Config, job: &Job) {
-    // `Config::load` -> `normalize_paths` already trims `pdf_dir` and drops it
-    // to `None` when empty (see `clean_optional_path`), so the value is either
-    // absent or an already-clean path. No need to re-trim/re-filter here.
-    let Some(dir) = config.capture.pdf_dir.as_deref() else {
-        return;
-    };
+/// Capture-only write path: stream the PDF into a same-directory temp file in
+/// `pdf_dir`, hash it, record the file it is about to replace, atomically
+/// rename into place, and persist a `completed` capture job. Any failure
+/// deletes the temp file and leaves any existing destination PDF untouched.
+#[allow(clippy::too_many_arguments)]
+async fn write_capture_pdf<R>(
+    connection_id: uuid::Uuid,
+    reader: &mut R,
+    header: &FrameHeader,
+    frame_limits: &FrameLimits,
+    idle_timeout: Duration,
+    jobs: &JobService,
+    pdf_dir: &str,
+    ticket: &PrintTicket,
+    job_name: &str,
+    printer_target: String,
+    permit_wait_ms: u64,
+) -> Result<ConnectionOutcome, AcceptorError>
+where
+    R: AsyncRead + Unpin,
+{
+    let job_id = storage::new_job_id();
+    let filename = capture_pdf_filename(job_name, &job_id);
+    let stem = filename.strip_suffix(".pdf").unwrap_or(&filename);
+    let dir = Path::new(pdf_dir);
+    let dst = dir.join(&filename);
+    let tmp = storage::capture_tmp_path(dir, &job_id, stem);
 
-    let src = Path::new(&job.file_path);
-    let Some(filename) = daemon_capture_filename(job, src) else {
-        return;
-    };
-    let dst = PathBuf::from(dir).join(filename);
-    if src == dst {
-        return;
-    }
-    if let Some(parent) = dst.parent()
-        && let Err(err) = tokio::fs::create_dir_all(parent).await
+    tokio::fs::create_dir_all(dir).await?;
+
+    let mut tmp_file = File::create(&tmp).await?;
+    let pdf_started = Instant::now();
+    let copied = match with_idle_timeout(
+        idle_timeout,
+        read_pdf_into(reader, header.pdf_len, &mut tmp_file, frame_limits),
+    )
+    .await
     {
-        tracing::warn!(
-            job_id = %job.id,
-            dir = %parent.display(),
-            error = %err,
-            "daemon capture pdf_dir create failed; skipping flat PDF copy"
-        );
-        return;
+        Ok(copied) => copied,
+        Err(err) => {
+            storage::remove_file_if_exists(&tmp).await;
+            return Err(err);
+        }
+    };
+    tmp_file.flush().await?;
+    drop(tmp_file);
+    let pdf_ms = perf::elapsed_ms(pdf_started);
+
+    if let Err(err) = with_idle_timeout(idle_timeout, read_trailer(reader)).await {
+        // Truncation: drop the half-written temp, never touch the live PDF.
+        storage::remove_file_if_exists(&tmp).await;
+        return Err(err);
     }
 
-    match tokio::fs::copy(src, &dst).await {
-        Ok(bytes) => tracing::info!(
-            job_id = %job.id,
-            source = %src.display(),
-            dest = %dst.display(),
-            bytes,
-            "daemon capture PDF copy written"
-        ),
-        Err(err) => tracing::warn!(
-            job_id = %job.id,
-            source = %src.display(),
-            dest = %dst.display(),
-            error = %err,
-            "daemon capture PDF copy failed"
-        ),
+    if copied == 0 {
+        storage::remove_file_if_exists(&tmp).await;
+        return Err(AcceptorError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "capture PDF was empty",
+        )));
     }
+
+    let output_sha256 = match storage::sha256_file(&tmp).await {
+        Ok(hash) => hash,
+        Err(err) => {
+            storage::remove_file_if_exists(&tmp).await;
+            return Err(AcceptorError::Io(io::Error::other(err.to_string())));
+        }
+    };
+
+    // Record what we are about to overwrite (best-effort) before the rename.
+    let previous = read_previous_output(&dst).await;
+
+    // Atomic replace. On Windows std `rename` maps to MoveFileEx with
+    // REPLACE_EXISTING, so same-name overwrite is atomic.
+    if let Err(err) = tokio::fs::rename(&tmp, &dst).await {
+        storage::remove_file_if_exists(&tmp).await;
+        return Err(AcceptorError::Io(err));
+    }
+
+    let job = jobs
+        .create_completed_capture_job(CaptureJobInput {
+            job_id: job_id.clone(),
+            name: Some(job_name.to_string()),
+            printer: printer_target,
+            size_bytes: copied as i64,
+            output_path: dst.to_string_lossy().to_string(),
+            output_filename: filename,
+            output_sha256,
+            previous_output_exists: previous.is_some(),
+            previous_output_size_bytes: previous.as_ref().map(|p| p.size_bytes),
+            previous_output_sha256: previous.as_ref().map(|p| p.sha256.clone()),
+            previous_output_modified_at: previous.and_then(|p| p.modified_at),
+            source_job_name: ticket.job_name.clone(),
+            source_document_name: ticket.document_name.clone(),
+            webhook_url: None,
+        })
+        .await?;
+
+    tracing::info!(
+        target: "printdog::perf",
+        connection_id = %connection_id,
+        job_id = %job.id,
+        mode = "capture",
+        ticket_bytes = header.ticket_len as u64,
+        pdf_bytes = copied,
+        permit_wait_ms,
+        pdf_copy_ms = pdf_ms,
+        output = %dst.display(),
+        overwrote = job.previous_output_exists.unwrap_or(false),
+        "perf pipe.capture"
+    );
+
+    Ok(ConnectionOutcome::Job {
+        job,
+        idempotent: false,
+    })
 }
 
-fn daemon_capture_filename(job: &Job, src: &Path) -> Option<String> {
-    let raw = job
-        .name
-        .as_deref()
-        .or(job.original_filename.as_deref())
-        .or_else(|| src.file_name().and_then(|s| s.to_str()))
-        .unwrap_or(&job.id);
-    let stem = sanitize_capture_pdf_stem(raw).unwrap_or_else(|| fallback_capture_pdf_stem(&job.id));
-    Some(format!("{stem}.pdf"))
+/// Capture-mode output filename: normalize the ticket's effective job name
+/// (its document name) into a safe `<stem>.pdf`, falling back to a
+/// job-id-derived stem. Same normalization as the rest of capture.
+fn capture_pdf_filename(job_name: &str, job_id: &str) -> String {
+    let stem =
+        sanitize_capture_pdf_stem(job_name).unwrap_or_else(|| fallback_capture_pdf_stem(job_id));
+    format!("{stem}.pdf")
+}
+
+struct PreviousOutput {
+    size_bytes: i64,
+    sha256: String,
+    modified_at: Option<String>,
+}
+
+/// Stat + hash the destination file before a capture overwrite so the DB row
+/// can record what was replaced. `None` when there is no existing file.
+async fn read_previous_output(dst: &Path) -> Option<PreviousOutput> {
+    let metadata = tokio::fs::metadata(dst).await.ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let sha256 = storage::sha256_file(dst).await.ok()?;
+    let modified_at = metadata
+        .modified()
+        .ok()
+        .map(|t| crate::models::format_time(t.into()));
+    Some(PreviousOutput {
+        size_bytes: metadata.len() as i64,
+        sha256,
+        modified_at,
+    })
 }
 
 async fn with_idle_timeout<F, T, E>(timeout_dur: Duration, fut: F) -> Result<T, AcceptorError>
@@ -828,9 +933,13 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&root).await;
     }
 
+    /// Capture-only mode: with `[capture].pdf_dir` set, the PDF is written
+    /// straight to the business directory as a flat, source-named file, the
+    /// job lands `completed` with `storage_mode = capture_pdf_dir` + a recorded
+    /// sha256, and NO internal `jobs/<id>/` storage dir is created.
     #[tokio::test]
-    async fn handle_connection_mirrors_pdf_to_capture_dir() {
-        let root = test_root("capture-mirror");
+    async fn handle_connection_capture_writes_flat_pdf() {
+        let root = test_root("capture-flat");
         let storage_root = root.join("files");
         let capture_root = root.join("flat-capture");
         let db_path = root.join("printdog.db");
@@ -852,7 +961,7 @@ mod tests {
             r#"{{"version":1,"job_uuid":"{}","document_name":"1111.txt - 记事本"}}"#,
             Uuid::new_v4()
         );
-        let pdf = b"%PDF-1.7\n... mirrored body ...\n%%EOF";
+        let pdf = b"%PDF-1.7\n... captured body ...\n%%EOF";
         let frame_bytes = encode_frame(&ticket_json, pdf, FrameFlags::empty());
 
         let (mut writer, reader) = tokio::io::duplex(8 * 1024);
@@ -876,15 +985,156 @@ mod tests {
             _ => panic!("expected job outcome"),
         };
 
-        // In production the mirror runs in a detached task spawned off the
-        // connection's critical path, so handle_connection returns before the
-        // copy lands. Invoke it directly here for a deterministic assertion.
-        mirror_pdf_to_capture_dir(&config, &job).await;
+        // Flat PDF written to the business dir with the normalized source name.
+        let dst = capture_root.join("1111.pdf");
+        assert_eq!(tokio::fs::read(&dst).await.unwrap(), pdf);
 
-        let mirrored = tokio::fs::read(capture_root.join("1111.pdf"))
-            .await
-            .unwrap();
-        assert_eq!(mirrored, pdf);
+        // Job recorded as a completed capture job with a matching hash.
+        assert_eq!(job.status, JobStatus::Completed);
+        assert_eq!(job.storage_mode, "capture_pdf_dir");
+        assert_eq!(job.output_filename.as_deref(), Some("1111.pdf"));
+        assert_eq!(job.previous_output_exists, Some(false));
+        let on_disk_hash = crate::storage::sha256_file(&dst).await.unwrap();
+        assert_eq!(job.output_sha256.as_deref(), Some(on_disk_hash.as_str()));
+
+        // No internal storage dir was created for this job.
+        let internal = storage::job_dir(&storage_root, &job.id);
+        assert!(!internal.exists(), "internal job dir should not exist");
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    /// Same-name overwrite is allowed; the row records the replaced file's
+    /// size + sha256 so the prior output is traceable.
+    #[tokio::test]
+    async fn handle_connection_capture_overwrite_records_previous() {
+        let root = test_root("capture-overwrite");
+        let storage_root = root.join("files");
+        let capture_root = root.join("flat-capture");
+        let db_path = root.join("printdog.db");
+        tokio::fs::create_dir_all(&capture_root).await.unwrap();
+        crate::storage::ensure_layout(&storage_root).await.unwrap();
+
+        // Pre-existing file at the same destination.
+        let dst = capture_root.join("1111.pdf");
+        let old = b"%PDF-1.7\nOLD content\n%%EOF";
+        tokio::fs::write(&dst, old).await.unwrap();
+        let old_hash = crate::storage::sha256_file(&dst).await.unwrap();
+
+        let mut config = Config::default();
+        config.database.path = db_path.to_string_lossy().to_string();
+        config.storage.path = storage_root.to_string_lossy().to_string();
+        config.capture.pdf_dir = Some(capture_root.to_string_lossy().to_string());
+        config.ipp.target_printer = "default".to_string();
+        let config = Arc::new(config);
+
+        let db = Db::open(&db_path).unwrap();
+        db.seed_printers(&config.printers).unwrap();
+        let jobs = JobService::new(db, config.clone());
+
+        let ticket_json = format!(
+            r#"{{"version":1,"job_uuid":"{}","document_name":"1111.txt - 记事本"}}"#,
+            Uuid::new_v4()
+        );
+        let new_pdf = b"%PDF-1.7\nNEW content is longer\n%%EOF";
+        let frame_bytes = encode_frame(&ticket_json, new_pdf, FrameFlags::empty());
+
+        let (mut writer, reader) = tokio::io::duplex(8 * 1024);
+        let outcome = tokio::spawn(handle_connection(
+            Uuid::new_v4(),
+            reader,
+            config.clone(),
+            jobs,
+            Arc::new(Semaphore::new(4)),
+            Arc::new(FrameLimits {
+                max_ticket_bytes: 4 * 1024,
+                max_pdf_bytes: 64 * 1024,
+            }),
+            Duration::from_secs(5),
+        ));
+        writer.write_all(&frame_bytes).await.unwrap();
+        writer.shutdown().await.unwrap();
+        let job = match outcome.await.unwrap().expect("handle_connection ok") {
+            ConnectionOutcome::Job { job, .. } => job,
+            _ => panic!("expected job outcome"),
+        };
+
+        // Final file is the new content; previous file's stats are recorded.
+        assert_eq!(tokio::fs::read(&dst).await.unwrap(), new_pdf);
+        assert_eq!(job.previous_output_exists, Some(true));
+        assert_eq!(job.previous_output_size_bytes, Some(old.len() as i64));
+        assert_eq!(
+            job.previous_output_sha256.as_deref(),
+            Some(old_hash.as_str())
+        );
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    /// A truncated frame in capture mode drops the temp file and leaves any
+    /// existing destination PDF untouched.
+    #[tokio::test]
+    async fn handle_connection_capture_truncation_preserves_existing() {
+        let root = test_root("capture-truncate");
+        let storage_root = root.join("files");
+        let capture_root = root.join("flat-capture");
+        let db_path = root.join("printdog.db");
+        tokio::fs::create_dir_all(&capture_root).await.unwrap();
+        crate::storage::ensure_layout(&storage_root).await.unwrap();
+
+        let dst = capture_root.join("1111.pdf");
+        let good = b"%PDF-1.7\nGOOD existing\n%%EOF";
+        tokio::fs::write(&dst, good).await.unwrap();
+
+        let mut config = Config::default();
+        config.database.path = db_path.to_string_lossy().to_string();
+        config.storage.path = storage_root.to_string_lossy().to_string();
+        config.capture.pdf_dir = Some(capture_root.to_string_lossy().to_string());
+        config.ipp.target_printer = "default".to_string();
+        let config = Arc::new(config);
+
+        let db = Db::open(&db_path).unwrap();
+        db.seed_printers(&config.printers).unwrap();
+        let jobs = JobService::new(db, config.clone());
+
+        let ticket_json = format!(
+            r#"{{"version":1,"job_uuid":"{}","document_name":"1111.txt - 记事本"}}"#,
+            Uuid::new_v4()
+        );
+        let pdf = b"%PDF-1.7\ntruncated body\n%%EOF";
+        let mut frame_bytes = encode_frame(&ticket_json, pdf, FrameFlags::empty());
+        frame_bytes.truncate(frame_bytes.len() - 4); // drop the trailer
+
+        let (mut writer, reader) = tokio::io::duplex(8 * 1024);
+        let outcome = tokio::spawn(handle_connection(
+            Uuid::new_v4(),
+            reader,
+            config.clone(),
+            jobs,
+            Arc::new(Semaphore::new(4)),
+            Arc::new(FrameLimits {
+                max_ticket_bytes: 4 * 1024,
+                max_pdf_bytes: 64 * 1024,
+            }),
+            Duration::from_secs(5),
+        ));
+        writer.write_all(&frame_bytes).await.unwrap();
+        writer.shutdown().await.unwrap();
+        assert!(
+            outcome.await.unwrap().is_err(),
+            "truncated frame must error"
+        );
+
+        // Existing PDF untouched; no orphan temp left behind.
+        assert_eq!(tokio::fs::read(&dst).await.unwrap(), good);
+        let mut entries = tokio::fs::read_dir(&capture_root).await.unwrap();
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(
+                !name.ends_with(".tmp"),
+                "capture temp file left behind: {name}"
+            );
+        }
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }

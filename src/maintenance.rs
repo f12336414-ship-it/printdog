@@ -87,5 +87,19 @@ async fn cleanup_once(db: Db, config: Arc<Config>) -> Result<()> {
         tracing::info!(removed_tmp, "removed stale temporary uploads");
     }
 
+    // Capture mode leaves `.printdog-*.tmp` half-writes in the business
+    // directory only when a write crashes mid-stream. Sweep stale ones (never
+    // the finished `*.pdf` outputs). No-op when capture mode is off.
+    if let Some(pdf_dir) = config.capture_pdf_dir() {
+        let removed_capture_tmp = storage::remove_stale_capture_tmp(
+            std::path::Path::new(pdf_dir),
+            Duration::from_secs(24 * 3600),
+        )
+        .await?;
+        if removed_capture_tmp > 0 {
+            tracing::info!(removed_capture_tmp, "removed stale capture temp files");
+        }
+    }
+
     Ok(())
 }
