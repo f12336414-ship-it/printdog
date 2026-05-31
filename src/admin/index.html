@@ -555,7 +555,7 @@
                 <input id="webhookUrl" placeholder="https://client.example.com/printdog/callback">
               </label>
               <label>签名密钥 signing_secret
-                <span class="hint">设置后回调会带 X-Printdog-Signature，便于客户端校验来源；留空则保持当前值不变</span>
+                <span class="hint">留空＝不修改现有密钥。它的作用、生成方式与客户端验签步骤见「接入说明 → 签名密钥」。</span>
                 <input id="webhookSecret" type="password" placeholder="留空＝不修改现有密钥">
               </label>
               <div class="callout info">
@@ -636,6 +636,7 @@
             <a href="#sec-lookup">现场查询工具</a>
             <a href="#sec-status">状态判断</a>
             <a href="#sec-pull">主动查询接口</a>
+            <a href="#sec-signing">签名密钥</a>
             <a href="#sec-push">主动推送接口</a>
             <a href="#sec-register">注册回调地址</a>
             <a href="#sec-sample">客户端示例</a>
@@ -712,6 +713,83 @@
   }
 }</code></pre></div>
           <p class="lead">建议轮询间隔 1–2 秒，直到 <code>status</code> 为 <code>completed</code> / <code>failed</code> / <code>canceled</code>。需要完整状态变迁可调用 <code>GET /jobs/{id}/events</code>。</p>
+        </article>
+
+        <article class="panel" id="sec-signing">
+          <div class="panel-head"><h3>签名密钥 signing_secret 是什么</h3></div>
+          <p class="lead"><code>signing_secret</code> 是 PrintDog 和客户系统共同保存的一段随机密钥，用来给 webhook 请求做 HMAC 签名。它的作用是让客户确认「这条回调确实是 PrintDog 发来的，并且请求体没有被篡改」。</p>
+
+          <table class="field-table">
+            <thead><tr><th>问题</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr>
+                <td>它是不是 API Token？</td>
+                <td>不是。API Token 是客户调用 PrintDog API 时用的访问凭证；<code>signing_secret</code> 是 PrintDog 回调客户接口时用于生成签名的共享密钥。</td>
+              </tr>
+              <tr>
+                <td>它会不会直接发给客户接口？</td>
+                <td>不会。PrintDog 不会把密钥明文放进 HTTP 请求。请求里只会带 <code>X-Printdog-Signature</code>，客户用自己保存的同一份密钥重新计算签名。</td>
+              </tr>
+              <tr>
+                <td>不配置可以吗？</td>
+                <td>可以。不配置时仍会推送 webhook，但客户无法通过签名确认来源。生产环境建议配置。</td>
+              </tr>
+              <tr>
+                <td>泄露了怎么办？</td>
+                <td>立刻换一个新密钥，同时更新 PrintDog 配置和客户系统配置。旧密钥泄露后，别人可能伪造合法签名。</td>
+              </tr>
+            </tbody>
+          </table>
+
+          <p><strong>推荐生成方式</strong></p>
+          <p>使用长度足够的随机字符串，建议至少 32 字节随机值。不要使用公司名、手机号、固定短语、API Token 或数据库密码。</p>
+          <div class="codeblock"><pre><code># PowerShell 生成 32 字节随机密钥（Base64）
+$bytes = New-Object byte[] 32
+[System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+[Convert]::ToBase64String($bytes)</code></pre></div>
+
+          <p><strong>PrintDog 侧如何配置</strong></p>
+          <div class="codeblock"><pre><code>[webhook]
+url = "https://client.example.com/printdog/callback"
+signing_secret = "把上面生成的随机密钥放这里"
+timeout_secs = 10
+max_attempts = 3
+poll_interval_ms = 1000
+batch_size = 16</code></pre></div>
+
+          <p>也可以用环境变量配置：</p>
+          <div class="codeblock"><pre><code>PRINTDOG_WEBHOOK_SIGNING_SECRET=把上面生成的随机密钥放这里</code></pre></div>
+
+          <p><strong>PrintDog 发出的签名头长这样</strong></p>
+          <div class="codeblock"><pre><code>X-Printdog-Signature: t=1780249128,v1=74a1f827540216e0e2b3d07ba266332c4696052faedf4dc91e4f14d3e1580c9b</code></pre></div>
+          <table class="field-table">
+            <thead><tr><th>部分</th><th>含义</th></tr></thead>
+            <tbody>
+              <tr><td><code>t</code></td><td>Unix 秒级时间戳。客户可用它判断请求是否过旧，防止旧请求被重放。</td></tr>
+              <tr><td><code>v1</code></td><td>签名值。算法是 <code>HMAC-SHA256</code>，结果用小写十六进制表示。</td></tr>
+            </tbody>
+          </table>
+
+          <p><strong>客户系统验签步骤</strong></p>
+          <ol>
+            <li>读取原始请求体字节，注意是「原始 body」，不是 JSON 解析后再序列化的字符串。</li>
+            <li>读取 <code>X-Printdog-Signature</code>，拆出 <code>t</code> 和 <code>v1</code>。</li>
+            <li>拼接待签名字符串：<code>&lt;t&gt;.&lt;原始请求体&gt;</code>，中间是英文句点。</li>
+            <li>使用客户系统保存的 <code>signing_secret</code> 计算 <code>HMAC_SHA256</code>。</li>
+            <li>把计算出的十六进制结果与 <code>v1</code> 做常量时间比较。</li>
+            <li>可选：检查 <code>t</code> 和当前时间差，例如超过 5 分钟就拒绝，降低重放风险。</li>
+          </ol>
+
+          <div class="codeblock"><pre><code>signed_payload = timestamp + "." + raw_request_body
+expected = HMAC_SHA256(signing_secret, signed_payload)
+valid = constant_time_equal(expected_hex, v1_from_header)</code></pre></div>
+
+          <div class="callout warn">
+            <span class="ico">!</span>
+            <div>
+              <p><strong>常见验签失败原因：</strong>客户先把 JSON 解析成对象又重新序列化、body 编码不是原始 UTF-8、漏掉时间戳和英文句点、使用了错误的密钥、把 API Token 当作 <code>signing_secret</code>、或者比较时大小写/hex 编码处理不一致。</p>
+            </div>
+          </div>
         </article>
 
         <article class="panel" id="sec-push">
@@ -873,7 +951,7 @@ batch_size = 16</code></pre></div>
 
         <article class="panel" id="sec-sample">
           <div class="panel-head"><h3>客户端接口示例（多语言）</h3></div>
-          <p class="lead">每个示例都做了三件事：① 用<strong>原始 body</strong> 校验 <code>X-Printdog-Signature</code>；② 解析 <code>event</code> 与 <code>job</code>；③ 按 <code>job.id + event</code> 幂等落库后返回 <code>2xx</code>。把 <code>your-signing-secret</code> 换成配置里的 <code>signing_secret</code>。</p>
+          <p class="lead">这些示例演示<strong>厂商如何按本文档新建一个回调接口，并在收到入参后把 JSON 解析成数据结构、按 <code>event</code> 分支处理业务</strong>。重点在解析与取字段：<code>completed</code> 取 <code>output_path</code> / <code>output_sha256</code>，<code>failed</code> 取 <code>last_error</code>。验签只用一行 <code>verify(...)</code> 表示，其完整实现见上方「<a href="#sec-signing">签名密钥</a>」段；最后按 <code>job.id + event</code> 幂等落库并返回 <code>2xx</code>。</p>
           <div class="code-tabs" id="sampleTabs">
             <div class="code-tab-bar">
               <button class="code-tab active" type="button" data-lang="csharp">C#</button>
@@ -884,177 +962,226 @@ batch_size = 16</code></pre></div>
             </div>
 
             <div class="code-pane active" data-lang="csharp">
-              <div class="codeblock"><pre><code>// ASP.NET Core minimal API (Program.cs)
-using System.Security.Cryptography;
-using System.Text;
+              <div class="codeblock"><pre><code>// ASP.NET Core minimal API —— 新建一个接收 PrintDog 回调的接口
 using System.Text.Json;
+using System.Text.Json.Serialization;
+
+// 1) 按文档定义入参模型（JSON 是下划线命名，用特性映射到属性）
+record Notification(
+    [property: JsonPropertyName("event")] string Event,
+    [property: JsonPropertyName("job")]   JobInfo Job);
+
+record JobInfo(
+    [property: JsonPropertyName("id")]                    string Id,
+    [property: JsonPropertyName("printer")]              string Printer,
+    [property: JsonPropertyName("status")]               string Status,
+    [property: JsonPropertyName("completed_at")]         string? CompletedAt,
+    [property: JsonPropertyName("last_error")]           string? LastError,
+    [property: JsonPropertyName("storage_mode")]         string? StorageMode,
+    [property: JsonPropertyName("output_path")]          string? OutputPath,
+    [property: JsonPropertyName("output_sha256")]        string? OutputSha256,
+    [property: JsonPropertyName("source_document_name")] string? SourceDocumentName);
 
 app.MapPost("/printdog/callback", async (HttpRequest req) =&gt;
 {
     using var reader = new StreamReader(req.Body);
-    string rawBody = await reader.ReadToEndAsync();      // 原始 body，用于校验签名
+    string rawBody = await reader.ReadToEndAsync();
 
+    // 2) 验签（实现见「签名密钥」段；没配 signing_secret 时无此头，可跳过）
     string? sig = req.Headers["X-Printdog-Signature"];
-    if (!string.IsNullOrEmpty(sig) &amp;&amp; !VerifySignature(sig, rawBody, "your-signing-secret"))
+    if (!string.IsNullOrEmpty(sig) &amp;&amp; !Verify(sig, rawBody))
         return Results.Unauthorized();
 
-    using var doc = JsonDocument.Parse(rawBody);
-    var root = doc.RootElement;
-    string evt = root.GetProperty("event").GetString()!;
-    var job = root.GetProperty("job");
-    string jobId = job.GetProperty("id").GetString()!;
-    string status = job.GetProperty("status").GetString()!;
+    // 3) 解析入参
+    var n = JsonSerializer.Deserialize&lt;Notification&gt;(rawBody)!;
+    JobInfo job = n.Job;
 
-    await SavePrintResult(jobId, evt, status);           // 按 jobId + evt 幂等
+    // 4) 按 event 分支取字段、处理业务
+    switch (n.Event)
+    {
+        case "completed":   // capture 任务：拿到生成的 PDF 路径与哈希
+            await OnPrinted(job.Id, job.Printer, job.OutputPath, job.OutputSha256, job.CompletedAt);
+            break;
+        case "failed":
+            await OnFailed(job.Id, job.LastError);
+            break;
+        case "canceled":
+            await OnCanceled(job.Id);
+            break;
+        case "needs_attention":
+            await OnNeedsAttention(job.Id, job.LastError);
+            break;
+    }
+
+    // 5) 幂等键 = job.Id + n.Event；落库后返回 2xx
     return Results.NoContent();
-});
-
-static bool VerifySignature(string header, string body, string secret)
-{
-    // header: t=1717142400,v1=&lt;hex&gt;
-    var parts = header.Split(',')
-        .Select(p =&gt; p.Split('=', 2))
-        .ToDictionary(p =&gt; p[0], p =&gt; p[1]);
-    byte[] expected = new HMACSHA256(Encoding.UTF8.GetBytes(secret))
-        .ComputeHash(Encoding.UTF8.GetBytes($"{parts["t"]}.{body}"));
-    byte[] actual = Convert.FromHexString(parts["v1"]);
-    return CryptographicOperations.FixedTimeEquals(expected, actual);
-}</code></pre></div>
+});</code></pre></div>
             </div>
 
             <div class="code-pane" data-lang="java">
-              <div class="codeblock"><pre><code>// Spring Boot Controller
+              <div class="codeblock"><pre><code>// Spring Boot —— 新建一个接收 PrintDog 回调的接口
+import com.fasterxml.jackson.annotation.*;
 import com.fasterxml.jackson.databind.*;
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.util.*;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+// 1) 按文档定义入参模型；忽略未列出的字段
+@JsonIgnoreProperties(ignoreUnknown = true)
+record JobInfo(String id, String printer, String status,
+               @JsonProperty("completed_at") String completedAt,
+               @JsonProperty("last_error") String lastError,
+               @JsonProperty("storage_mode") String storageMode,
+               @JsonProperty("output_path") String outputPath,
+               @JsonProperty("output_sha256") String outputSha256,
+               @JsonProperty("source_document_name") String sourceDocumentName) {}
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+record Notification(String event, JobInfo job) {}
+
 @RestController
 public class PrintdogCallback {
-    private static final String SECRET = "your-signing-secret";
+    private final ObjectMapper mapper = new ObjectMapper();
 
     @PostMapping(value = "/printdog/callback", consumes = "application/json")
     public ResponseEntity&lt;Void&gt; callback(
             @RequestHeader(value = "X-Printdog-Signature", required = false) String sig,
-            @RequestBody String rawBody) throws Exception {     // 原始 body
+            @RequestBody String rawBody) throws Exception {
 
+        // 2) 验签（verify 实现见「签名密钥」段）
         if (sig != null &amp;&amp; !verify(sig, rawBody)) return ResponseEntity.status(401).build();
 
-        JsonNode root = new ObjectMapper().readTree(rawBody);
-        String event = root.get("event").asText();
-        JsonNode job = root.get("job");
+        // 3) 解析入参
+        Notification n = mapper.readValue(rawBody, Notification.class);
+        JobInfo job = n.job();
 
-        savePrintResult(job.get("id").asText(), event, job.get("status").asText());
-        return ResponseEntity.noContent().build();           // 204
-    }
+        // 4) 按 event 分支取字段、处理业务
+        switch (n.event()) {
+            case "completed" -&gt; onPrinted(job.id(), job.printer(), job.outputPath(), job.outputSha256());
+            case "failed" -&gt; onFailed(job.id(), job.lastError());
+            case "canceled" -&gt; onCanceled(job.id());
+            case "needs_attention" -&gt; onNeedsAttention(job.id(), job.lastError());
+        }
 
-    private boolean verify(String header, String body) throws Exception {
-        Map&lt;String, String&gt; p = new HashMap&lt;&gt;();
-        for (String kv : header.split(",")) { String[] x = kv.split("=", 2); p.put(x[0], x[1]); }
-        Mac mac = Mac.getInstance("HmacSHA256");
-        mac.init(new SecretKeySpec(SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
-        byte[] expected = mac.doFinal((p.get("t") + "." + body).getBytes(StandardCharsets.UTF_8));
-        return MessageDigest.isEqual(expected, HexFormat.of().parseHex(p.get("v1")));
+        // 5) 幂等键 = job.id() + n.event()；落库后返回 204
+        return ResponseEntity.noContent().build();
     }
 }</code></pre></div>
             </div>
 
             <div class="code-pane" data-lang="python">
-              <div class="codeblock"><pre><code># Flask
-import hmac, hashlib
+              <div class="codeblock"><pre><code># Flask —— 新建一个接收 PrintDog 回调的接口
 from flask import Flask, request, abort
 
 app = Flask(__name__)
-SECRET = b"your-signing-secret"
 
 @app.post("/printdog/callback")
 def callback():
-    raw = request.get_data()                      # 原始字节，用于校验签名
+    raw = request.get_data()                       # 原始字节（验签要用）
+
+    # 2) 验签（verify 实现见「签名密钥」段）
     sig = request.headers.get("X-Printdog-Signature")
     if sig and not verify(sig, raw):
         abort(401)
 
-    payload = request.get_json()
-    event, job = payload["event"], payload["job"]
+    # 3) 解析入参
+    data = request.get_json()
+    event = data["event"]
+    job = data["job"]                              # 可选字段用 job.get(...) 取，避免 KeyError
 
-    save_print_result(job["id"], event, job["status"])   # 按 id + event 幂等
-    return "", 204
+    # 4) 按 event 分支取字段、处理业务
+    if event == "completed":                       # capture 任务：拿到生成的 PDF 信息
+        on_printed(job["id"], job["printer"], job.get("output_path"),
+                   job.get("output_sha256"), job.get("completed_at"))
+    elif event == "failed":
+        on_failed(job["id"], job.get("last_error"))
+    elif event == "canceled":
+        on_canceled(job["id"])
+    elif event == "needs_attention":
+        on_needs_attention(job["id"], job.get("last_error"))
 
-def verify(header: str, raw: bytes) -&gt; bool:
-    parts = dict(kv.split("=", 1) for kv in header.split(","))
-    signed = parts["t"].encode() + b"." + raw
-    expected = hmac.new(SECRET, signed, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, parts["v1"])</code></pre></div>
+    # 5) 幂等键 = job["id"] + event；落库后返回 204
+    return "", 204</code></pre></div>
             </div>
 
             <div class="code-pane" data-lang="node">
-              <div class="codeblock"><pre><code>// Node.js / Express
-const crypto = require("crypto");
-const SECRET = "your-signing-secret";
-
-// 用 raw body 校验签名：注意要拿到未解析的请求体
+              <div class="codeblock"><pre><code>// Express —— 新建一个接收 PrintDog 回调的接口
+// express.raw 保留未解析的原始 body（验签要用）
 app.post("/printdog/callback", express.raw({ type: "application/json" }), (req, res) =&gt; {
-  const raw = req.body;                           // Buffer
+  const raw = req.body;                            // Buffer
+
+  // 2) 验签（verify 实现见「签名密钥」段）
   const sig = req.headers["x-printdog-signature"];
   if (sig &amp;&amp; !verify(sig, raw)) return res.sendStatus(401);
 
+  // 3) 解析入参
   const { event, job } = JSON.parse(raw.toString("utf8"));
-  savePrintResult(job.id, event, job.status);     // 按 job.id + event 幂等
-  res.sendStatus(204);
-});
 
-function verify(header, raw) {
-  const p = Object.fromEntries(header.split(",").map((kv) =&gt; kv.split("=")));
-  const expected = crypto.createHmac("sha256", SECRET)
-    .update(`${p.t}.`).update(raw).digest();
-  const got = Buffer.from(p.v1, "hex");
-  return expected.length === got.length &amp;&amp; crypto.timingSafeEqual(expected, got);
-}</code></pre></div>
+  // 4) 按 event 分支取字段、处理业务
+  switch (event) {
+    case "completed":   // capture 任务：拿到生成的 PDF 路径与哈希
+      onPrinted(job.id, job.printer, job.output_path, job.output_sha256, job.completed_at);
+      break;
+    case "failed":
+      onFailed(job.id, job.last_error);
+      break;
+    case "canceled":
+      onCanceled(job.id);
+      break;
+    case "needs_attention":
+      onNeedsAttention(job.id, job.last_error);
+      break;
+  }
+
+  // 5) 幂等键 = job.id + event；落库后返回 204
+  res.sendStatus(204);
+});</code></pre></div>
             </div>
 
             <div class="code-pane" data-lang="rust">
-              <div class="codeblock"><pre><code>// axum 0.7
+              <div class="codeblock"><pre><code>// axum 0.7 + serde —— 新建一个接收 PrintDog 回调的接口
 use axum::{body::Bytes, http::{HeaderMap, StatusCode}, routing::post, Router};
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
-use subtle::ConstantTimeEq;
+use serde::Deserialize;
 
-const SECRET: &amp;[u8] = b"your-signing-secret";
+// 1) 按文档定义入参模型；未列出的字段会被忽略
+#[derive(Deserialize)]
+struct Notification { event: String, job: JobInfo }
+
+#[derive(Deserialize)]
+struct JobInfo {
+    id: String,
+    printer: String,
+    status: String,
+    #[serde(default)] completed_at: Option&lt;String&gt;,
+    #[serde(default)] last_error: Option&lt;String&gt;,
+    #[serde(default)] storage_mode: Option&lt;String&gt;,
+    #[serde(default)] output_path: Option&lt;String&gt;,
+    #[serde(default)] output_sha256: Option&lt;String&gt;,
+    #[serde(default)] source_document_name: Option&lt;String&gt;,
+}
 
 async fn callback(headers: HeaderMap, body: Bytes) -&gt; StatusCode {
+    // 2) 验签（verify 实现见「签名密钥」段）
     if let Some(sig) = headers.get("X-Printdog-Signature").and_then(|v| v.to_str().ok()) {
         if !verify(sig, &amp;body) { return StatusCode::UNAUTHORIZED; }
     }
-    let Ok(payload) = serde_json::from_slice::&lt;serde_json::Value&gt;(&amp;body) else {
+
+    // 3) 解析入参
+    let Ok(n) = serde_json::from_slice::&lt;Notification&gt;(&amp;body) else {
         return StatusCode::BAD_REQUEST;
     };
-    let event = payload["event"].as_str().unwrap_or_default();
-    let job_id = payload["job"]["id"].as_str().unwrap_or_default();
-    let status = payload["job"]["status"].as_str().unwrap_or_default();
+    let job = n.job;
 
-    save_print_result(job_id, event, status).await;    // 按 job_id + event 幂等
-    StatusCode::NO_CONTENT
-}
-
-fn verify(header: &amp;str, raw: &amp;[u8]) -&gt; bool {
-    let (mut t, mut v1) = ("", "");
-    for kv in header.split(',') {
-        match kv.split_once('=') {
-            Some(("t", x)) =&gt; t = x,
-            Some(("v1", x)) =&gt; v1 = x,
-            _ =&gt; {}
-        }
+    // 4) 按 event 分支取字段、处理业务
+    match n.event.as_str() {
+        "completed" =&gt; on_printed(&amp;job.id, &amp;job.printer, job.output_path.as_deref(), job.output_sha256.as_deref()).await,
+        "failed" =&gt; on_failed(&amp;job.id, job.last_error.as_deref()).await,
+        "canceled" =&gt; on_canceled(&amp;job.id).await,
+        "needs_attention" =&gt; on_needs_attention(&amp;job.id, job.last_error.as_deref()).await,
+        _ =&gt; {}
     }
-    let mut mac = Hmac::&lt;Sha256&gt;::new_from_slice(SECRET).unwrap();
-    mac.update(t.as_bytes());
-    mac.update(b".");
-    mac.update(raw);
-    let expected = hex::encode(mac.finalize().into_bytes());
-    expected.as_bytes().ct_eq(v1.as_bytes()).into()
+
+    // 5) 幂等键 = job.id + n.event；落库后返回 204
+    StatusCode::NO_CONTENT
 }
 
 #[tokio::main]

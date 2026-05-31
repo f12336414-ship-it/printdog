@@ -261,160 +261,181 @@ When `signing_secret` is configured, each request carries
 
 ### Client endpoint examples
 
-Each example: ① verifies `X-Printdog-Signature` over the **raw body**, ② parses
-`event` + `job`, ③ persists idempotently on `job.id + event`, ④ returns `2xx`.
-Replace `your-signing-secret` with the configured `signing_secret`.
+These show how a vendor **builds the callback endpoint and parses the incoming
+parameters into a typed model, then dispatches on `event`** — `completed` reads
+`output_path` / `output_sha256`, `failed` reads `last_error`. Signature checking
+is shown as a single `verify(...)` call; its implementation is in *Verifying the
+signature* above. Persist idempotently on `job.id + event`, then return `2xx`.
 
 **C# (ASP.NET Core minimal API)**
 
 ```csharp
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+
+// 1) Model the payload (JSON is snake_case; map it with attributes)
+record Notification(
+    [property: JsonPropertyName("event")] string Event,
+    [property: JsonPropertyName("job")]   JobInfo Job);
+
+record JobInfo(
+    [property: JsonPropertyName("id")]                    string Id,
+    [property: JsonPropertyName("printer")]              string Printer,
+    [property: JsonPropertyName("status")]               string Status,
+    [property: JsonPropertyName("completed_at")]         string? CompletedAt,
+    [property: JsonPropertyName("last_error")]           string? LastError,
+    [property: JsonPropertyName("output_path")]          string? OutputPath,
+    [property: JsonPropertyName("output_sha256")]        string? OutputSha256,
+    [property: JsonPropertyName("source_document_name")] string? SourceDocumentName);
 
 app.MapPost("/printdog/callback", async (HttpRequest req) =>
 {
     using var reader = new StreamReader(req.Body);
-    string rawBody = await reader.ReadToEndAsync();          // raw body for signature
+    string rawBody = await reader.ReadToEndAsync();
 
-    string? sig = req.Headers["X-Printdog-Signature"];
-    if (!string.IsNullOrEmpty(sig) && !VerifySignature(sig, rawBody, "your-signing-secret"))
+    string? sig = req.Headers["X-Printdog-Signature"];     // 2) verify (see above)
+    if (!string.IsNullOrEmpty(sig) && !Verify(sig, rawBody))
         return Results.Unauthorized();
 
-    using var doc = JsonDocument.Parse(rawBody);
-    var root = doc.RootElement;
-    string evt = root.GetProperty("event").GetString()!;
-    var job = root.GetProperty("job");
-    await SavePrintResult(job.GetProperty("id").GetString()!, evt,
-                          job.GetProperty("status").GetString()!);   // idempotent
-    return Results.NoContent();
-});
+    var n = JsonSerializer.Deserialize<Notification>(rawBody)!;   // 3) parse
+    JobInfo job = n.Job;
 
-static bool VerifySignature(string header, string body, string secret)
-{
-    var parts = header.Split(',').Select(p => p.Split('=', 2))
-        .ToDictionary(p => p[0], p => p[1]);                 // t=...,v1=<hex>
-    byte[] expected = new HMACSHA256(Encoding.UTF8.GetBytes(secret))
-        .ComputeHash(Encoding.UTF8.GetBytes($"{parts["t"]}.{body}"));
-    return CryptographicOperations.FixedTimeEquals(expected, Convert.FromHexString(parts["v1"]));
-}
+    switch (n.Event)                                       // 4) dispatch on event
+    {
+        case "completed": await OnPrinted(job.Id, job.Printer, job.OutputPath, job.OutputSha256); break;
+        case "failed":    await OnFailed(job.Id, job.LastError); break;
+        case "canceled":  await OnCanceled(job.Id); break;
+        case "needs_attention": await OnNeedsAttention(job.Id, job.LastError); break;
+    }
+    return Results.NoContent();                            // 5) idempotent on Id+Event
+});
 ```
 
 **Java (Spring Boot)**
 
 ```java
+import com.fasterxml.jackson.annotation.*;
+import com.fasterxml.jackson.databind.*;
+
+// 1) Model the payload; ignore fields you don't use
+@JsonIgnoreProperties(ignoreUnknown = true)
+record JobInfo(String id, String printer, String status,
+               @JsonProperty("completed_at") String completedAt,
+               @JsonProperty("last_error") String lastError,
+               @JsonProperty("output_path") String outputPath,
+               @JsonProperty("output_sha256") String outputSha256,
+               @JsonProperty("source_document_name") String sourceDocumentName) {}
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+record Notification(String event, JobInfo job) {}
+
 @PostMapping(value = "/printdog/callback", consumes = "application/json")
 public ResponseEntity<Void> callback(
         @RequestHeader(value = "X-Printdog-Signature", required = false) String sig,
-        @RequestBody String rawBody) throws Exception {       // raw body
-    if (sig != null && !verify(sig, rawBody)) return ResponseEntity.status(401).build();
+        @RequestBody String rawBody) throws Exception {
+    if (sig != null && !verify(sig, rawBody)) return ResponseEntity.status(401).build();  // 2) verify
 
-    JsonNode root = new ObjectMapper().readTree(rawBody);
-    JsonNode job = root.get("job");
-    savePrintResult(job.get("id").asText(), root.get("event").asText(), job.get("status").asText());
-    return ResponseEntity.noContent().build();                // 204
-}
+    Notification n = new ObjectMapper().readValue(rawBody, Notification.class);  // 3) parse
+    JobInfo job = n.job();
 
-private boolean verify(String header, String body) throws Exception {
-    Map<String, String> p = new HashMap<>();
-    for (String kv : header.split(",")) { String[] x = kv.split("=", 2); p.put(x[0], x[1]); }
-    Mac mac = Mac.getInstance("HmacSHA256");
-    mac.init(new SecretKeySpec("your-signing-secret".getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
-    byte[] expected = mac.doFinal((p.get("t") + "." + body).getBytes(StandardCharsets.UTF_8));
-    return MessageDigest.isEqual(expected, HexFormat.of().parseHex(p.get("v1")));
+    switch (n.event()) {                                   // 4) dispatch on event
+        case "completed" -> onPrinted(job.id(), job.printer(), job.outputPath(), job.outputSha256());
+        case "failed" -> onFailed(job.id(), job.lastError());
+        case "canceled" -> onCanceled(job.id());
+        case "needs_attention" -> onNeedsAttention(job.id(), job.lastError());
+    }
+    return ResponseEntity.noContent().build();             // 5) idempotent on id+event
 }
 ```
 
 **Python (Flask)**
 
 ```python
-import hmac, hashlib
 from flask import Flask, request, abort
 
 app = Flask(__name__)
-SECRET = b"your-signing-secret"
 
 @app.post("/printdog/callback")
 def callback():
-    raw = request.get_data()                       # raw bytes for signature
+    raw = request.get_data()                       # raw bytes (needed by verify)
     sig = request.headers.get("X-Printdog-Signature")
-    if sig and not verify(sig, raw):
+    if sig and not verify(sig, raw):               # 2) verify (see above)
         abort(401)
-    payload = request.get_json()
-    job = payload["job"]
-    save_print_result(job["id"], payload["event"], job["status"])   # idempotent
-    return "", 204
 
-def verify(header: str, raw: bytes) -> bool:
-    parts = dict(kv.split("=", 1) for kv in header.split(","))
-    expected = hmac.new(SECRET, parts["t"].encode() + b"." + raw, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, parts["v1"])
+    data = request.get_json()                      # 3) parse
+    event, job = data["event"], data["job"]        # optional fields via job.get(...)
+
+    if event == "completed":                       # 4) dispatch on event
+        on_printed(job["id"], job["printer"], job.get("output_path"), job.get("output_sha256"))
+    elif event == "failed":
+        on_failed(job["id"], job.get("last_error"))
+    elif event == "canceled":
+        on_canceled(job["id"])
+    elif event == "needs_attention":
+        on_needs_attention(job["id"], job.get("last_error"))
+
+    return "", 204                                 # 5) idempotent on id+event
 ```
 
 **Node.js (Express)**
 
 ```js
-const crypto = require("crypto");
-const SECRET = "your-signing-secret";
-
-// express.raw keeps the unparsed body needed for the signature
+// express.raw keeps the unparsed body needed by verify
 app.post("/printdog/callback", express.raw({ type: "application/json" }), (req, res) => {
   const raw = req.body;                            // Buffer
   const sig = req.headers["x-printdog-signature"];
-  if (sig && !verify(sig, raw)) return res.sendStatus(401);
+  if (sig && !verify(sig, raw)) return res.sendStatus(401);   // 2) verify (see above)
 
-  const { event, job } = JSON.parse(raw.toString("utf8"));
-  savePrintResult(job.id, event, job.status);      // idempotent
-  res.sendStatus(204);
+  const { event, job } = JSON.parse(raw.toString("utf8"));    // 3) parse
+
+  switch (event) {                                 // 4) dispatch on event
+    case "completed": onPrinted(job.id, job.printer, job.output_path, job.output_sha256); break;
+    case "failed":    onFailed(job.id, job.last_error); break;
+    case "canceled":  onCanceled(job.id); break;
+    case "needs_attention": onNeedsAttention(job.id, job.last_error); break;
+  }
+  res.sendStatus(204);                             // 5) idempotent on id+event
 });
-
-function verify(header, raw) {
-  const p = Object.fromEntries(header.split(",").map((kv) => kv.split("=")));
-  const expected = crypto.createHmac("sha256", SECRET).update(`${p.t}.`).update(raw).digest();
-  const got = Buffer.from(p.v1, "hex");
-  return expected.length === got.length && crypto.timingSafeEqual(expected, got);
-}
 ```
 
-**Rust (axum 0.7)**
+**Rust (axum 0.7 + serde)**
 
 ```rust
 use axum::{body::Bytes, http::{HeaderMap, StatusCode}, routing::post, Router};
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
-use subtle::ConstantTimeEq;
+use serde::Deserialize;
 
-const SECRET: &[u8] = b"your-signing-secret";
+// 1) Model the payload; unlisted fields are ignored
+#[derive(Deserialize)]
+struct Notification { event: String, job: JobInfo }
+
+#[derive(Deserialize)]
+struct JobInfo {
+    id: String,
+    printer: String,
+    status: String,
+    #[serde(default)] completed_at: Option<String>,
+    #[serde(default)] last_error: Option<String>,
+    #[serde(default)] output_path: Option<String>,
+    #[serde(default)] output_sha256: Option<String>,
+    #[serde(default)] source_document_name: Option<String>,
+}
 
 async fn callback(headers: HeaderMap, body: Bytes) -> StatusCode {
     if let Some(sig) = headers.get("X-Printdog-Signature").and_then(|v| v.to_str().ok()) {
-        if !verify(sig, &body) { return StatusCode::UNAUTHORIZED; }
+        if !verify(sig, &body) { return StatusCode::UNAUTHORIZED; }   // 2) verify (see above)
     }
-    let Ok(p) = serde_json::from_slice::<serde_json::Value>(&body) else {
+    let Ok(n) = serde_json::from_slice::<Notification>(&body) else {  // 3) parse
         return StatusCode::BAD_REQUEST;
     };
-    save_print_result(
-        p["job"]["id"].as_str().unwrap_or_default(),
-        p["event"].as_str().unwrap_or_default(),
-        p["job"]["status"].as_str().unwrap_or_default(),
-    ).await;                                          // idempotent
-    StatusCode::NO_CONTENT
-}
-
-fn verify(header: &str, raw: &[u8]) -> bool {
-    let (mut t, mut v1) = ("", "");
-    for kv in header.split(',') {
-        match kv.split_once('=') {
-            Some(("t", x)) => t = x,
-            Some(("v1", x)) => v1 = x,
-            _ => {}
-        }
+    let job = n.job;
+    match n.event.as_str() {                                          // 4) dispatch on event
+        "completed" => on_printed(&job.id, &job.printer, job.output_path.as_deref(), job.output_sha256.as_deref()).await,
+        "failed" => on_failed(&job.id, job.last_error.as_deref()).await,
+        "canceled" => on_canceled(&job.id).await,
+        "needs_attention" => on_needs_attention(&job.id, job.last_error.as_deref()).await,
+        _ => {}
     }
-    let mut mac = Hmac::<Sha256>::new_from_slice(SECRET).unwrap();
-    mac.update(t.as_bytes());
-    mac.update(b".");
-    mac.update(raw);
-    hex::encode(mac.finalize().into_bytes()).as_bytes().ct_eq(v1.as_bytes()).into()
+    StatusCode::NO_CONTENT                                            // 5) idempotent on id+event
 }
 ```
 
