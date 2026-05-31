@@ -48,6 +48,7 @@ require_auth = false
 [maintenance]
 enabled = true
 retention_days = 30
+needs_attention_retention_days = 30
 cleanup_interval_secs = 3600
 cleanup_batch_size = 100
 

@@ -37,11 +37,17 @@ const WEBHOOK_DELIVERIES_BY_JOB: TableDefinition<&str, u64> =
 const ATTEMPTS: TableDefinition<u64, &[u8]> = TableDefinition::new("job_attempts");
 const ATTEMPTS_BY_JOB: TableDefinition<&str, u64> = TableDefinition::new("attempts_by_job");
 const SCHEMA_VERSION: &str = "2";
-const DERIVED_INDEXES_VERSION: &str = "2";
+const DERIVED_INDEXES_VERSION: &str = "3";
 
 #[derive(Clone)]
 pub struct Db {
     backend: Arc<dyn DbBackend>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StaleRecovery {
+    pub recovered: usize,
+    pub needs_attention: Vec<Job>,
 }
 
 trait DbBackend: Send + Sync {
@@ -66,10 +72,15 @@ trait DbBackend: Send + Sync {
         cutoff: chrono::DateTime<Utc>,
         limit: usize,
     ) -> Result<Vec<Job>>;
+    fn needs_attention_jobs_older_than(
+        &self,
+        cutoff: chrono::DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<Job>>;
     fn delete_job(&self, job_id: &str) -> Result<()>;
     fn cancel_job(&self, job_id: &str) -> Result<Job>;
     fn retry_job(&self, job_id: &str) -> Result<Job>;
-    fn recover_stale_jobs(&self, processing_timeout_secs: i64) -> Result<usize>;
+    fn recover_stale_jobs(&self, processing_timeout_secs: i64) -> Result<StaleRecovery>;
     fn queued_jobs(&self, limit: usize) -> Result<Vec<Job>>;
     fn claim_job(&self, job_id: &str) -> Result<Option<Job>>;
     fn complete_job(&self, job: &Job) -> Result<Option<Job>>;
@@ -183,6 +194,14 @@ impl Db {
         self.backend.terminal_jobs_older_than(cutoff, limit)
     }
 
+    pub fn needs_attention_jobs_older_than(
+        &self,
+        cutoff: chrono::DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<Job>> {
+        self.backend.needs_attention_jobs_older_than(cutoff, limit)
+    }
+
     pub fn delete_job(&self, job_id: &str) -> Result<()> {
         self.backend.delete_job(job_id)
     }
@@ -195,7 +214,7 @@ impl Db {
         self.backend.retry_job(job_id)
     }
 
-    pub fn recover_stale_jobs(&self, processing_timeout_secs: i64) -> Result<usize> {
+    pub fn recover_stale_jobs(&self, processing_timeout_secs: i64) -> Result<StaleRecovery> {
         self.backend.recover_stale_jobs(processing_timeout_secs)
     }
 
@@ -439,9 +458,16 @@ impl RedbBackend {
     }
 
     fn refresh_derived_indexes(tx: &redb::WriteTransaction) -> Result<()> {
+        clear_str_key_table(tx, JOBS_BY_CREATED)?;
+        clear_str_key_table(tx, JOBS_BY_STATUS_CREATED)?;
+        clear_str_key_table(tx, JOBS_BY_QUEUE)?;
+        clear_str_key_table(tx, JOBS_BY_TERMINAL_UPDATED)?;
         clear_str_key_table(tx, JOBS_BY_IN_FLIGHT_UPDATED)?;
+        clear_str_key_table(tx, IDEMPOTENCY_KEYS)?;
         clear_str_key_table(tx, WEBHOOK_OUTBOX_BY_JOB)?;
+        clear_str_key_table(tx, WEBHOOK_DUE)?;
         clear_str_key_table(tx, WEBHOOK_DELIVERIES_BY_JOB)?;
+        clear_str_key_table(tx, ATTEMPTS_BY_JOB)?;
 
         let jobs = {
             let table = tx.open_table(JOBS)?;
@@ -452,11 +478,7 @@ impl RedbBackend {
             jobs
         };
         for job in jobs {
-            if is_in_flight_status(job.status) {
-                let mut table = tx.open_table(JOBS_BY_IN_FLIGHT_UPDATED)?;
-                let key = job_in_flight_updated_key(&job);
-                table.insert(key.as_str(), job.id.as_str())?;
-            }
+            Self::insert_job_indexes(tx, &job)?;
         }
 
         let outbox = {
@@ -469,6 +491,7 @@ impl RedbBackend {
         };
         for item in outbox {
             insert_webhook_outbox_by_job(tx, &item)?;
+            insert_webhook_due(tx, &item)?;
         }
 
         let deliveries = {
@@ -483,6 +506,20 @@ impl RedbBackend {
             let mut table = tx.open_table(WEBHOOK_DELIVERIES_BY_JOB)?;
             let key = job_child_key(&delivery.job_id, delivery.id);
             table.insert(key.as_str(), delivery.id)?;
+        }
+
+        let attempts = {
+            let table = tx.open_table(ATTEMPTS)?;
+            let mut attempts = Vec::new();
+            for row in table.iter()? {
+                attempts.push(decode::<AttemptRecord>(row?.1.value())?);
+            }
+            attempts
+        };
+        for attempt in attempts {
+            let mut table = tx.open_table(ATTEMPTS_BY_JOB)?;
+            let key = job_child_key(&attempt.job_id, attempt.id);
+            table.insert(key.as_str(), attempt.id)?;
         }
 
         Ok(())
@@ -604,7 +641,7 @@ impl RedbBackend {
         Ok(())
     }
 
-    fn recover_stale_jobs_before(&self, cutoff: chrono::DateTime<Utc>) -> Result<usize> {
+    fn recover_stale_jobs_before(&self, cutoff: chrono::DateTime<Utc>) -> Result<StaleRecovery> {
         let _guard = self.write_guard()?;
         let tx = self.db.begin_write()?;
         let start = "inflight\0".to_string();
@@ -618,7 +655,7 @@ impl RedbBackend {
             }
         }
 
-        let mut recovered = 0;
+        let mut recovery = StaleRecovery::default();
         for (index_key, id) in &candidates {
             let job = match Self::get_job_in_write_tx(&tx, id) {
                 Ok(job) => job,
@@ -643,7 +680,7 @@ impl RedbBackend {
             }
 
             if job.status == JobStatus::Printing {
-                Self::set_status_in_write_tx(
+                let updated = Self::set_status_in_write_tx(
                     &tx,
                     id,
                     JobStatus::NeedsAttention,
@@ -651,6 +688,7 @@ impl RedbBackend {
                     None,
                     Some("print command may still be active"),
                 )?;
+                recovery.needs_attention.push(updated);
             } else {
                 Self::set_status_in_write_tx(
                     &tx,
@@ -661,10 +699,10 @@ impl RedbBackend {
                     Some("recovered stale in-flight job"),
                 )?;
             }
-            recovered += 1;
+            recovery.recovered += 1;
         }
         tx.commit()?;
-        Ok(recovered)
+        Ok(recovery)
     }
 }
 
@@ -1001,6 +1039,34 @@ impl DbBackend for RedbBackend {
         Ok(jobs)
     }
 
+    fn needs_attention_jobs_older_than(
+        &self,
+        cutoff: chrono::DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<Job>> {
+        let limit = limit.clamp(1, 1_000);
+        let tx = self.db.begin_read()?;
+        let prefix = format!("{}\0", JobStatus::NeedsAttention.as_str());
+        let end = prefix_end(&prefix);
+        let table = tx.open_table(JOBS_BY_STATUS_CREATED)?;
+        let mut ids = Vec::new();
+        for row in table.range(prefix.as_str()..end.as_str())? {
+            ids.push(row?.1.value().to_string());
+        }
+        drop(table);
+        let mut jobs = Vec::new();
+        for id in ids {
+            let job = Self::get_job_in_tx(&tx, &id)?;
+            if job.status == JobStatus::NeedsAttention && job.updated_at < cutoff {
+                jobs.push(job);
+                if jobs.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(jobs)
+    }
+
     fn delete_job(&self, job_id: &str) -> Result<()> {
         let _guard = self.write_guard()?;
         let tx = self.db.begin_write()?;
@@ -1083,7 +1149,7 @@ impl DbBackend for RedbBackend {
         Ok(job)
     }
 
-    fn recover_stale_jobs(&self, processing_timeout_secs: i64) -> Result<usize> {
+    fn recover_stale_jobs(&self, processing_timeout_secs: i64) -> Result<StaleRecovery> {
         let cutoff = Utc::now() - ChronoDuration::seconds(processing_timeout_secs.max(1));
         self.recover_stale_jobs_before(cutoff)
     }
@@ -1793,7 +1859,9 @@ mod tests {
             Utc::now() - ChronoDuration::seconds(30),
         );
 
-        assert_eq!(backend.recover_stale_jobs(1).unwrap(), 1);
+        let recovery = backend.recover_stale_jobs(1).unwrap();
+        assert_eq!(recovery.recovered, 1);
+        assert!(recovery.needs_attention.is_empty());
         let job = backend.get_job("job_stale").unwrap();
         assert_eq!(job.status, JobStatus::Queued);
         assert_eq!(
@@ -1823,7 +1891,7 @@ mod tests {
 
         insert_stale_inflight_candidate(&backend, "job_done");
 
-        assert_eq!(backend.recover_stale_jobs(1).unwrap(), 0);
+        assert_eq!(backend.recover_stale_jobs(1).unwrap().recovered, 0);
         let job = backend.get_job("job_done").unwrap();
         assert_eq!(job.status, JobStatus::Completed);
 
@@ -1841,7 +1909,10 @@ mod tests {
             parse_stored_time(&format_time(Utc::now() - ChronoDuration::seconds(30))).unwrap();
         force_job_updated_at(&backend, "job_equal", cutoff);
 
-        assert_eq!(backend.recover_stale_jobs_before(cutoff).unwrap(), 0);
+        assert_eq!(
+            backend.recover_stale_jobs_before(cutoff).unwrap().recovered,
+            0
+        );
         assert_eq!(
             backend.get_job("job_equal").unwrap().status,
             JobStatus::Processing
@@ -1854,7 +1925,8 @@ mod tests {
         assert_eq!(
             backend
                 .recover_stale_jobs_before(cutoff + ChronoDuration::milliseconds(1))
-                .unwrap(),
+                .unwrap()
+                .recovered,
             1
         );
         assert_eq!(
@@ -1938,12 +2010,11 @@ mod tests {
             Utc::now() - ChronoDuration::seconds(30),
         );
 
-        assert_eq!(
-            backend
-                .recover_stale_jobs_before(Utc::now() - ChronoDuration::seconds(1))
-                .unwrap(),
-            1
-        );
+        let recovery = backend
+            .recover_stale_jobs_before(Utc::now() - ChronoDuration::seconds(1))
+            .unwrap();
+        assert_eq!(recovery.recovered, 1);
+        assert_eq!(recovery.needs_attention[0].id, "job_stale_success");
         assert_eq!(
             backend.get_job("job_stale_success").unwrap().status,
             JobStatus::NeedsAttention
@@ -1953,6 +2024,48 @@ mod tests {
 
         assert_eq!(completed.status, JobStatus::Completed);
         assert!(backend.queued_jobs(10).unwrap().is_empty());
+
+        drop(backend);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn needs_attention_jobs_older_than_finds_stale_attention_jobs() {
+        let db_path = temp_db_path();
+        let backend = backend_with_default_printer(&db_path);
+        backend
+            .create_job(create_job_record("job_needs_attention"))
+            .unwrap();
+        backend.claim_job("job_needs_attention").unwrap().unwrap();
+        backend
+            .mark_dispatching("job_needs_attention")
+            .unwrap()
+            .unwrap();
+        backend
+            .mark_printing("job_needs_attention")
+            .unwrap()
+            .unwrap();
+        let recovery = backend
+            .recover_stale_jobs_before(Utc::now() + ChronoDuration::milliseconds(1))
+            .unwrap();
+        assert_eq!(recovery.recovered, 1);
+        let cutoff =
+            parse_stored_time(&format_time(Utc::now() - ChronoDuration::seconds(30))).unwrap();
+        force_job_updated_at(&backend, "job_needs_attention", cutoff);
+
+        assert!(
+            backend
+                .needs_attention_jobs_older_than(cutoff, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            backend
+                .needs_attention_jobs_older_than(cutoff + ChronoDuration::milliseconds(1), 10)
+                .unwrap()[0]
+                .id,
+            "job_needs_attention"
+        );
 
         drop(backend);
         let _ = fs::remove_file(db_path);
@@ -2022,6 +2135,76 @@ mod tests {
         assert_eq!(row_count(&tx, WEBHOOK_OUTBOX_BY_JOB), 0);
 
         drop(tx);
+        drop(backend);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn refresh_derived_indexes_rebuilds_all_job_indexes() {
+        let db_path = temp_db_path();
+        let backend = backend_with_default_printer(&db_path);
+        let mut queued = create_job_record("job_index_queued");
+        queued.idempotency_key = Some("idem-index".to_string());
+        backend.create_job(queued).unwrap();
+        backend
+            .create_job(create_job_record("job_index_done"))
+            .unwrap();
+        backend.claim_job("job_index_done").unwrap().unwrap();
+        backend.mark_dispatching("job_index_done").unwrap().unwrap();
+        let printing = backend.mark_printing("job_index_done").unwrap().unwrap();
+        backend.complete_job(&printing).unwrap().unwrap();
+        backend
+            .enqueue_webhook_outbox(
+                "job_index_queued",
+                "queued",
+                "https://example.com/hook",
+                true,
+                "{}",
+                3,
+            )
+            .unwrap();
+
+        {
+            let _guard = backend.write_guard().unwrap();
+            let tx = backend.db.begin_write().unwrap();
+            clear_str_key_table(&tx, JOBS_BY_CREATED).unwrap();
+            clear_str_key_table(&tx, JOBS_BY_STATUS_CREATED).unwrap();
+            clear_str_key_table(&tx, JOBS_BY_QUEUE).unwrap();
+            clear_str_key_table(&tx, JOBS_BY_TERMINAL_UPDATED).unwrap();
+            clear_str_key_table(&tx, JOBS_BY_IN_FLIGHT_UPDATED).unwrap();
+            clear_str_key_table(&tx, IDEMPOTENCY_KEYS).unwrap();
+            clear_str_key_table(&tx, WEBHOOK_OUTBOX_BY_JOB).unwrap();
+            clear_str_key_table(&tx, WEBHOOK_DUE).unwrap();
+            clear_str_key_table(&tx, ATTEMPTS_BY_JOB).unwrap();
+            RedbBackend::refresh_derived_indexes(&tx).unwrap();
+            tx.commit().unwrap();
+        }
+
+        assert_eq!(backend.list_jobs(None, 10).unwrap().len(), 2);
+        assert_eq!(backend.queued_jobs(10).unwrap()[0].id, "job_index_queued");
+        assert_eq!(
+            backend
+                .find_job_by_idempotency_key("idem-index")
+                .unwrap()
+                .unwrap()
+                .id,
+            "job_index_queued"
+        );
+        assert_eq!(
+            backend
+                .terminal_jobs_older_than(Utc::now() + ChronoDuration::seconds(1), 10)
+                .unwrap()[0]
+                .id,
+            "job_index_done"
+        );
+        assert_eq!(backend.due_webhook_outbox(10).unwrap()[0].event, "queued");
+        {
+            let tx = backend.db.begin_read().unwrap();
+            assert_eq!(row_count(&tx, ATTEMPTS_BY_JOB), 1);
+            assert_eq!(row_count(&tx, WEBHOOK_OUTBOX_BY_JOB), 1);
+            assert_eq!(row_count(&tx, WEBHOOK_DUE), 1);
+        }
+
         drop(backend);
         let _ = fs::remove_file(db_path);
     }

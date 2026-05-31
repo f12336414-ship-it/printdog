@@ -24,6 +24,12 @@
 //! The owner is set to the current user; the group is set to
 //! `BUILTIN\Administrators`.
 //!
+//! Trust boundary: the `LocalService` ACE intentionally trusts the service
+//! account, not a single executable image. Other processes running as
+//! `LocalService` could connect to the pipe if they know its name. Tightening
+//! that to one client would require an application-level handshake or another
+//! per-client identity check above the Windows DACL.
+//!
 //! The resulting [`PipeSecurity`] owns every allocation kept alive for
 //! the lifetime of the `SECURITY_DESCRIPTOR`. Callers obtain a
 //! `*mut c_void` pointer suitable for tokio's

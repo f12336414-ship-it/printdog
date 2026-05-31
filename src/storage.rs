@@ -3,8 +3,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::fs;
-use tokio::io::AsyncReadExt;
+use tokio::fs::{self, File, OpenOptions};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
 pub fn new_job_id() -> String {
@@ -40,8 +40,10 @@ pub async fn persist_upload<T: Serialize>(
     fs::create_dir_all(&job_dir)
         .await
         .with_context(|| format!("failed to create {}", job_dir.display()))?;
+    sync_dir_best_effort(&jobs_dir(storage_root)).await;
 
     let input_path = job_dir.join(safe_input_filename(input_filename));
+    sync_file(tmp_path).await?;
     match fs::rename(tmp_path, &input_path).await {
         Ok(()) => {}
         Err(_) => {
@@ -52,17 +54,52 @@ pub async fn persist_upload<T: Serialize>(
                     input_path.display()
                 )
             })?;
+            sync_file(&input_path).await?;
             let _ = fs::remove_file(tmp_path).await;
         }
     }
 
     let metadata_path = job_dir.join("metadata.json");
     let metadata_json = serde_json::to_vec_pretty(metadata)?;
-    fs::write(&metadata_path, metadata_json)
+    let mut metadata_file = File::create(&metadata_path)
+        .await
+        .with_context(|| format!("failed to create {}", metadata_path.display()))?;
+    metadata_file
+        .write_all(&metadata_json)
         .await
         .with_context(|| format!("failed to write {}", metadata_path.display()))?;
+    metadata_file
+        .sync_all()
+        .await
+        .with_context(|| format!("failed to sync {}", metadata_path.display()))?;
+    sync_dir_best_effort(&job_dir).await;
 
     Ok((input_path, metadata_path))
+}
+
+async fn sync_file(path: &Path) -> Result<()> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .await
+        .with_context(|| format!("failed to open {} for sync", path.display()))?
+        .sync_all()
+        .await
+        .with_context(|| format!("failed to sync {}", path.display()))
+}
+
+async fn sync_dir_best_effort(path: &Path) {
+    match File::open(path).await {
+        Ok(file) => {
+            if let Err(err) = file.sync_all().await {
+                tracing::debug!(path = %path.display(), error = %err, "directory fsync not available");
+            }
+        }
+        Err(err) => {
+            tracing::debug!(path = %path.display(), error = %err, "directory open for fsync not available");
+        }
+    }
 }
 
 fn safe_input_filename(name: &str) -> String {

@@ -228,6 +228,12 @@ impl Config {
         {
             self.maintenance.retention_days = value.max(1);
         }
+        if let Some(value) = env::var("PRINTDOG_NEEDS_ATTENTION_RETENTION_DAYS")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+        {
+            self.maintenance.needs_attention_retention_days = value.max(1);
+        }
         if let Some(value) = env::var("PRINTDOG_CLEANUP_INTERVAL_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -600,6 +606,8 @@ pub struct MaintenanceConfig {
     pub enabled: bool,
     #[serde(default = "default_retention_days")]
     pub retention_days: i64,
+    #[serde(default = "default_needs_attention_retention_days")]
+    pub needs_attention_retention_days: i64,
     #[serde(default = "default_cleanup_interval_secs")]
     pub cleanup_interval_secs: u64,
     #[serde(default = "default_cleanup_batch_size")]
@@ -611,6 +619,7 @@ impl Default for MaintenanceConfig {
         Self {
             enabled: true,
             retention_days: default_retention_days(),
+            needs_attention_retention_days: default_needs_attention_retention_days(),
             cleanup_interval_secs: default_cleanup_interval_secs(),
             cleanup_batch_size: default_cleanup_batch_size(),
         }
@@ -864,6 +873,10 @@ fn default_api_url() -> String {
 
 fn default_retention_days() -> i64 {
     30
+}
+
+fn default_needs_attention_retention_days() -> i64 {
+    default_retention_days()
 }
 
 fn default_cleanup_interval_secs() -> u64 {

@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::db::Db;
-use crate::models::{Job, WebhookDeliveryRecord, WebhookOutboxItem};
+use crate::models::{Job, JobStatus, WebhookDeliveryRecord, WebhookOutboxItem};
 use anyhow::{Context, Result, anyhow};
 use chrono::{Duration as ChronoDuration, Utc};
 use futures_util::FutureExt;
@@ -28,6 +28,18 @@ pub async fn enqueue_terminal_delivery(db: Db, config: Arc<Config>, job: Job) ->
         return Ok(());
     }
 
+    enqueue_status_delivery(db, config, job.status.as_str(), job).await
+}
+
+pub async fn enqueue_needs_attention_delivery(db: Db, config: Arc<Config>, job: Job) -> Result<()> {
+    if job.status != JobStatus::NeedsAttention {
+        return Ok(());
+    }
+
+    enqueue_status_delivery(db, config, "needs_attention", job).await
+}
+
+async fn enqueue_status_delivery(db: Db, config: Arc<Config>, event: &str, job: Job) -> Result<()> {
     let (url, allow_internal_hosts) = if let Some(url) = job.webhook_url.clone() {
         (validate_webhook_url(&url)?, false)
     } else if let Some(url) = config.webhook.url.clone() {
@@ -35,7 +47,7 @@ pub async fn enqueue_terminal_delivery(db: Db, config: Arc<Config>, job: Job) ->
     } else {
         return Ok(());
     };
-    let event = job.status.as_str().to_string();
+    let event = event.to_string();
     let payload = WebhookPayload {
         event: event.clone(),
         job: job.clone(),
@@ -536,5 +548,63 @@ mod tests {
 
         assert!(!redacted.contains("token=secret"));
         assert!(redacted.contains("https://example.com:8443/hook?"));
+    }
+
+    #[tokio::test]
+    async fn enqueue_needs_attention_delivery_uses_needs_attention_event() {
+        let db_path =
+            std::env::temp_dir().join(format!("printdog-webhook-{}.redb", uuid::Uuid::new_v4()));
+        let db = Db::open(&db_path).unwrap();
+        let mut config = Config::default();
+        config.webhook.url = Some("https://example.com/hook".to_string());
+        let now = Utc::now();
+        let job = Job {
+            id: "job_attention".to_string(),
+            name: None,
+            printer: "default".to_string(),
+            status: JobStatus::NeedsAttention,
+            original_filename: Some("input.pdf".to_string()),
+            file_path: "data/files/jobs/job_attention/input.pdf".to_string(),
+            metadata_path: "data/files/jobs/job_attention/metadata.json".to_string(),
+            content_type: Some("application/pdf".to_string()),
+            size_bytes: 4,
+            idempotency_key: None,
+            webhook_url: None,
+            attempts: 1,
+            max_attempts: 3,
+            last_error: Some("print command may still be active".to_string()),
+            created_at: now,
+            updated_at: now,
+            queued_at: None,
+            started_at: Some(now),
+            completed_at: None,
+            canceled_at: None,
+            storage_mode: crate::models::default_storage_mode(),
+            output_path: None,
+            output_filename: None,
+            output_sha256: None,
+            previous_output_exists: None,
+            previous_output_size_bytes: None,
+            previous_output_sha256: None,
+            previous_output_modified_at: None,
+            source_job_name: None,
+            source_document_name: None,
+        };
+
+        enqueue_needs_attention_delivery(db.clone(), Arc::new(config), job)
+            .await
+            .unwrap();
+
+        let items = db.due_webhook_outbox(10).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].event, "needs_attention");
+        assert!(
+            items[0]
+                .payload_json
+                .contains("\"event\":\"needs_attention\"")
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(db_path);
     }
 }

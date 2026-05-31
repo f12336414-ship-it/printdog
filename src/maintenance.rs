@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::db::Db;
 use crate::storage;
+use crate::webhook;
 use anyhow::Result;
 use chrono::{Duration as ChronoDuration, Utc};
 use futures_util::FutureExt;
@@ -55,8 +56,28 @@ pub fn spawn_stale_recovery(db: Db, config: Arc<Config>) -> tokio::task::JoinHan
                     .catch_unwind()
                     .await;
             match result {
-                Ok(Ok(recovered)) if recovered > 0 => {
-                    tracing::info!(recovered, "requeued stale in-flight jobs");
+                Ok(Ok(recovery)) if recovery.recovered > 0 => {
+                    let needs_attention_count = recovery.needs_attention.len();
+                    tracing::info!(
+                        recovered = recovery.recovered,
+                        needs_attention = needs_attention_count,
+                        "recovered stale in-flight jobs"
+                    );
+                    for job in recovery.needs_attention {
+                        if let Err(err) = webhook::enqueue_needs_attention_delivery(
+                            db.clone(),
+                            config.clone(),
+                            job.clone(),
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                job_id = %job.id,
+                                error = %err,
+                                "failed to enqueue needs_attention webhook"
+                            );
+                        }
+                    }
                 }
                 Ok(Ok(_)) => {}
                 Ok(Err(err)) => tracing::warn!(error = %err, "stale job recovery failed"),
@@ -84,6 +105,25 @@ async fn cleanup_once(db: Db, config: Arc<Config>) -> Result<()> {
             continue;
         }
         tracing::info!(job_id = %job.id, "removed retained terminal job");
+    }
+
+    let needs_attention_cutoff =
+        Utc::now() - ChronoDuration::days(config.maintenance.needs_attention_retention_days.max(1));
+    let needs_attention_jobs = db
+        .blocking(move |db| db.needs_attention_jobs_older_than(needs_attention_cutoff, batch_size))
+        .await?;
+
+    for job in needs_attention_jobs {
+        if let Err(err) = storage::remove_job_dir_if_exists(&config.storage_path(), &job.id).await {
+            tracing::warn!(job_id = %job.id, error = %err, "failed to remove retained needs_attention job files");
+            continue;
+        }
+        let job_id = job.id.clone();
+        if let Err(err) = db.blocking(move |db| db.delete_job(&job_id)).await {
+            tracing::warn!(job_id = %job.id, error = %err, "failed to delete retained needs_attention job row");
+            continue;
+        }
+        tracing::info!(job_id = %job.id, "removed retained needs_attention job");
     }
 
     let removed_tmp =

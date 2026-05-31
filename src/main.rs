@@ -88,12 +88,28 @@ where
 
     let db = Db::open(&config.database_path())?;
     db.seed_printers(&config.printers)?;
-    let recovered = db.recover_stale_jobs(config.worker.processing_timeout_secs)?;
-    if recovered > 0 {
-        tracing::info!(recovered, "recovered stale jobs");
-    }
+    let recovery = db.recover_stale_jobs(config.worker.processing_timeout_secs)?;
 
     let config = Arc::new(config);
+    if recovery.recovered > 0 {
+        tracing::info!(
+            recovered = recovery.recovered,
+            needs_attention = recovery.needs_attention.len(),
+            "recovered stale jobs"
+        );
+        for job in recovery.needs_attention {
+            if let Err(err) =
+                webhook::enqueue_needs_attention_delivery(db.clone(), config.clone(), job.clone())
+                    .await
+            {
+                tracing::warn!(
+                    job_id = %job.id,
+                    error = %err,
+                    "failed to enqueue needs_attention webhook"
+                );
+            }
+        }
+    }
     let queue_signal = worker::QueueSignal::new();
     let limits = runtime::LimitGuards::from_config(&config.limits);
     let jobs = JobService::new(db.clone(), config.clone(), limits.clone());
@@ -222,6 +238,14 @@ pub(crate) fn validate_config(config: &Config) -> Result<()> {
     }
     if config.webhook.timeout_secs < 1 {
         return Err(anyhow!("webhook.timeout_secs must be at least 1"));
+    }
+    if config.maintenance.retention_days < 1 {
+        return Err(anyhow!("maintenance.retention_days must be at least 1"));
+    }
+    if config.maintenance.needs_attention_retention_days < 1 {
+        return Err(anyhow!(
+            "maintenance.needs_attention_retention_days must be at least 1"
+        ));
     }
     if config.print.mode == "command" {
         let command = config
