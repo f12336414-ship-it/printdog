@@ -432,6 +432,28 @@
     .copy-btn:hover { background: rgba(255,255,255,.22); border-color: rgba(255,255,255,.3); }
     .copy-btn.done { background: var(--brand); border-color: var(--brand); color: #fff; opacity: 1; }
 
+    /* ---------- Language code tabs ---------- */
+    .code-tabs { display: grid; gap: 0; }
+    .code-tab-bar { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 10px; }
+    .code-tab {
+      background: var(--panel-soft);
+      color: var(--muted);
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      padding: 5px 14px;
+      font-weight: 600;
+      box-shadow: none;
+    }
+    .code-tab:hover { color: var(--brand-strong); background: #fff; }
+    .code-tab.active { background: var(--brand); color: #fff; border-color: var(--brand); }
+    .code-pane { display: none; }
+    .code-pane.active { display: block; }
+
+    .field-table code { white-space: nowrap; }
+    .field-table td:first-child code { color: var(--brand-strong); }
+    .req { color: var(--danger); font-weight: 700; }
+    .opt { color: var(--muted-soft); }
+
     .divider { height: 1px; background: var(--line); border: 0; margin: 4px 0; }
 
     @media (max-width: 980px) {
@@ -693,22 +715,115 @@
         </article>
 
         <article class="panel" id="sec-push">
-          <div class="panel-head"><h3>主动推送接口</h3></div>
-          <p>客户端提供一个能接收 <code>POST</code> 的接口。任务进入 <code>completed</code> / <code>failed</code> / <code>canceled</code>（以及 <code>needs_attention</code>）时，PrintDog 发送：</p>
-          <div class="codeblock"><pre><code>POST &lt;客户端 webhook_url&gt;
-Content-Type: application/json
-X-Printdog-Signature: t=1717142400,v1=&lt;hmac-sha256&gt;   # 配置 signing_secret 后才有</code></pre></div>
-          <p>通知内容（<code>job</code> 与查询接口同构）：</p>
+          <div class="panel-head"><h3>主动推送接口 · 入参详解</h3></div>
+          <p class="lead">客户端提供一个能接收 <code>POST</code> 的接口。任务进入 <code>completed</code> / <code>failed</code> / <code>canceled</code>（以及 <code>needs_attention</code>）时，PrintDog 主动向该接口发送一次请求。下面是 PrintDog 发出的请求的完整入参。</p>
+
+          <p><strong>1）请求行</strong></p>
+          <div class="codeblock"><pre><code>POST &lt;客户端 webhook_url&gt;  HTTP/1.1</code></pre></div>
+
+          <p><strong>2）请求头</strong></p>
+          <table class="field-table">
+            <thead><tr><th>Header</th><th>是否必有</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td><code>Content-Type</code></td><td><span class="req">总是</span></td><td>固定为 <code>application/json</code>；请求体为 UTF-8 JSON。</td></tr>
+              <tr><td><code>X-Printdog-Signature</code></td><td><span class="opt">可选</span></td><td>仅当配置了 <code>signing_secret</code> 时出现。格式 <code>t=&lt;unix秒&gt;,v1=&lt;hmac-sha256 小写hex&gt;</code>；签名对象是字符串 <code>"&lt;t&gt;.&lt;原始请求体&gt;"</code>（时间戳 + 英文句点 + 未经解析的 body 原文）。</td></tr>
+            </tbody>
+          </table>
+
+          <p><strong>3）请求体顶层字段</strong></p>
+          <table class="field-table">
+            <thead><tr><th>字段</th><th>类型</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td><code>event</code></td><td>string</td><td>事件类型，取值见下表。</td></tr>
+              <tr><td><code>job</code></td><td>object</td><td>任务对象，与 <code>GET /jobs/{id}</code> 返回的 <code>job</code> 完全同构。字段见后。</td></tr>
+            </tbody>
+          </table>
+
+          <p><strong>4）<code>event</code> 取值</strong></p>
+          <table class="field-table">
+            <thead><tr><th>event</th><th>含义</th></tr></thead>
+            <tbody>
+              <tr><td><span class="badge ok">completed</span></td><td>打印成功 / capture 模式 PDF 已生成。</td></tr>
+              <tr><td><span class="badge err">failed</span></td><td>所有打印尝试均失败，见 <code>job.last_error</code>。</td></tr>
+              <tr><td><span class="badge err">canceled</span></td><td>任务被取消。</td></tr>
+              <tr><td><span class="badge warn">needs_attention</span></td><td>需人工关注，<strong>非终态</strong>；后续仍可能再发 <code>completed</code> 或 <code>failed</code>。</td></tr>
+            </tbody>
+          </table>
+
+          <p><strong>5）<code>job</code> 核心字段</strong></p>
+          <table class="field-table">
+            <thead><tr><th>字段</th><th>类型</th><th>可空</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td><code>id</code></td><td>string</td><td>否</td><td>任务 ID（幂等键之一）。</td></tr>
+              <tr><td><code>name</code></td><td>string</td><td>是</td><td>任务名称。</td></tr>
+              <tr><td><code>printer</code></td><td>string</td><td>否</td><td>打印机 / 队列名。</td></tr>
+              <tr><td><code>status</code></td><td>string</td><td>否</td><td>当前状态，与 <code>event</code> 一致（completed/failed/canceled/needs_attention）。</td></tr>
+              <tr><td><code>original_filename</code></td><td>string</td><td>是</td><td>上传时的原始文件名（API 上传任务）。</td></tr>
+              <tr><td><code>content_type</code></td><td>string</td><td>是</td><td>MIME 类型，如 <code>application/pdf</code>。</td></tr>
+              <tr><td><code>size_bytes</code></td><td>number</td><td>否</td><td>文件字节数。</td></tr>
+              <tr><td><code>idempotency_key</code></td><td>string</td><td>是</td><td>创建任务时传入的幂等键。</td></tr>
+              <tr><td><code>webhook_url</code></td><td>string</td><td>是</td><td>该任务的回调地址（API 任务可指定；驱动/capture 任务为 null）。</td></tr>
+              <tr><td><code>attempts</code></td><td>number</td><td>否</td><td>已尝试打印次数。</td></tr>
+              <tr><td><code>max_attempts</code></td><td>number</td><td>否</td><td>最大尝试次数。</td></tr>
+              <tr><td><code>last_error</code></td><td>string</td><td>是</td><td>失败原因，<code>status=failed</code> 时有值。</td></tr>
+              <tr><td><code>created_at</code></td><td>string</td><td>否</td><td>创建时间，RFC3339（如 <code>2026-05-31T08:00:03.120Z</code>）。</td></tr>
+              <tr><td><code>updated_at</code></td><td>string</td><td>否</td><td>最后更新时间，RFC3339。</td></tr>
+              <tr><td><code>queued_at</code></td><td>string</td><td>是</td><td>入队时间，RFC3339。</td></tr>
+              <tr><td><code>started_at</code></td><td>string</td><td>是</td><td>开始打印时间，RFC3339。</td></tr>
+              <tr><td><code>completed_at</code></td><td>string</td><td>是</td><td>完成时间，RFC3339（<code>completed</code> 时写入）。</td></tr>
+              <tr><td><code>canceled_at</code></td><td>string</td><td>是</td><td>取消时间，RFC3339。</td></tr>
+              <tr><td><code>storage_mode</code></td><td>string</td><td>否</td><td><code>internal</code>（守护进程内部存储）或 <code>capture_pdf_dir</code>（捕获直写业务目录）。</td></tr>
+            </tbody>
+          </table>
+
+          <p><strong>6）<code>job</code> capture 模式附加字段</strong>（<code>storage_mode = capture_pdf_dir</code> 时有值，其余为 null）</p>
+          <table class="field-table">
+            <thead><tr><th>字段</th><th>类型</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td><code>output_path</code></td><td>string</td><td>生成 PDF 的绝对路径。</td></tr>
+              <tr><td><code>output_filename</code></td><td>string</td><td>生成 PDF 的文件名。</td></tr>
+              <tr><td><code>output_sha256</code></td><td>string</td><td>生成 PDF 内容的 SHA256。</td></tr>
+              <tr><td><code>previous_output_exists</code></td><td>bool</td><td>同名覆盖前，目标文件是否已存在。</td></tr>
+              <tr><td><code>previous_output_size_bytes</code></td><td>number</td><td>覆盖前文件大小。</td></tr>
+              <tr><td><code>previous_output_sha256</code></td><td>string</td><td>覆盖前文件 SHA256。</td></tr>
+              <tr><td><code>previous_output_modified_at</code></td><td>string</td><td>覆盖前文件修改时间。</td></tr>
+              <tr><td><code>source_job_name</code></td><td>string</td><td>打印票据中的任务名。</td></tr>
+              <tr><td><code>source_document_name</code></td><td>string</td><td>打印票据中的文档名，如 <code>1111.txt - 记事本</code>。</td></tr>
+            </tbody>
+          </table>
+          <p class="lead"><code>job</code> 另有 <code>file_path</code> / <code>metadata_path</code> 两个内部存储路径字段，仅供排查参考，客户端一般无需使用。</p>
+
+          <p><strong>7）完整请求体示例</strong>（一个 capture 模式打印成功的任务）</p>
           <div class="codeblock"><pre><code>{
   "event": "completed",
   "job": {
-    "id": "job_01H...",
-    "status": "completed",
+    "id": "job_01HXYZ8K9P2QABCDEF",
+    "name": "1111.txt",
     "printer": "PrintDog",
+    "status": "completed",
+    "original_filename": null,
+    "content_type": "application/pdf",
+    "size_bytes": 20480,
+    "idempotency_key": null,
+    "webhook_url": null,
+    "attempts": 1,
+    "max_attempts": 3,
+    "last_error": null,
+    "created_at": "2026-05-31T08:00:03.000Z",
+    "updated_at": "2026-05-31T08:00:03.120Z",
+    "queued_at": null,
+    "started_at": null,
     "completed_at": "2026-05-31T08:00:03.120Z",
-    "last_error": null
+    "canceled_at": null,
+    "storage_mode": "capture_pdf_dir",
+    "output_path": "D:/PrintDogOut/1111.pdf",
+    "output_filename": "1111.pdf",
+    "output_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    "source_document_name": "1111.txt - 记事本"
   }
 }</code></pre></div>
+
+          <p><strong>8）响应与投递语义</strong></p>
           <ul>
             <li>返回任意 <code>2xx</code> 即视为接收成功；尽快返回，重活异步处理。</li>
             <li>网络错误、超时或非 <code>2xx</code> 会按指数退避重试，最多 <code>max_attempts</code> 次。</li>
@@ -718,7 +833,7 @@ X-Printdog-Signature: t=1717142400,v1=&lt;hmac-sha256&gt;   # 配置 signing_sec
           <div class="callout info">
             <span class="ico">🔐</span>
             <div>
-              <p><strong>校验签名：</strong>取 header 中的 <code>t</code> 与 <code>v1</code>，计算 <code>HMAC_SHA256(signing_secret, "&lt;t&gt;.&lt;原始请求体&gt;")</code> 的小写十六进制，与 <code>v1</code> 常量时间比较。可选地校验 <code>t</code> 与当前时间的偏差以防重放。</p>
+              <p><strong>校验签名：</strong>取 header 中的 <code>t</code> 与 <code>v1</code>，计算 <code>HMAC_SHA256(signing_secret, "&lt;t&gt;.&lt;原始请求体&gt;")</code> 的小写十六进制，与 <code>v1</code> 常量时间比较。<strong>务必用原始 body 字节</strong>计算（不要先反序列化再重新序列化，否则签名对不上）。可选地校验 <code>t</code> 与当前时间偏差以防重放。</p>
             </div>
           </div>
         </article>
@@ -757,22 +872,199 @@ batch_size = 16</code></pre></div>
         </article>
 
         <article class="panel" id="sec-sample">
-          <div class="panel-head"><h3>客户端接口示例</h3></div>
-          <p>Node.js / Express：</p>
-          <div class="codeblock"><pre><code>app.post("/printdog/callback", express.json(), async (req, res) =&gt; {
-  const { event, job } = req.body;
+          <div class="panel-head"><h3>客户端接口示例（多语言）</h3></div>
+          <p class="lead">每个示例都做了三件事：① 用<strong>原始 body</strong> 校验 <code>X-Printdog-Signature</code>；② 解析 <code>event</code> 与 <code>job</code>；③ 按 <code>job.id + event</code> 幂等落库后返回 <code>2xx</code>。把 <code>your-signing-secret</code> 换成配置里的 <code>signing_secret</code>。</p>
+          <div class="code-tabs" id="sampleTabs">
+            <div class="code-tab-bar">
+              <button class="code-tab active" type="button" data-lang="csharp">C#</button>
+              <button class="code-tab" type="button" data-lang="java">Java</button>
+              <button class="code-tab" type="button" data-lang="python">Python</button>
+              <button class="code-tab" type="button" data-lang="node">Node.js</button>
+              <button class="code-tab" type="button" data-lang="rust">Rust</button>
+            </div>
 
-  // 按 job.id + event 幂等，避免重复通知触发重复业务动作。
-  await savePrintResult({
-    jobId: job.id,
-    event,
-    status: job.status,
-    completedAt: job.completed_at,
-    error: job.last_error
-  });
+            <div class="code-pane active" data-lang="csharp">
+              <div class="codeblock"><pre><code>// ASP.NET Core minimal API (Program.cs)
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 
+app.MapPost("/printdog/callback", async (HttpRequest req) =&gt;
+{
+    using var reader = new StreamReader(req.Body);
+    string rawBody = await reader.ReadToEndAsync();      // 原始 body，用于校验签名
+
+    string? sig = req.Headers["X-Printdog-Signature"];
+    if (!string.IsNullOrEmpty(sig) &amp;&amp; !VerifySignature(sig, rawBody, "your-signing-secret"))
+        return Results.Unauthorized();
+
+    using var doc = JsonDocument.Parse(rawBody);
+    var root = doc.RootElement;
+    string evt = root.GetProperty("event").GetString()!;
+    var job = root.GetProperty("job");
+    string jobId = job.GetProperty("id").GetString()!;
+    string status = job.GetProperty("status").GetString()!;
+
+    await SavePrintResult(jobId, evt, status);           // 按 jobId + evt 幂等
+    return Results.NoContent();
+});
+
+static bool VerifySignature(string header, string body, string secret)
+{
+    // header: t=1717142400,v1=&lt;hex&gt;
+    var parts = header.Split(',')
+        .Select(p =&gt; p.Split('=', 2))
+        .ToDictionary(p =&gt; p[0], p =&gt; p[1]);
+    byte[] expected = new HMACSHA256(Encoding.UTF8.GetBytes(secret))
+        .ComputeHash(Encoding.UTF8.GetBytes($"{parts["t"]}.{body}"));
+    byte[] actual = Convert.FromHexString(parts["v1"]);
+    return CryptographicOperations.FixedTimeEquals(expected, actual);
+}</code></pre></div>
+            </div>
+
+            <div class="code-pane" data-lang="java">
+              <div class="codeblock"><pre><code>// Spring Boot Controller
+import com.fasterxml.jackson.databind.*;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.*;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+public class PrintdogCallback {
+    private static final String SECRET = "your-signing-secret";
+
+    @PostMapping(value = "/printdog/callback", consumes = "application/json")
+    public ResponseEntity&lt;Void&gt; callback(
+            @RequestHeader(value = "X-Printdog-Signature", required = false) String sig,
+            @RequestBody String rawBody) throws Exception {     // 原始 body
+
+        if (sig != null &amp;&amp; !verify(sig, rawBody)) return ResponseEntity.status(401).build();
+
+        JsonNode root = new ObjectMapper().readTree(rawBody);
+        String event = root.get("event").asText();
+        JsonNode job = root.get("job");
+
+        savePrintResult(job.get("id").asText(), event, job.get("status").asText());
+        return ResponseEntity.noContent().build();           // 204
+    }
+
+    private boolean verify(String header, String body) throws Exception {
+        Map&lt;String, String&gt; p = new HashMap&lt;&gt;();
+        for (String kv : header.split(",")) { String[] x = kv.split("=", 2); p.put(x[0], x[1]); }
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        byte[] expected = mac.doFinal((p.get("t") + "." + body).getBytes(StandardCharsets.UTF_8));
+        return MessageDigest.isEqual(expected, HexFormat.of().parseHex(p.get("v1")));
+    }
+}</code></pre></div>
+            </div>
+
+            <div class="code-pane" data-lang="python">
+              <div class="codeblock"><pre><code># Flask
+import hmac, hashlib
+from flask import Flask, request, abort
+
+app = Flask(__name__)
+SECRET = b"your-signing-secret"
+
+@app.post("/printdog/callback")
+def callback():
+    raw = request.get_data()                      # 原始字节，用于校验签名
+    sig = request.headers.get("X-Printdog-Signature")
+    if sig and not verify(sig, raw):
+        abort(401)
+
+    payload = request.get_json()
+    event, job = payload["event"], payload["job"]
+
+    save_print_result(job["id"], event, job["status"])   # 按 id + event 幂等
+    return "", 204
+
+def verify(header: str, raw: bytes) -&gt; bool:
+    parts = dict(kv.split("=", 1) for kv in header.split(","))
+    signed = parts["t"].encode() + b"." + raw
+    expected = hmac.new(SECRET, signed, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, parts["v1"])</code></pre></div>
+            </div>
+
+            <div class="code-pane" data-lang="node">
+              <div class="codeblock"><pre><code>// Node.js / Express
+const crypto = require("crypto");
+const SECRET = "your-signing-secret";
+
+// 用 raw body 校验签名：注意要拿到未解析的请求体
+app.post("/printdog/callback", express.raw({ type: "application/json" }), (req, res) =&gt; {
+  const raw = req.body;                           // Buffer
+  const sig = req.headers["x-printdog-signature"];
+  if (sig &amp;&amp; !verify(sig, raw)) return res.sendStatus(401);
+
+  const { event, job } = JSON.parse(raw.toString("utf8"));
+  savePrintResult(job.id, event, job.status);     // 按 job.id + event 幂等
   res.sendStatus(204);
-});</code></pre></div>
+});
+
+function verify(header, raw) {
+  const p = Object.fromEntries(header.split(",").map((kv) =&gt; kv.split("=")));
+  const expected = crypto.createHmac("sha256", SECRET)
+    .update(`${p.t}.`).update(raw).digest();
+  const got = Buffer.from(p.v1, "hex");
+  return expected.length === got.length &amp;&amp; crypto.timingSafeEqual(expected, got);
+}</code></pre></div>
+            </div>
+
+            <div class="code-pane" data-lang="rust">
+              <div class="codeblock"><pre><code>// axum 0.7
+use axum::{body::Bytes, http::{HeaderMap, StatusCode}, routing::post, Router};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
+
+const SECRET: &amp;[u8] = b"your-signing-secret";
+
+async fn callback(headers: HeaderMap, body: Bytes) -&gt; StatusCode {
+    if let Some(sig) = headers.get("X-Printdog-Signature").and_then(|v| v.to_str().ok()) {
+        if !verify(sig, &amp;body) { return StatusCode::UNAUTHORIZED; }
+    }
+    let Ok(payload) = serde_json::from_slice::&lt;serde_json::Value&gt;(&amp;body) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let event = payload["event"].as_str().unwrap_or_default();
+    let job_id = payload["job"]["id"].as_str().unwrap_or_default();
+    let status = payload["job"]["status"].as_str().unwrap_or_default();
+
+    save_print_result(job_id, event, status).await;    // 按 job_id + event 幂等
+    StatusCode::NO_CONTENT
+}
+
+fn verify(header: &amp;str, raw: &amp;[u8]) -&gt; bool {
+    let (mut t, mut v1) = ("", "");
+    for kv in header.split(',') {
+        match kv.split_once('=') {
+            Some(("t", x)) =&gt; t = x,
+            Some(("v1", x)) =&gt; v1 = x,
+            _ =&gt; {}
+        }
+    }
+    let mut mac = Hmac::&lt;Sha256&gt;::new_from_slice(SECRET).unwrap();
+    mac.update(t.as_bytes());
+    mac.update(b".");
+    mac.update(raw);
+    let expected = hex::encode(mac.finalize().into_bytes());
+    expected.as_bytes().ct_eq(v1.as_bytes()).into()
+}
+
+#[tokio::main]
+async fn main() {
+    let app = Router::new().route("/printdog/callback", post(callback));
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:9000").await.unwrap();
+    axum::serve(listener, app).await.unwrap();
+}</code></pre></div>
+            </div>
+          </div>
         </article>
 
         <article class="panel" id="sec-trouble">
@@ -1035,7 +1327,7 @@ batch_size = 16</code></pre></div>
         btn.className = "copy-btn";
         btn.textContent = "复制";
         btn.addEventListener("click", async () => {
-          const code = block.querySelector("code, pre")?.innerText ?? "";
+          const code = block.querySelector("code, pre")?.textContent ?? "";
           try {
             await navigator.clipboard.writeText(code);
             btn.textContent = "已复制";
@@ -1067,6 +1359,15 @@ batch_size = 16</code></pre></div>
     }
     for (const link of document.querySelectorAll("[data-goto]")) {
       link.addEventListener("click", () => switchView(link.dataset.goto));
+    }
+    for (const tabs of document.querySelectorAll(".code-tabs")) {
+      tabs.addEventListener("click", (event) => {
+        const btn = event.target.closest(".code-tab");
+        if (!btn) return;
+        const lang = btn.dataset.lang;
+        for (const t of tabs.querySelectorAll(".code-tab")) t.classList.toggle("active", t === btn);
+        for (const p of tabs.querySelectorAll(".code-pane")) p.classList.toggle("active", p.dataset.lang === lang);
+      });
     }
 
     enhanceCodeBlocks();

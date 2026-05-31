@@ -125,28 +125,112 @@ The global URL is operator-owned and **may target an internal host**
 clients are restricted to public hosts (loopback / private / link-local
 addresses are rejected as SSRF protection).
 
-### What the client receives
+### What the client receives — request parameters
 
-`printdog` sends:
+`printdog` makes a single `POST` to the registered URL.
+
+**Request line**
 
 ```
-POST <your callback url>
-Content-Type: application/json
-X-Printdog-Signature: t=1717142400,v1=<hmac-sha256-hex>   # only if signing_secret is set
+POST <your callback url>  HTTP/1.1
 ```
 
-Body:
+**Headers**
+
+| Header | Always present | Notes |
+|---|---|---|
+| `Content-Type` | yes | `application/json`; body is UTF-8 JSON. |
+| `X-Printdog-Signature` | only if `signing_secret` is set | `t=<unix_seconds>,v1=<hmac-sha256-hex>`. The signed message is the string `"<t>.<raw_request_body>"` (timestamp + literal `.` + the **unparsed** body). |
+
+**Top-level body fields**
+
+| Field | Type | Notes |
+|---|---|---|
+| `event` | string | Event type — see table below. |
+| `job` | object | The job object, identical in shape to `GET /jobs/{id}`. |
+
+**`event` values**
+
+| `event` | Meaning |
+|---|---|
+| `completed` | Printed / capture PDF generated. |
+| `failed` | All attempts exhausted; see `job.last_error`. |
+| `canceled` | Job was canceled. |
+| `needs_attention` | Needs operator attention — **not terminal**; a later `completed`/`failed` may still arrive. |
+
+**`job` — core fields**
+
+| Field | Type | Nullable | Notes |
+|---|---|---|---|
+| `id` | string | no | Job ID (one half of the idempotency key). |
+| `name` | string | yes | Job name. |
+| `printer` | string | no | Printer / queue name. |
+| `status` | string | no | Same as `event` (completed/failed/canceled/needs_attention). |
+| `original_filename` | string | yes | Original upload filename (API jobs). |
+| `content_type` | string | yes | MIME type, e.g. `application/pdf`. |
+| `size_bytes` | number | no | Byte size. |
+| `idempotency_key` | string | yes | Idempotency key supplied at creation. |
+| `webhook_url` | string | yes | Per-job callback URL (`null` for driver/capture jobs). |
+| `attempts` | number | no | Print attempts so far. |
+| `max_attempts` | number | no | Max print attempts. |
+| `last_error` | string | yes | Failure reason; set when `status=failed`. |
+| `created_at` | string | no | RFC3339, e.g. `2026-05-31T08:00:03.120Z`. |
+| `updated_at` | string | no | RFC3339. |
+| `queued_at` | string | yes | RFC3339. |
+| `started_at` | string | yes | RFC3339. |
+| `completed_at` | string | yes | RFC3339 (written on `completed`). |
+| `canceled_at` | string | yes | RFC3339. |
+| `storage_mode` | string | no | `internal` (daemon storage) or `capture_pdf_dir` (capture direct-write). |
+
+**`job` — capture-mode fields** (present when `storage_mode = capture_pdf_dir`, else `null`)
+
+| Field | Type | Notes |
+|---|---|---|
+| `output_path` | string | Absolute path of the generated PDF. |
+| `output_filename` | string | Generated PDF filename. |
+| `output_sha256` | string | SHA256 of the generated PDF. |
+| `previous_output_exists` | bool | Whether the destination existed before a same-name overwrite. |
+| `previous_output_size_bytes` | number | Size of the overwritten file. |
+| `previous_output_sha256` | string | SHA256 of the overwritten file. |
+| `previous_output_modified_at` | string | Mtime of the overwritten file. |
+| `source_job_name` | string | Job name from the print ticket. |
+| `source_document_name` | string | Document name from the print ticket, e.g. `1111.txt - 记事本`. |
+
+`job` also carries `file_path` / `metadata_path` (internal storage paths) for
+troubleshooting; clients normally don't need them.
+
+**Full body example** (a capture-mode job that printed successfully)
 
 ```json
 {
   "event": "completed",
-  "job": { "id": "job_01H...", "status": "completed", "...": "full job object" }
+  "job": {
+    "id": "job_01HXYZ8K9P2QABCDEF",
+    "name": "1111.txt",
+    "printer": "PrintDog",
+    "status": "completed",
+    "original_filename": null,
+    "content_type": "application/pdf",
+    "size_bytes": 20480,
+    "idempotency_key": null,
+    "webhook_url": null,
+    "attempts": 1,
+    "max_attempts": 3,
+    "last_error": null,
+    "created_at": "2026-05-31T08:00:03.000Z",
+    "updated_at": "2026-05-31T08:00:03.120Z",
+    "queued_at": null,
+    "started_at": null,
+    "completed_at": "2026-05-31T08:00:03.120Z",
+    "canceled_at": null,
+    "storage_mode": "capture_pdf_dir",
+    "output_path": "D:/PrintDogOut/1111.pdf",
+    "output_filename": "1111.pdf",
+    "output_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    "source_document_name": "1111.txt - 记事本"
+  }
 }
 ```
-
-`event` is the terminal status string — `completed`, `failed`, or `canceled` —
-or `needs_attention`. The `job` object is the same shape returned by
-`GET /jobs/{id}`.
 
 > A single job may produce **more than one** delivery (e.g. a `needs_attention`
 > notification followed by a terminal `completed`). Treat deliveries as events,
@@ -171,24 +255,166 @@ When `signing_secret` is configured, each request carries
 1. Read `t` and `v1` from the header.
 2. Compute `HMAC_SHA256(signing_secret, "<t>.<raw_request_body>")` — note the
    literal `.` between the timestamp and the **raw** (unparsed) body bytes.
+   Do **not** re-serialize the parsed JSON; sign the original bytes.
 3. Compare the lowercase hex digest to `v1` using a constant-time comparison.
 4. Optionally reject if `t` is too far from the current time (replay window).
 
-Example (Node.js):
+### Client endpoint examples
+
+Each example: ① verifies `X-Printdog-Signature` over the **raw body**, ② parses
+`event` + `job`, ③ persists idempotently on `job.id + event`, ④ returns `2xx`.
+Replace `your-signing-secret` with the configured `signing_secret`.
+
+**C# (ASP.NET Core minimal API)**
+
+```csharp
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+app.MapPost("/printdog/callback", async (HttpRequest req) =>
+{
+    using var reader = new StreamReader(req.Body);
+    string rawBody = await reader.ReadToEndAsync();          // raw body for signature
+
+    string? sig = req.Headers["X-Printdog-Signature"];
+    if (!string.IsNullOrEmpty(sig) && !VerifySignature(sig, rawBody, "your-signing-secret"))
+        return Results.Unauthorized();
+
+    using var doc = JsonDocument.Parse(rawBody);
+    var root = doc.RootElement;
+    string evt = root.GetProperty("event").GetString()!;
+    var job = root.GetProperty("job");
+    await SavePrintResult(job.GetProperty("id").GetString()!, evt,
+                          job.GetProperty("status").GetString()!);   // idempotent
+    return Results.NoContent();
+});
+
+static bool VerifySignature(string header, string body, string secret)
+{
+    var parts = header.Split(',').Select(p => p.Split('=', 2))
+        .ToDictionary(p => p[0], p => p[1]);                 // t=...,v1=<hex>
+    byte[] expected = new HMACSHA256(Encoding.UTF8.GetBytes(secret))
+        .ComputeHash(Encoding.UTF8.GetBytes($"{parts["t"]}.{body}"));
+    return CryptographicOperations.FixedTimeEquals(expected, Convert.FromHexString(parts["v1"]));
+}
+```
+
+**Java (Spring Boot)**
+
+```java
+@PostMapping(value = "/printdog/callback", consumes = "application/json")
+public ResponseEntity<Void> callback(
+        @RequestHeader(value = "X-Printdog-Signature", required = false) String sig,
+        @RequestBody String rawBody) throws Exception {       // raw body
+    if (sig != null && !verify(sig, rawBody)) return ResponseEntity.status(401).build();
+
+    JsonNode root = new ObjectMapper().readTree(rawBody);
+    JsonNode job = root.get("job");
+    savePrintResult(job.get("id").asText(), root.get("event").asText(), job.get("status").asText());
+    return ResponseEntity.noContent().build();                // 204
+}
+
+private boolean verify(String header, String body) throws Exception {
+    Map<String, String> p = new HashMap<>();
+    for (String kv : header.split(",")) { String[] x = kv.split("=", 2); p.put(x[0], x[1]); }
+    Mac mac = Mac.getInstance("HmacSHA256");
+    mac.init(new SecretKeySpec("your-signing-secret".getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+    byte[] expected = mac.doFinal((p.get("t") + "." + body).getBytes(StandardCharsets.UTF_8));
+    return MessageDigest.isEqual(expected, HexFormat.of().parseHex(p.get("v1")));
+}
+```
+
+**Python (Flask)**
+
+```python
+import hmac, hashlib
+from flask import Flask, request, abort
+
+app = Flask(__name__)
+SECRET = b"your-signing-secret"
+
+@app.post("/printdog/callback")
+def callback():
+    raw = request.get_data()                       # raw bytes for signature
+    sig = request.headers.get("X-Printdog-Signature")
+    if sig and not verify(sig, raw):
+        abort(401)
+    payload = request.get_json()
+    job = payload["job"]
+    save_print_result(job["id"], payload["event"], job["status"])   # idempotent
+    return "", 204
+
+def verify(header: str, raw: bytes) -> bool:
+    parts = dict(kv.split("=", 1) for kv in header.split(","))
+    expected = hmac.new(SECRET, parts["t"].encode() + b"." + raw, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, parts["v1"])
+```
+
+**Node.js (Express)**
 
 ```js
 const crypto = require("crypto");
+const SECRET = "your-signing-secret";
 
-function verify(req, rawBody, secret) {
-  const header = req.headers["x-printdog-signature"] || "";
-  const parts = Object.fromEntries(header.split(",").map((kv) => kv.split("=")));
-  const expected = crypto
-    .createHmac("sha256", secret)
-    .update(`${parts.t}.${rawBody}`)
-    .digest("hex");
-  const a = Buffer.from(parts.v1 || "", "hex");
-  const b = Buffer.from(expected, "hex");
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+// express.raw keeps the unparsed body needed for the signature
+app.post("/printdog/callback", express.raw({ type: "application/json" }), (req, res) => {
+  const raw = req.body;                            // Buffer
+  const sig = req.headers["x-printdog-signature"];
+  if (sig && !verify(sig, raw)) return res.sendStatus(401);
+
+  const { event, job } = JSON.parse(raw.toString("utf8"));
+  savePrintResult(job.id, event, job.status);      // idempotent
+  res.sendStatus(204);
+});
+
+function verify(header, raw) {
+  const p = Object.fromEntries(header.split(",").map((kv) => kv.split("=")));
+  const expected = crypto.createHmac("sha256", SECRET).update(`${p.t}.`).update(raw).digest();
+  const got = Buffer.from(p.v1, "hex");
+  return expected.length === got.length && crypto.timingSafeEqual(expected, got);
+}
+```
+
+**Rust (axum 0.7)**
+
+```rust
+use axum::{body::Bytes, http::{HeaderMap, StatusCode}, routing::post, Router};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
+
+const SECRET: &[u8] = b"your-signing-secret";
+
+async fn callback(headers: HeaderMap, body: Bytes) -> StatusCode {
+    if let Some(sig) = headers.get("X-Printdog-Signature").and_then(|v| v.to_str().ok()) {
+        if !verify(sig, &body) { return StatusCode::UNAUTHORIZED; }
+    }
+    let Ok(p) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    save_print_result(
+        p["job"]["id"].as_str().unwrap_or_default(),
+        p["event"].as_str().unwrap_or_default(),
+        p["job"]["status"].as_str().unwrap_or_default(),
+    ).await;                                          // idempotent
+    StatusCode::NO_CONTENT
+}
+
+fn verify(header: &str, raw: &[u8]) -> bool {
+    let (mut t, mut v1) = ("", "");
+    for kv in header.split(',') {
+        match kv.split_once('=') {
+            Some(("t", x)) => t = x,
+            Some(("v1", x)) => v1 = x,
+            _ => {}
+        }
+    }
+    let mut mac = Hmac::<Sha256>::new_from_slice(SECRET).unwrap();
+    mac.update(t.as_bytes());
+    mac.update(b".");
+    mac.update(raw);
+    hex::encode(mac.finalize().into_bytes()).as_bytes().ct_eq(v1.as_bytes()).into()
 }
 ```
 
