@@ -17,6 +17,7 @@ pub fn router() -> Router<AppState> {
         .route("/admin/api/status", get(status))
         .route("/admin/api/config", get(read_config).put(save_raw_config))
         .route("/admin/api/config/capture", put(save_capture_config))
+        .route("/admin/api/config/webhook", put(save_webhook_config))
         .route("/admin/api/logs", get(query_logs))
 }
 
@@ -72,6 +73,19 @@ async fn save_capture_config(
     require_admin_access(&state, &headers, true)?;
     Ok(Json(
         config_store::save_capture_patch(&state.config_path, request)
+            .await
+            .map_err(AdminError::bad_request)?,
+    ))
+}
+
+async fn save_webhook_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<config_store::WebhookConfigPatch>,
+) -> Result<Json<config_store::SaveResult>, AdminError> {
+    require_admin_access(&state, &headers, true)?;
+    Ok(Json(
+        config_store::save_webhook_patch(&state.config_path, request)
             .await
             .map_err(AdminError::bad_request)?,
     ))

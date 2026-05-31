@@ -3,399 +3,475 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>PrintDog Admin</title>
+  <title>PrintDog 控制台</title>
   <style>
     :root {
       color-scheme: light;
-      --bg: #f4f6f7;
+      --bg: #eef1f4;
+      --bg-grad-a: #eaf3f0;
+      --bg-grad-b: #eef1f4;
       --panel: #ffffff;
-      --line: #d7dde1;
-      --text: #1d2930;
-      --muted: #647680;
-      --accent: #176b5b;
-      --accent-soft: #e7f3ef;
-      --accent-strong: #0f594b;
-      --danger: #b42318;
-      --danger-soft: #fde8e5;
-      --warn: #9a5b08;
-      --warn-soft: #fff4df;
-      --code: #111827;
+      --panel-soft: #f7f9fa;
+      --line: #e1e6ea;
+      --line-strong: #cdd5da;
+      --text: #16242b;
+      --muted: #607079;
+      --muted-soft: #8a979e;
+      --accent: #15756220;
+      --brand: #157562;
+      --brand-strong: #0e5749;
+      --brand-soft: #e4f2ee;
+      --danger: #c0392b;
+      --danger-soft: #fcebe9;
+      --warn: #95620a;
+      --warn-soft: #fcf1dc;
+      --info: #1f5f8b;
+      --info-soft: #e7f0f7;
+      --code-bg: #0f1b22;
+      --code-text: #d6e4ec;
+      --shadow-sm: 0 1px 2px rgba(16, 38, 46, .06);
+      --shadow-md: 0 6px 20px rgba(16, 38, 46, .08);
+      --radius: 12px;
+      --radius-sm: 8px;
     }
 
     * { box-sizing: border-box; }
 
+    html, body { height: 100%; }
+
     body {
       margin: 0;
-      background: var(--bg);
+      background: linear-gradient(180deg, var(--bg-grad-a), var(--bg-grad-b) 280px);
       color: var(--text);
-      font-family: "Segoe UI", "Microsoft YaHei", Arial, sans-serif;
+      font-family: "Segoe UI", "Microsoft YaHei", system-ui, Arial, sans-serif;
       font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
     }
 
-    button,
-    input,
-    select,
-    textarea {
-      font: inherit;
-      letter-spacing: 0;
-    }
+    button, input, select, textarea { font: inherit; }
 
-    input,
-    select,
-    textarea {
+    input, select, textarea {
       width: 100%;
       min-width: 0;
-      border: 1px solid var(--line);
-      border-radius: 6px;
-      padding: 8px 9px;
+      border: 1px solid var(--line-strong);
+      border-radius: var(--radius-sm);
+      padding: 9px 11px;
       background: #fff;
       color: var(--text);
+      transition: border-color .15s, box-shadow .15s;
+    }
+
+    input::placeholder, textarea::placeholder { color: var(--muted-soft); }
+
+    input:focus, select:focus, textarea:focus {
+      outline: none;
+      border-color: var(--brand);
+      box-shadow: 0 0 0 3px var(--brand-soft);
     }
 
     textarea {
       min-height: 440px;
       resize: vertical;
-      font-family: Consolas, "Cascadia Mono", monospace;
-      font-size: 12px;
-      line-height: 1.45;
+      font-family: Consolas, "Cascadia Mono", ui-monospace, monospace;
+      font-size: 12.5px;
+      line-height: 1.55;
     }
 
     button {
-      border: 1px solid var(--accent);
-      border-radius: 6px;
-      background: var(--accent);
+      border: 1px solid var(--brand);
+      border-radius: var(--radius-sm);
+      background: var(--brand);
       color: #fff;
-      padding: 8px 12px;
+      padding: 9px 16px;
       cursor: pointer;
       white-space: nowrap;
+      font-weight: 600;
+      transition: background .15s, border-color .15s, transform .05s, box-shadow .15s;
+      box-shadow: var(--shadow-sm);
     }
+
+    button:hover { background: var(--brand-strong); border-color: var(--brand-strong); }
+    button:active { transform: translateY(1px); }
 
     button.secondary {
       background: #fff;
-      color: var(--accent-strong);
+      color: var(--brand-strong);
+      border-color: var(--line-strong);
+      box-shadow: none;
     }
+    button.secondary:hover { background: var(--brand-soft); border-color: var(--brand); }
 
-    button:disabled {
-      opacity: .55;
-      cursor: not-allowed;
+    button.ghost {
+      background: transparent;
+      border-color: transparent;
+      color: var(--muted);
+      box-shadow: none;
+      padding: 6px 10px;
+      font-weight: 500;
     }
+    button.ghost:hover { background: var(--panel-soft); color: var(--brand-strong); }
 
+    button:disabled { opacity: .5; cursor: not-allowed; transform: none; }
+
+    /* ---------- Top bar ---------- */
     .topbar {
       position: sticky;
       top: 0;
-      z-index: 2;
+      z-index: 10;
       display: grid;
       grid-template-columns: auto minmax(0, 1fr) auto;
-      gap: 18px;
+      gap: 20px;
       align-items: center;
-      padding: 12px 22px;
+      padding: 12px 24px;
       border-bottom: 1px solid var(--line);
-      background: #fff;
+      background: rgba(255, 255, 255, .85);
+      backdrop-filter: saturate(160%) blur(8px);
     }
 
     .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
       margin: 0;
-      font-size: 18px;
-      font-weight: 700;
-      letter-spacing: 0;
     }
 
+    .brand .logo {
+      display: grid;
+      place-items: center;
+      width: 32px;
+      height: 32px;
+      border-radius: 9px;
+      background: linear-gradient(135deg, var(--brand), var(--brand-strong));
+      color: #fff;
+      font-size: 18px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .brand .title { font-size: 17px; font-weight: 700; }
+    .brand .sub { font-size: 11px; color: var(--muted); font-weight: 500; }
+
     .nav-tabs {
-      display: flex;
-      gap: 6px;
-      align-items: center;
-      min-width: 0;
+      display: inline-flex;
+      gap: 4px;
+      padding: 4px;
+      background: var(--panel-soft);
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      justify-self: center;
     }
 
     .nav-tab {
       border: 1px solid transparent;
       background: transparent;
       color: var(--muted);
-      padding: 8px 12px;
+      padding: 7px 16px;
+      border-radius: 999px;
+      box-shadow: none;
+      font-weight: 600;
     }
+    .nav-tab:hover { background: #fff; color: var(--brand-strong); }
 
     .nav-tab.active {
-      border-color: var(--accent);
-      background: var(--accent-soft);
-      color: var(--accent-strong);
-      font-weight: 650;
+      background: #fff;
+      border-color: var(--line-strong);
+      color: var(--brand-strong);
+      box-shadow: var(--shadow-sm);
     }
 
-    .actions {
-      display: flex;
-      gap: 8px;
-      align-items: center;
-      flex-wrap: wrap;
-    }
-
-    .token-input {
-      width: 220px;
+    .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .token-field { position: relative; }
+    .token-field input { width: 210px; padding-left: 30px; }
+    .token-field::before {
+      content: "🔑";
+      position: absolute;
+      left: 9px; top: 50%;
+      transform: translateY(-50%);
+      font-size: 12px;
+      opacity: .6;
     }
 
     main {
-      width: min(1180px, calc(100% - 44px));
+      width: min(1200px, calc(100% - 48px));
       margin: 0 auto;
-      padding: 20px 0 32px;
+      padding: 24px 0 48px;
     }
 
-    .page {
-      display: grid;
-      gap: 14px;
-    }
-
+    .page { display: grid; gap: 16px; }
     .hidden { display: none; }
 
+    /* ---------- Panels ---------- */
     .panel {
       background: var(--panel);
       border: 1px solid var(--line);
-      border-radius: 8px;
-      padding: 16px;
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      box-shadow: var(--shadow-sm);
     }
 
-    .panel h2,
-    .panel h3 {
-      margin: 0 0 12px;
-      font-weight: 650;
-      letter-spacing: 0;
-    }
-
-    .panel h2 { font-size: 17px; }
-    .panel h3 { font-size: 15px; }
-
-    .stack {
-      display: grid;
-      gap: 14px;
-    }
-
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
+    .panel-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
       gap: 12px;
+      margin-bottom: 14px;
     }
+
+    .panel h2, .panel h3 { margin: 0; font-weight: 700; letter-spacing: -.01em; }
+    .panel h2 { font-size: 16px; }
+    .panel h3 { font-size: 14.5px; }
+
+    .panel-desc { margin: -6px 0 14px; color: var(--muted); font-size: 12.5px; line-height: 1.6; }
+
+    .stack { display: grid; gap: 16px; }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 
     .config-grid {
       display: grid;
-      grid-template-columns: minmax(280px, 360px) minmax(0, 1fr);
-      gap: 14px;
+      grid-template-columns: minmax(300px, 380px) minmax(0, 1fr);
+      gap: 16px;
       align-items: start;
     }
 
-    label {
-      display: grid;
-      gap: 5px;
-      min-width: 0;
-      color: var(--muted);
-      font-size: 12px;
-    }
+    label { display: grid; gap: 6px; min-width: 0; color: var(--muted); font-size: 12.5px; font-weight: 600; }
+    label .hint { font-weight: 400; color: var(--muted-soft); font-size: 11.5px; }
 
-    .meta {
-      color: var(--muted);
-      font-size: 12px;
-      word-break: break-all;
-    }
+    .meta { color: var(--muted); font-size: 12px; word-break: break-all; }
 
-    .status {
-      min-height: 20px;
-      color: var(--muted);
-      font-size: 13px;
-    }
-
-    .status.ok { color: var(--accent-strong); }
+    .status { min-height: 20px; color: var(--muted); font-size: 13px; }
+    .status.ok { color: var(--brand-strong); }
     .status.warn { color: var(--warn); }
     .status.err { color: var(--danger); }
 
-    .status-list {
-      display: grid;
-      gap: 8px;
-    }
+    /* ---------- Status block ---------- */
+    .status-list { display: grid; gap: 10px; }
+    .status-row { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 10px; align-items: center; }
+    .status-row strong { color: var(--muted); font-weight: 600; font-size: 12.5px; }
 
-    .status-row {
+    /* ---------- Badges / pills ---------- */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      width: fit-content;
+      border-radius: 999px;
+      padding: 2px 10px;
+      background: var(--panel-soft);
+      border: 1px solid var(--line-strong);
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--muted-soft); }
+    .badge.ok { background: var(--brand-soft); border-color: transparent; color: var(--brand-strong); }
+    .badge.ok::before { background: var(--brand); }
+    .badge.warn { background: var(--warn-soft); border-color: transparent; color: var(--warn); }
+    .badge.warn::before { background: var(--warn); }
+    .badge.err { background: var(--danger-soft); border-color: transparent; color: var(--danger); }
+    .badge.err::before { background: var(--danger); }
+    .badge.info { background: var(--info-soft); border-color: transparent; color: var(--info); }
+    .badge.info::before { background: var(--info); }
+
+    /* ---------- Callouts ---------- */
+    .callout {
       display: grid;
-      grid-template-columns: 92px minmax(0, 1fr);
+      grid-template-columns: auto 1fr;
       gap: 10px;
+      border-radius: var(--radius-sm);
+      padding: 11px 13px;
+      font-size: 12.5px;
+      line-height: 1.6;
+      border: 1px solid var(--line);
+      background: var(--panel-soft);
+      color: var(--text);
     }
+    .callout .ico { font-size: 14px; line-height: 1.5; }
+    .callout.info { background: var(--info-soft); border-color: #cfe1ee; }
+    .callout.warn { background: var(--warn-soft); border-color: #f0dcb4; }
+    .callout p { margin: 0 0 6px; }
+    .callout p:last-child { margin-bottom: 0; }
+    .callout code { background: rgba(0,0,0,.05); padding: 1px 5px; border-radius: 4px; }
 
+    /* ---------- Webhook panel ---------- */
+    .field-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+
+    /* ---------- Logs ---------- */
     .logbar {
       display: grid;
-      grid-template-columns: 150px 110px minmax(160px, 1fr) auto;
-      gap: 10px;
+      grid-template-columns: 180px 120px minmax(180px, 1fr) auto;
+      gap: 12px;
       align-items: end;
     }
 
-    .querybar {
-      display: grid;
-      grid-template-columns: minmax(220px, 1fr) auto;
-      gap: 10px;
-      align-items: end;
+    .source-hint {
+      margin: 12px 0 0;
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--muted);
     }
+    .source-hint .chip { background: var(--panel-soft); border: 1px solid var(--line); border-radius: 6px; padding: 3px 8px; }
+
+    .log-meta-row {
+      display: flex;
+      gap: 14px;
+      flex-wrap: wrap;
+      align-items: center;
+      margin: 14px 0 8px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .log-legend { display: flex; gap: 10px; flex-wrap: wrap; }
+    .log-legend span { display: inline-flex; align-items: center; gap: 5px; }
+    .log-legend i { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+
+    .logview {
+      margin: 0;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--code-bg);
+      color: var(--code-text);
+      font-family: Consolas, "Cascadia Mono", ui-monospace, monospace;
+      font-size: 12.5px;
+      line-height: 1.55;
+      min-height: 560px;
+      max-height: calc(100vh - 280px);
+      overflow: auto;
+      padding: 6px 0;
+    }
+    .logview .empty { padding: 16px; color: #8aa0ac; }
+    .logline {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 10px;
+      padding: 1px 14px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      border-left: 3px solid transparent;
+    }
+    .logline:hover { background: rgba(255,255,255,.04); }
+    .logline .lf { color: #6f8794; user-select: none; }
+    .logline.error { border-left-color: #e7766b; background: rgba(192,57,43,.12); }
+    .logline.error .lt { color: #ffb3a8; }
+    .logline.warn { border-left-color: #e0a94a; }
+    .logline.warn .lt { color: #f3cf8c; }
+    .logline.info { border-left-color: #4f8fbf; }
+    .logline.debug .lt, .logline.trace .lt { color: #93a7b2; }
+
+    /* ---------- Query tool / result ---------- */
+    .querybar { display: grid; grid-template-columns: minmax(220px, 1fr) auto; gap: 12px; align-items: end; }
 
     .result {
       display: grid;
       gap: 8px;
-      margin-top: 10px;
-      min-height: 44px;
+      margin-top: 14px;
+      min-height: 48px;
       border: 1px solid var(--line);
-      border-radius: 8px;
-      padding: 10px;
-      background: #fbfcfd;
+      border-radius: var(--radius-sm);
+      padding: 14px;
+      background: var(--panel-soft);
     }
+    .result-row { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 12px; align-items: center; }
+    .result-row strong { color: var(--muted); font-weight: 600; font-size: 12.5px; }
 
-    .result-row {
-      display: grid;
-      grid-template-columns: 120px minmax(0, 1fr);
-      gap: 10px;
-    }
+    /* ---------- Doc / integration ---------- */
+    .doc { display: grid; gap: 16px; }
+    .doc p { margin: 0 0 10px; color: var(--text); line-height: 1.7; }
+    .doc p.lead { color: var(--muted); }
+    .doc ul, .doc ol { margin: 8px 0 0; padding-left: 20px; line-height: 1.7; }
+    .doc li { margin: 5px 0; }
 
-    .badge {
-      display: inline-flex;
-      align-items: center;
-      width: fit-content;
+    .doc table { width: 100%; border-collapse: collapse; overflow-wrap: anywhere; font-size: 13px; }
+    .doc th, .doc td { border: 1px solid var(--line); padding: 9px 11px; text-align: left; vertical-align: top; }
+    .doc th { background: var(--panel-soft); font-weight: 700; }
+    .doc tbody tr:nth-child(even) { background: #fcfdfd; }
+
+    .toc { display: flex; gap: 8px; flex-wrap: wrap; }
+    .toc a {
+      text-decoration: none;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--brand-strong);
+      background: var(--brand-soft);
       border-radius: 999px;
-      padding: 2px 8px;
-      background: #eef3f4;
-      color: var(--text);
-      font-size: 12px;
+      padding: 5px 12px;
     }
+    .toc a:hover { background: var(--brand); color: #fff; }
 
-    .badge.ok {
-      background: var(--accent-soft);
-      color: var(--accent-strong);
-    }
+    code { font-family: Consolas, "Cascadia Mono", ui-monospace, monospace; font-size: 12.5px; }
+    p code, li code, td code { background: var(--panel-soft); border: 1px solid var(--line); padding: .5px 5px; border-radius: 5px; }
 
-    .badge.warn {
-      background: var(--warn-soft);
-      color: var(--warn);
-    }
-
-    .badge.err {
-      background: var(--danger-soft);
-      color: var(--danger);
-    }
-
-    .doc {
-      display: grid;
-      gap: 14px;
-      max-width: 980px;
-    }
-
-    .doc p {
-      margin: 0 0 10px;
-      color: var(--muted);
-      line-height: 1.65;
-    }
-
-    .doc ul,
-    .doc ol {
-      margin: 8px 0 0;
-      padding-left: 20px;
-      line-height: 1.65;
-    }
-
-    .doc li { margin: 4px 0; }
-
-    .doc table {
-      width: 100%;
-      border-collapse: collapse;
-      overflow-wrap: anywhere;
-    }
-
-    .doc th,
-    .doc td {
-      border: 1px solid var(--line);
-      padding: 8px;
-      text-align: left;
-      vertical-align: top;
-    }
-
-    .doc th {
-      background: #eef3f4;
-      font-weight: 650;
-    }
-
-    code {
-      font-family: Consolas, "Cascadia Mono", monospace;
-      font-size: 12px;
-    }
-
-    pre {
+    .codeblock { position: relative; margin: 0; }
+    .codeblock pre {
       margin: 0;
       overflow: auto;
-      border-radius: 8px;
-      background: var(--code);
-      color: #e5eef5;
-      padding: 12px;
-      font-family: Consolas, "Cascadia Mono", monospace;
-      font-size: 12px;
-      line-height: 1.45;
-      white-space: pre-wrap;
-      word-break: break-word;
+      border-radius: var(--radius-sm);
+      background: var(--code-bg);
+      color: var(--code-text);
+      padding: 14px 16px;
+      font-family: Consolas, "Cascadia Mono", ui-monospace, monospace;
+      font-size: 12.5px;
+      line-height: 1.55;
+      white-space: pre;
     }
-
-    #logs {
-      min-height: 560px;
-      max-height: calc(100vh - 235px);
+    .copy-btn {
+      position: absolute;
+      top: 8px; right: 8px;
+      padding: 4px 10px;
+      font-size: 11.5px;
+      font-weight: 600;
+      background: rgba(255,255,255,.12);
+      color: #d6e4ec;
+      border: 1px solid rgba(255,255,255,.18);
+      box-shadow: none;
+      opacity: 0;
+      transition: opacity .15s, background .15s;
     }
+    .codeblock:hover .copy-btn { opacity: 1; }
+    .copy-btn:hover { background: rgba(255,255,255,.22); border-color: rgba(255,255,255,.3); }
+    .copy-btn.done { background: var(--brand); border-color: var(--brand); color: #fff; opacity: 1; }
 
-    @media (max-width: 900px) {
-      .topbar {
-        grid-template-columns: 1fr;
-        align-items: start;
-      }
+    .divider { height: 1px; background: var(--line); border: 0; margin: 4px 0; }
 
-      .nav-tabs {
-        width: 100%;
-        overflow-x: auto;
-      }
-
-      .actions {
-        width: 100%;
-      }
-
-      .token-input {
-        width: min(100%, 260px);
-      }
-
-      main {
-        width: min(100% - 24px, 1180px);
-        padding-top: 14px;
-      }
-
-      .config-grid,
-      .grid,
-      .logbar,
-      .querybar,
-      .result-row,
-      .status-row {
-        grid-template-columns: 1fr;
-      }
-
-      .logbar button,
-      .querybar button {
-        width: 100%;
-      }
+    @media (max-width: 980px) {
+      .topbar { grid-template-columns: 1fr; gap: 12px; }
+      .nav-tabs { justify-self: stretch; overflow-x: auto; }
+      .actions { width: 100%; }
+      .token-field input { width: 100%; }
+      main { width: min(100% - 28px, 1200px); padding-top: 18px; }
+      .config-grid, .grid, .logbar, .querybar, .result-row, .status-row { grid-template-columns: 1fr; }
+      .logbar button, .querybar button { width: 100%; }
     }
   </style>
 </head>
 <body>
   <header class="topbar">
-    <h1 class="brand">PrintDog Admin</h1>
+    <h1 class="brand">
+      <span class="logo" aria-hidden="true">🐾</span>
+      <span>
+        <span class="title">PrintDog 控制台</span><br>
+        <span class="sub" id="brandSub">打印服务管理</span>
+      </span>
+    </h1>
     <nav class="nav-tabs" role="tablist" aria-label="管理页面">
       <button id="configTab" class="nav-tab active" type="button" role="tab" aria-selected="true" data-view="configView">配置</button>
       <button id="logsTab" class="nav-tab" type="button" role="tab" aria-selected="false" data-view="logsView">日志查询</button>
       <button id="notifyTab" class="nav-tab" type="button" role="tab" aria-selected="false" data-view="notifyView">接入说明</button>
     </nav>
     <div class="actions">
-      <input id="token" class="token-input" type="password" placeholder="API Token">
+      <span class="token-field"><input id="token" type="password" placeholder="API Token（启用鉴权后填写）"></span>
       <button id="reload" class="secondary" type="button">刷新</button>
     </div>
   </header>
 
   <main>
+    <!-- ============ 配置 ============ -->
     <section id="configView" class="page" role="tabpanel" aria-labelledby="configTab">
       <div class="config-grid">
         <div class="stack">
           <article class="panel">
-            <h2>运行状态</h2>
+            <div class="panel-head"><h2>运行状态</h2></div>
             <div class="status-list">
               <div class="status-row">
                 <strong>服务</strong>
@@ -409,12 +485,15 @@
           </article>
 
           <article class="panel">
-            <h2>常用配置</h2>
+            <div class="panel-head"><h2>常用配置</h2></div>
+            <p class="panel-desc">捕获（capture）模式的输出与日志设置，保存后需重启服务生效。</p>
             <div class="stack">
               <label>PDF 输出目录
+                <span class="hint">打印生成的 PDF 写入此目录</span>
                 <input id="pdfDir" placeholder="D:/PrintDogOut">
               </label>
               <label>日志目录
+                <span class="hint">filter / 诊断日志目录，留空使用默认 ProgramData 路径</span>
                 <input id="logDir" placeholder="D:/PrintDogLogs">
               </label>
               <div class="grid">
@@ -432,33 +511,70 @@
                   </select>
                 </label>
               </div>
-              <div class="actions">
+              <div class="field-actions">
                 <button id="saveCapture" type="button">保存常用配置</button>
               </div>
               <div id="saveHint" class="status"></div>
             </div>
           </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <h2>主动调用地址（Webhook）</h2>
+              <span id="webhookSecretState" class="badge">签名未设置</span>
+            </div>
+            <p class="panel-desc">
+              「主动调用地址」是任务打印完成后 PrintDog 会<strong>主动 POST 通知</strong>的 HTTP 接口。
+              这里设置的是<strong>全局地址</strong>，对所有任务生效——包括驱动打印 / capture 任务（它们无法单独指定回调）。
+            </p>
+            <div class="stack">
+              <label>全局回调地址 URL
+                <span class="hint">例如 https://你的服务/printdog/callback，留空表示关闭全局推送</span>
+                <input id="webhookUrl" placeholder="https://client.example.com/printdog/callback">
+              </label>
+              <label>签名密钥 signing_secret
+                <span class="hint">设置后回调会带 X-Printdog-Signature，便于客户端校验来源；留空则保持当前值不变</span>
+                <input id="webhookSecret" type="password" placeholder="留空＝不修改现有密钥">
+              </label>
+              <div class="callout info">
+                <span class="ico">ℹ️</span>
+                <div>
+                  <p>全局地址由运维自己持有，<strong>允许内网地址</strong>（如 <code>http://10.0.0.5/hook</code>）。</p>
+                  <p>通过 API 上传任务时，可对<strong>单个任务</strong>传 <code>webhook_url</code> 覆盖全局地址；但单任务地址<strong>不允许</strong>内网/回环地址。</p>
+                  <p>投递语义为「至少一次」+ 失败重试，客户端需返回 <code>2xx</code> 并做幂等处理。详见「接入说明」。</p>
+                </div>
+              </div>
+              <div class="field-actions">
+                <button id="saveWebhook" type="button">保存回调配置</button>
+                <button class="ghost" type="button" data-goto="notifyView">查看接入说明 →</button>
+              </div>
+              <div id="webhookHint" class="status"></div>
+            </div>
+          </article>
         </div>
 
         <article class="panel">
-          <h2>高级 TOML</h2>
+          <div class="panel-head"><h2>高级 TOML</h2></div>
+          <p class="panel-desc">直接编辑完整配置文件。保存前会做语法与有效性校验，并自动生成 <code>.bak</code> 备份。</p>
           <textarea id="toml" spellcheck="false"></textarea>
-          <div class="actions" style="margin-top:10px">
+          <div class="field-actions" style="margin-top:12px">
             <button id="saveToml" type="button">保存 TOML</button>
           </div>
         </article>
       </div>
     </section>
 
+    <!-- ============ 日志查询 ============ -->
     <section id="logsView" class="page hidden" role="tabpanel" aria-labelledby="logsTab">
       <article class="panel">
-        <h2>日志查询</h2>
+        <div class="panel-head"><h2>日志查询</h2></div>
+        <p class="panel-desc">按来源拉取最近日志的尾部，可按关键字（任务 ID、error、perf 等）过滤。出错的行会高亮。</p>
         <div class="logbar">
           <label>日志来源
             <select id="logSource">
-              <option value="daemon">daemon</option>
-              <option value="filter">filter</option>
-              <option value="diagnostics">diagnostics</option>
+              <option value="daemon">daemon（服务主进程）</option>
+              <option value="filter">filter（打印驱动）</option>
+              <option value="diagnostics">diagnostics（诊断）</option>
             </select>
           </label>
           <label>行数
@@ -469,44 +585,68 @@
           </label>
           <button id="loadLogs" type="button">查询日志</button>
         </div>
-        <div id="logMeta" class="meta" style="margin:10px 0 8px"></div>
-        <pre id="logs">等待查询...</pre>
+        <div class="source-hint">
+          <span class="chip">daemon：API、任务调度、webhook 投递</span>
+          <span class="chip">filter：捕获打印内容、生成 PDF</span>
+          <span class="chip">diagnostics：驱动层诊断细节</span>
+        </div>
+        <div class="log-meta-row">
+          <span id="logMeta" class="meta"></span>
+          <span class="log-legend">
+            <span><i style="background:#e7766b"></i>error</span>
+            <span><i style="background:#e0a94a"></i>warn</span>
+            <span><i style="background:#4f8fbf"></i>info</span>
+            <span><i style="background:#93a7b2"></i>debug/trace</span>
+          </span>
+        </div>
+        <div id="logs" class="logview"><div class="empty">选择来源后点击「查询日志」。</div></div>
       </article>
     </section>
 
+    <!-- ============ 接入说明 ============ -->
     <section id="notifyView" class="page hidden" role="tabpanel" aria-labelledby="notifyTab">
       <div class="doc">
         <article class="panel">
-          <h2>打印完成通知接入说明</h2>
-          <p>客户可以用两种方式确认文件是否打印完成：按任务 ID 主动查询，或者提供一个 HTTP API 让 PrintDog 在打印完成后主动回调。</p>
+          <div class="panel-head"><h2>打印完成通知 · 接入说明</h2></div>
+          <p class="lead">客户端有两种方式确认文件是否打印完成：<strong>主动查询</strong>（按任务 ID 轮询）或 <strong>主动推送</strong>（提供回调接口，由 PrintDog 在完成后回调）。下面给出完整的接口契约与示例。</p>
+          <div class="toc">
+            <a href="#sec-compare">两种方式对比</a>
+            <a href="#sec-lookup">现场查询工具</a>
+            <a href="#sec-status">状态判断</a>
+            <a href="#sec-pull">主动查询接口</a>
+            <a href="#sec-push">主动推送接口</a>
+            <a href="#sec-register">注册回调地址</a>
+            <a href="#sec-sample">客户端示例</a>
+            <a href="#sec-trouble">排查建议</a>
+          </div>
+        </article>
+
+        <article class="panel" id="sec-compare">
+          <div class="panel-head"><h3>两种方式对比</h3></div>
           <table>
             <thead>
-              <tr>
-                <th>方式</th>
-                <th>适用场景</th>
-                <th>客户需要做什么</th>
-              </tr>
+              <tr><th>方式</th><th>适用场景</th><th>客户端需要做什么</th></tr>
             </thead>
             <tbody>
               <tr>
-                <td>主动查询</td>
-                <td>脚本、低频任务、客户不方便开放回调接口</td>
-                <td>保存创建任务时返回的 <code>job.id</code>，轮询 <code>GET /jobs/{id}</code>。</td>
+                <td><span class="badge info">主动查询</span></td>
+                <td>脚本、低频任务、不方便开放回调接口</td>
+                <td>保存创建任务时返回的 <code>job.id</code>，轮询 <code>GET /jobs/{id}</code> 直到终态。</td>
               </tr>
               <tr>
-                <td>主动推送</td>
-                <td>批量任务、需要接近实时同步结果</td>
-                <td>提供可访问的 HTTP API，并在创建任务时传入 <code>webhook_url</code>。</td>
+                <td><span class="badge ok">主动推送</span></td>
+                <td>批量任务、需要接近实时同步结果；驱动打印的唯一实时方案</td>
+                <td>提供可访问的 HTTP 接口，并注册回调地址（单任务 <code>webhook_url</code> 或全局地址）。</td>
               </tr>
             </tbody>
           </table>
         </article>
 
-        <article class="panel">
-          <h3>现场查询工具</h3>
-          <p>输入任务 ID 后会调用 <code>GET /jobs/{id}</code>。如果上方配置了 API Token，这里会自动带上同一个 Token。</p>
+        <article class="panel" id="sec-lookup">
+          <div class="panel-head"><h3>现场查询工具</h3></div>
+          <p class="lead">输入任务 ID 立即调用 <code>GET /jobs/{id}</code>。若顶部填写了 API Token，会自动带上同一个 Token。</p>
           <div class="querybar">
-            <label>Job/File ID
+            <label>Job / File ID
               <input id="jobLookupId" placeholder="例如 job_01H...">
             </label>
             <button id="checkJob" type="button">查询状态</button>
@@ -516,55 +656,31 @@
           </div>
         </article>
 
-        <article class="panel">
-          <h3>状态如何判断</h3>
+        <article class="panel" id="sec-status">
+          <div class="panel-head"><h3>状态如何判断</h3></div>
+          <p class="lead">读取 <code>job.status</code>。终态有三种，到达终态即「已结束」；其余状态继续轮询。</p>
           <table>
             <thead>
-              <tr>
-                <th>状态</th>
-                <th>是否完成</th>
-                <th>说明</th>
-              </tr>
+              <tr><th>状态</th><th>是否完成</th><th>说明</th></tr>
             </thead>
             <tbody>
-              <tr>
-                <td><code>completed</code></td>
-                <td>是，成功</td>
-                <td>文件已经打印成功，或者 capture 模式已经生成 PDF。</td>
-              </tr>
-              <tr>
-                <td><code>failed</code></td>
-                <td>是，失败</td>
-                <td>所有打印尝试都失败。查看 <code>last_error</code> 和日志定位原因。</td>
-              </tr>
-              <tr>
-                <td><code>canceled</code></td>
-                <td>是，取消</td>
-                <td>任务被取消，不会继续打印。</td>
-              </tr>
-              <tr>
-                <td><code>queued</code> / <code>processing</code> / <code>dispatching</code> / <code>printing</code></td>
-                <td>否</td>
-                <td>任务仍在排队或打印中，客户可以继续轮询。</td>
-              </tr>
-              <tr>
-                <td><code>needs_attention</code></td>
-                <td>否</td>
-                <td>需要人工关注，后续仍可能变成 <code>completed</code> 或 <code>failed</code>。</td>
-              </tr>
+              <tr><td><span class="badge ok">completed</span></td><td>是 · 成功</td><td>文件打印成功，或 capture 模式已生成 PDF。</td></tr>
+              <tr><td><span class="badge err">failed</span></td><td>是 · 失败</td><td>所有打印尝试均失败。查看 <code>last_error</code> 与日志定位原因。</td></tr>
+              <tr><td><span class="badge err">canceled</span></td><td>是 · 取消</td><td>任务被取消，不会继续打印。</td></tr>
+              <tr><td><span class="badge">queued / processing / dispatching / printing</span></td><td>否</td><td>仍在排队或打印中，继续轮询。</td></tr>
+              <tr><td><span class="badge warn">needs_attention</span></td><td>否</td><td>需人工关注，后续仍可能变成 <code>completed</code> 或 <code>failed</code>。</td></tr>
             </tbody>
           </table>
         </article>
 
-        <article class="panel">
-          <h3>主动查询接口</h3>
-          <p>接口地址：</p>
-          <pre><code>GET /jobs/{id}</code></pre>
+        <article class="panel" id="sec-pull">
+          <div class="panel-head"><h3>主动查询接口</h3></div>
+          <p>接口地址：<code>GET /jobs/{id}</code></p>
           <p>请求示例：</p>
-          <pre><code>curl -H "Authorization: Bearer &lt;token&gt;" \
-  http://127.0.0.1:8642/jobs/job_01H...</code></pre>
+          <div class="codeblock"><pre><code>curl -H "Authorization: Bearer &lt;token&gt;" \
+  http://127.0.0.1:8642/jobs/job_01H...</code></pre></div>
           <p>响应示例：</p>
-          <pre><code>{
+          <div class="codeblock"><pre><code>{
   "job": {
     "id": "job_01H...",
     "status": "completed",
@@ -572,17 +688,18 @@
     "completed_at": "2026-05-31T08:00:03.120Z",
     "last_error": null
   }
-}</code></pre>
+}</code></pre></div>
+          <p class="lead">建议轮询间隔 1–2 秒，直到 <code>status</code> 为 <code>completed</code> / <code>failed</code> / <code>canceled</code>。需要完整状态变迁可调用 <code>GET /jobs/{id}/events</code>。</p>
         </article>
 
-        <article class="panel">
-          <h3>主动推送接口</h3>
-          <p>客户需要提供一个可以接收 POST 请求的接口。PrintDog 会在任务进入 <code>completed</code>、<code>failed</code> 或 <code>canceled</code> 后发送通知。</p>
-          <pre><code>POST &lt;客户提供的 webhook_url&gt;
+        <article class="panel" id="sec-push">
+          <div class="panel-head"><h3>主动推送接口</h3></div>
+          <p>客户端提供一个能接收 <code>POST</code> 的接口。任务进入 <code>completed</code> / <code>failed</code> / <code>canceled</code>（以及 <code>needs_attention</code>）时，PrintDog 发送：</p>
+          <div class="codeblock"><pre><code>POST &lt;客户端 webhook_url&gt;
 Content-Type: application/json
-X-Printdog-Signature: t=1717142400,v1=&lt;hmac-sha256&gt;  # 配置 signing_secret 后才会有</code></pre>
-          <p>通知内容：</p>
-          <pre><code>{
+X-Printdog-Signature: t=1717142400,v1=&lt;hmac-sha256&gt;   # 配置 signing_secret 后才有</code></pre></div>
+          <p>通知内容（<code>job</code> 与查询接口同构）：</p>
+          <div class="codeblock"><pre><code>{
   "event": "completed",
   "job": {
     "id": "job_01H...",
@@ -591,48 +708,61 @@ X-Printdog-Signature: t=1717142400,v1=&lt;hmac-sha256&gt;  # 配置 signing_secr
     "completed_at": "2026-05-31T08:00:03.120Z",
     "last_error": null
   }
-}</code></pre>
+}</code></pre></div>
           <ul>
-            <li>客户接口返回任意 <code>2xx</code> 状态码即表示接收成功。</li>
-            <li>网络错误、超时或非 <code>2xx</code> 会触发重试。</li>
-            <li>通知是至少一次投递，客户需要按 <code>job.id + event</code> 做幂等处理。</li>
+            <li>返回任意 <code>2xx</code> 即视为接收成功；尽快返回，重活异步处理。</li>
+            <li>网络错误、超时或非 <code>2xx</code> 会按指数退避重试，最多 <code>max_attempts</code> 次。</li>
+            <li>至少一次投递：同一事件可能重复到达，必须按 <code>job.id + event</code> <strong>做幂等</strong>。</li>
+            <li>不跟随重定向；响应体仅用于日志（约 4KB 上限）。</li>
           </ul>
+          <div class="callout info">
+            <span class="ico">🔐</span>
+            <div>
+              <p><strong>校验签名：</strong>取 header 中的 <code>t</code> 与 <code>v1</code>，计算 <code>HMAC_SHA256(signing_secret, "&lt;t&gt;.&lt;原始请求体&gt;")</code> 的小写十六进制，与 <code>v1</code> 常量时间比较。可选地校验 <code>t</code> 与当前时间的偏差以防重放。</p>
+            </div>
+          </div>
         </article>
 
-        <article class="panel">
-          <h3>如何注册回调地址</h3>
+        <article class="panel" id="sec-register">
+          <div class="panel-head"><h3>如何注册回调地址</h3></div>
           <p>HTTP 上传文件时，把 <code>webhook_url</code> 作为 multipart 字段传入：</p>
-          <pre><code>curl -X POST http://127.0.0.1:8642/jobs \
+          <div class="codeblock"><pre><code>curl -X POST http://127.0.0.1:8642/jobs \
   -H "Authorization: Bearer &lt;token&gt;" \
   -F "printer=PrintDog" \
   -F "webhook_url=https://client.example.com/printdog/callback" \
-  -F "file=@invoice.pdf"</code></pre>
+  -F "file=@invoice.pdf"</code></pre></div>
           <p>从本地路径创建任务时，把 <code>webhook_url</code> 放在 JSON 中：</p>
-          <pre><code>curl -X POST http://127.0.0.1:8642/jobs/from-path \
+          <div class="codeblock"><pre><code>curl -X POST http://127.0.0.1:8642/jobs/from-path \
   -H "Authorization: Bearer &lt;token&gt;" \
   -H "Content-Type: application/json" \
   -d '{
     "path": "D:/inbox/invoice.pdf",
     "printer": "PrintDog",
     "webhook_url": "https://client.example.com/printdog/callback"
-  }'</code></pre>
-          <p>也可以在配置中设置全局回调地址，适合所有任务统一通知：</p>
-          <pre><code>[webhook]
+  }'</code></pre></div>
+          <div class="callout warn">
+            <span class="ico">⚠️</span>
+            <div>
+              <p><strong>驱动打印 / capture 任务无法按任务指定回调</strong>（任务经命名管道进入，线协议不带 webhook 字段）。这类任务<strong>只会推送到全局地址</strong>——即「配置 → 主动调用地址（Webhook）」中设置的 URL。</p>
+            </div>
+          </div>
+          <p>全局地址也可直接写在配置文件中：</p>
+          <div class="codeblock"><pre><code>[webhook]
 url = "https://client.example.com/printdog/callback"
 signing_secret = "replace-with-a-long-random-secret"
 timeout_secs = 10
 max_attempts = 3
 poll_interval_ms = 1000
-batch_size = 16</code></pre>
+batch_size = 16</code></pre></div>
         </article>
 
-        <article class="panel">
-          <h3>客户 API 示例</h3>
-          <p>Node.js / Express 示例：</p>
-          <pre><code>app.post("/printdog/callback", express.json(), async (req, res) =&gt; {
+        <article class="panel" id="sec-sample">
+          <div class="panel-head"><h3>客户端接口示例</h3></div>
+          <p>Node.js / Express：</p>
+          <div class="codeblock"><pre><code>app.post("/printdog/callback", express.json(), async (req, res) =&gt; {
   const { event, job } = req.body;
 
-  // 按 job.id + event 做幂等处理，避免重复通知造成重复业务动作。
+  // 按 job.id + event 幂等，避免重复通知触发重复业务动作。
   await savePrintResult({
     jobId: job.id,
     event,
@@ -642,17 +772,17 @@ batch_size = 16</code></pre>
   });
 
   res.sendStatus(204);
-});</code></pre>
+});</code></pre></div>
         </article>
 
-        <article class="panel">
-          <h3>排查建议</h3>
+        <article class="panel" id="sec-trouble">
+          <div class="panel-head"><h3>排查建议</h3></div>
           <ul>
-            <li>查不到任务：确认使用的是创建任务返回的 <code>job.id</code>，不是文件名。</li>
-            <li>一直未完成：用日志查询搜索 job id，查看是否卡在队列、打印命令或驱动层。</li>
-            <li>没有收到 webhook：确认客户地址可从 PrintDog 服务所在机器访问，且返回 <code>2xx</code>。</li>
-            <li>收到重复通知：这是正常重试语义，客户侧必须做幂等。</li>
-            <li>启用鉴权后：查询接口需要 <code>Authorization: Bearer &lt;token&gt;</code> 或 <code>x-api-key: &lt;token&gt;</code>。</li>
+            <li>查不到任务：确认用的是创建任务返回的 <code>job.id</code>，而不是文件名。</li>
+            <li>一直未完成：在「日志查询」中搜索 job id，确认是否卡在队列、打印命令或驱动层。</li>
+            <li>没收到 webhook：确认回调地址可从 PrintDog 所在机器访问，且返回 <code>2xx</code>；查 daemon 日志中的 webhook 投递记录。</li>
+            <li>收到重复通知：这是正常的重试语义，客户端必须做幂等。</li>
+            <li>启用鉴权后：查询接口需 <code>Authorization: Bearer &lt;token&gt;</code> 或 <code>x-api-key: &lt;token&gt;</code>。</li>
           </ul>
         </article>
       </div>
@@ -695,6 +825,18 @@ batch_size = 16</code></pre>
       $("logDir").value = capture.log_dir || "";
       $("retentionDays").value = capture.retention_days ?? "";
       $("logLevel").value = capture.log_level || "";
+
+      const webhook = doc.parsed?.webhook || {};
+      $("webhookUrl").value = webhook.url || "";
+      $("webhookSecret").value = "";
+      const secretBadge = $("webhookSecretState");
+      if (webhook.has_signing_secret) {
+        secretBadge.textContent = "签名已设置";
+        secretBadge.className = "badge ok";
+      } else {
+        secretBadge.textContent = "签名未设置";
+        secretBadge.className = "badge warn";
+      }
     }
 
     async function refreshAll(options = {}) {
@@ -702,6 +844,7 @@ batch_size = 16</code></pre>
       try {
         const status = await api("/admin/api/status");
         setStatus("status", `v${status.version}  ${status.server_host}:${status.server_port}`, "ok");
+        $("brandSub").textContent = `v${status.version} · ${status.server_host}:${status.server_port}`;
         const doc = await api("/admin/api/config");
         fillConfig(doc);
         if (!options.preserveSaveHint) {
@@ -737,6 +880,26 @@ batch_size = 16</code></pre>
       }
     }
 
+    async function saveWebhook() {
+      setStatus("webhookHint", "保存中...");
+      const secret = $("webhookSecret").value;
+      try {
+        const result = await api("/admin/api/config/webhook", {
+          method: "PUT",
+          headers: { "content-type": "application/json", "x-printdog-admin": "1" },
+          body: JSON.stringify({
+            url: $("webhookUrl").value,
+            // 留空＝不修改既有密钥，因此空字符串不发送该字段。
+            ...(secret.trim() === "" ? {} : { signing_secret: secret })
+          })
+        });
+        await refreshAll({ preserveSaveHint: true });
+        setStatus("webhookHint", result.restart_message, "warn");
+      } catch (err) {
+        setStatus("webhookHint", err.message, "err");
+      }
+    }
+
     async function saveToml() {
       setStatus("saveHint", "保存中...");
       try {
@@ -752,8 +915,38 @@ batch_size = 16</code></pre>
       }
     }
 
+    function logLevelClass(text) {
+      const m = text.match(/\b(ERROR|WARN|WARNING|INFO|DEBUG|TRACE)\b/);
+      if (!m) return "";
+      const level = m[1].toLowerCase();
+      if (level === "warning") return "warn";
+      return level;
+    }
+
+    function renderLogLines(lines) {
+      const view = $("logs");
+      if (!lines.length) {
+        view.innerHTML = '<div class="empty">没有匹配日志。</div>';
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      for (const line of lines) {
+        const row = document.createElement("div");
+        row.className = `logline ${logLevelClass(line.text)}`.trim();
+        const lf = document.createElement("span");
+        lf.className = "lf";
+        lf.textContent = line.file;
+        const lt = document.createElement("span");
+        lt.className = "lt";
+        lt.textContent = line.text;
+        row.append(lf, lt);
+        frag.append(row);
+      }
+      view.replaceChildren(frag);
+    }
+
     async function loadLogs() {
-      $("logs").textContent = "查询中...";
+      $("logs").innerHTML = '<div class="empty">查询中...</div>';
       $("logMeta").textContent = "";
       const params = new URLSearchParams({
         source: $("logSource").value,
@@ -763,10 +956,10 @@ batch_size = 16</code></pre>
       if (q) params.set("q", q);
       try {
         const result = await api(`/admin/api/logs?${params}`);
-        $("logMeta").textContent = `${result.source}: ${result.directory}  (${result.lines.length} lines, ${result.files.length} files)`;
-        $("logs").textContent = result.lines.map((line) => `[${line.file}] ${line.text}`).join("\n") || "没有匹配日志";
+        $("logMeta").textContent = `${result.source} · ${result.directory} · ${result.lines.length} 行 / ${result.files.length} 个文件`;
+        renderLogLines(result.lines);
       } catch (err) {
-        $("logs").textContent = err.message;
+        $("logs").innerHTML = `<div class="empty">${escapeHtml(err.message)}</div>`;
       }
     }
 
@@ -785,7 +978,7 @@ batch_size = 16</code></pre>
       if (status === "completed") return "ok";
       if (status === "failed" || status === "canceled") return "err";
       if (status === "needs_attention") return "warn";
-      return "";
+      return "info";
     }
 
     function statusText(job) {
@@ -834,8 +1027,32 @@ batch_size = 16</code></pre>
       }
     }
 
+    function enhanceCodeBlocks() {
+      for (const block of document.querySelectorAll(".codeblock")) {
+        if (block.querySelector(".copy-btn")) continue;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "copy-btn";
+        btn.textContent = "复制";
+        btn.addEventListener("click", async () => {
+          const code = block.querySelector("code, pre")?.innerText ?? "";
+          try {
+            await navigator.clipboard.writeText(code);
+            btn.textContent = "已复制";
+            btn.classList.add("done");
+            setTimeout(() => { btn.textContent = "复制"; btn.classList.remove("done"); }, 1200);
+          } catch {
+            btn.textContent = "复制失败";
+            setTimeout(() => { btn.textContent = "复制"; }, 1200);
+          }
+        });
+        block.append(btn);
+      }
+    }
+
     $("reload").addEventListener("click", refreshAll);
     $("saveCapture").addEventListener("click", saveCapture);
+    $("saveWebhook").addEventListener("click", saveWebhook);
     $("saveToml").addEventListener("click", saveToml);
     $("loadLogs").addEventListener("click", loadLogs);
     $("logQuery").addEventListener("keydown", (event) => {
@@ -848,7 +1065,11 @@ batch_size = 16</code></pre>
     for (const tab of document.querySelectorAll(".nav-tab")) {
       tab.addEventListener("click", () => switchView(tab.dataset.view));
     }
+    for (const link of document.querySelectorAll("[data-goto]")) {
+      link.addEventListener("click", () => switchView(link.dataset.goto));
+    }
 
+    enhanceCodeBlocks();
     refreshAll();
   </script>
 </body>
