@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::time::timeout;
 
 /// Suffix appended to the configured `pipe.name_prefix` to form the actual
@@ -463,8 +463,7 @@ where
 
     // Same output name means intentional overwrite; serialize the whole
     // capture so older same-name jobs cannot publish after newer ones.
-    let output_lock = capture_output_lock(&dst);
-    let _output_guard = output_lock.lock().await;
+    let _output_guard = capture_output_guard(&dst).await;
 
     let tmp_file = File::create(&tmp).await?;
     let mut hashing_file = HashingWriter::new(tmp_file);
@@ -596,15 +595,55 @@ async fn read_previous_output(dst: &Path) -> Option<PreviousOutput> {
 
 type CaptureOutputLock = Arc<AsyncMutex<()>>;
 
-fn capture_output_lock(path: &Path) -> CaptureOutputLock {
-    static LOCKS: OnceLock<StdMutex<HashMap<String, CaptureOutputLock>>> = OnceLock::new();
+struct CaptureOutputGuard {
+    key: String,
+    lock: CaptureOutputLock,
+    guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl Drop for CaptureOutputGuard {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        let locks = capture_output_locks();
+        let mut locks = locks.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(current) = locks.get(&self.key)
+            && Arc::ptr_eq(current, &self.lock)
+            && Arc::strong_count(&self.lock) == 2
+        {
+            locks.remove(&self.key);
+        }
+    }
+}
+
+async fn capture_output_guard(path: &Path) -> CaptureOutputGuard {
     let key = capture_output_lock_key(path);
-    let locks = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
-    let mut locks = locks.lock().unwrap_or_else(|err| err.into_inner());
-    locks
-        .entry(key)
-        .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-        .clone()
+    let lock = {
+        let locks = capture_output_locks();
+        let mut locks = locks.lock().unwrap_or_else(|err| err.into_inner());
+        locks
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    };
+    let guard = lock.clone().lock_owned().await;
+    CaptureOutputGuard {
+        key,
+        lock,
+        guard: Some(guard),
+    }
+}
+
+fn capture_output_locks() -> &'static StdMutex<HashMap<String, CaptureOutputLock>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<String, CaptureOutputLock>>> = OnceLock::new();
+    LOCKS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn capture_output_lock_present(path: &Path) -> bool {
+    let key = capture_output_lock_key(path);
+    let locks = capture_output_locks();
+    let locks = locks.lock().unwrap_or_else(|err| err.into_inner());
+    locks.contains_key(&key)
 }
 
 fn capture_output_lock_key(path: &Path) -> String {
@@ -912,6 +951,18 @@ mod tests {
             sanitize_capture_pdf_stem("Invoice / 042: customer").as_deref(),
             Some("Invoice _ 042_ customer")
         );
+    }
+
+    #[tokio::test]
+    async fn capture_output_lock_is_removed_after_last_guard_drops() {
+        let path = test_root("capture-lock").join("customer-a.pdf");
+
+        {
+            let _guard = capture_output_guard(&path).await;
+            assert!(capture_output_lock_present(&path));
+        }
+
+        assert!(!capture_output_lock_present(&path));
     }
 
     #[test]

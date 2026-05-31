@@ -952,19 +952,27 @@ impl DbBackend for RedbBackend {
         let limit = limit.clamp(1, 1_000);
         let tx = self.db.begin_read()?;
         let start = "terminal\0".to_string();
-        let end = format!("terminal\0{}\0{}", format_time(cutoff), high_suffix());
-        let mut ids = Vec::new();
+        let end = format!("terminal\0{}\0", format_time(cutoff));
+        let mut candidates = Vec::new();
         let table = tx.open_table(JOBS_BY_TERMINAL_UPDATED)?;
         for row in table.range(start.as_str()..end.as_str())? {
-            ids.push(row?.1.value().to_string());
-            if ids.len() >= limit {
+            let row = row?;
+            candidates.push((row.0.value().to_string(), row.1.value().to_string()));
+            if candidates.len() >= limit {
                 break;
             }
         }
         drop(table);
         let mut jobs = Vec::new();
-        for id in ids {
-            jobs.push(Self::get_job_in_tx(&tx, &id)?);
+        for (index_key, id) in candidates {
+            let job = Self::get_job_in_tx(&tx, &id)?;
+            if !job.status.is_terminal()
+                || job_terminal_updated_key(&job) != index_key
+                || job.updated_at >= cutoff
+            {
+                continue;
+            }
+            jobs.push(job);
         }
         Ok(jobs)
     }
@@ -1916,6 +1924,45 @@ mod tests {
 
         assert_eq!(completed.status, JobStatus::Completed);
         assert!(backend.queued_jobs(10).unwrap().is_empty());
+
+        drop(backend);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn terminal_jobs_older_than_preserves_cutoff_equal_terminal_index() {
+        let db_path = temp_db_path();
+        let backend = backend_with_default_printer(&db_path);
+        backend
+            .create_job(create_job_record("job_terminal_equal"))
+            .unwrap();
+        backend.claim_job("job_terminal_equal").unwrap().unwrap();
+        backend
+            .mark_dispatching("job_terminal_equal")
+            .unwrap()
+            .unwrap();
+        let printing = backend
+            .mark_printing("job_terminal_equal")
+            .unwrap()
+            .unwrap();
+        backend.complete_job(&printing).unwrap().unwrap();
+        let cutoff =
+            parse_stored_time(&format_time(Utc::now() - ChronoDuration::seconds(30))).unwrap();
+        force_job_updated_at(&backend, "job_terminal_equal", cutoff);
+
+        assert!(
+            backend
+                .terminal_jobs_older_than(cutoff, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            backend
+                .terminal_jobs_older_than(cutoff + ChronoDuration::milliseconds(1), 10)
+                .unwrap()[0]
+                .id,
+            "job_terminal_equal"
+        );
 
         drop(backend);
         let _ = fs::remove_file(db_path);

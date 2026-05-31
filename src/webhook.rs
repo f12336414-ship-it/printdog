@@ -49,8 +49,15 @@ pub async fn enqueue_terminal_delivery(db: Db, config: Arc<Config>, job: Job) ->
 
 pub fn spawn_outbox_worker(db: Db, config: Arc<Config>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let client = match webhook_client(&config) {
+            Ok(client) => client,
+            Err(err) => {
+                tracing::error!(error = %err, "webhook outbox worker failed to start");
+                return;
+            }
+        };
         loop {
-            if let Err(err) = deliver_due(db.clone(), config.clone()).await {
+            if let Err(err) = deliver_due(&client, db.clone(), config.clone()).await {
                 tracing::warn!(error = %err, "webhook outbox tick failed");
             }
             sleep(Duration::from_millis(
@@ -61,7 +68,15 @@ pub fn spawn_outbox_worker(db: Db, config: Arc<Config>) -> tokio::task::JoinHand
     })
 }
 
-async fn deliver_due(db: Db, config: Arc<Config>) -> Result<()> {
+fn webhook_client(config: &Config) -> Result<Client> {
+    Client::builder()
+        .timeout(Duration::from_secs(config.webhook.timeout_secs.max(1)))
+        .redirect(Policy::none())
+        .build()
+        .context("failed to build webhook client")
+}
+
+async fn deliver_due(client: &Client, db: Db, config: Arc<Config>) -> Result<()> {
     let batch_size = config.webhook.batch_size;
     let items = db
         .blocking(move |db| db.due_webhook_outbox(batch_size))
@@ -70,14 +85,8 @@ async fn deliver_due(db: Db, config: Arc<Config>) -> Result<()> {
         return Ok(());
     }
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(config.webhook.timeout_secs.max(1)))
-        .redirect(Policy::none())
-        .build()
-        .context("failed to build webhook client")?;
-
     for item in items {
-        if let Err(err) = deliver_item(&client, db.clone(), config.clone(), item).await {
+        if let Err(err) = deliver_item(client, db.clone(), config.clone(), item).await {
             tracing::warn!(error = %err, "webhook delivery item failed");
         }
     }
@@ -135,7 +144,7 @@ async fn deliver_item(
             }
         }
         Err(err) => {
-            let error = err.to_string().replace(&item.url, &redact_url(&item.url));
+            let error = redact_error_message(&err.to_string(), &item.url, err.url());
             let delivery = WebhookDeliveryRecord {
                 job_id: item.job_id.clone(),
                 event: item.event.clone(),
@@ -308,6 +317,23 @@ fn redact_url(value: &str) -> String {
     url.to_string()
 }
 
+fn redact_error_message(error: &str, request_url: &str, error_url: Option<&Url>) -> String {
+    let mut redacted = error.to_string();
+    let mut candidates = vec![(request_url.to_string(), redact_url(request_url))];
+    if let Ok(parsed) = Url::parse(request_url) {
+        candidates.push((parsed.to_string(), redact_url(parsed.as_str())));
+    }
+    if let Some(error_url) = error_url {
+        candidates.push((error_url.to_string(), redact_url(error_url.as_str())));
+    }
+    for (needle, replacement) in candidates {
+        if !needle.is_empty() {
+            redacted = redacted.replace(&needle, &replacement);
+        }
+    }
+    redacted
+}
+
 fn ipv4_is_forbidden(addr: Ipv4Addr) -> bool {
     addr.is_loopback()
         || addr.is_private()
@@ -381,5 +407,20 @@ mod tests {
         config.security.api_token = Some("api-token".to_string());
 
         assert!(signature_header(&config, "{}").is_none());
+    }
+
+    #[test]
+    fn redact_error_message_handles_normalized_reqwest_url() {
+        let error_url = Url::parse("https://example.com:8443/hook?token=secret").unwrap();
+        let message = "error sending request for url (https://example.com:8443/hook?token=secret)";
+
+        let redacted = redact_error_message(
+            message,
+            "https://example.com/hook?token=secret",
+            Some(&error_url),
+        );
+
+        assert!(!redacted.contains("token=secret"));
+        assert!(redacted.contains("https://example.com:8443/hook?"));
     }
 }

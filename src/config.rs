@@ -107,7 +107,7 @@ impl Config {
         {
             self.server.body_limit_bytes = value.max(1);
         }
-        if let Ok(value) = env::var("PRINTDOG_DATA_DIR") {
+        let data_dir_was_set = if let Ok(value) = env::var("PRINTDOG_DATA_DIR") {
             self.database.path = PathBuf::from(&value)
                 .join("printdog.redb")
                 .to_string_lossy()
@@ -116,10 +116,18 @@ impl Config {
                 .join("files")
                 .to_string_lossy()
                 .to_string();
-        }
+            true
+        } else {
+            false
+        };
         if let Ok(value) =
             env::var("PRINTDOG_DATABASE_URL").or_else(|_| env::var("PRINTDOG_DATABASE_PATH"))
         {
+            if data_dir_was_set {
+                tracing::warn!(
+                    "PRINTDOG_DATABASE_URL/PRINTDOG_DATABASE_PATH overrides the database path derived from PRINTDOG_DATA_DIR; storage remains under PRINTDOG_DATA_DIR"
+                );
+            }
             self.database.path = value.trim_start_matches("redb://").to_string();
         }
         if let Ok(value) = env::var("PRINTDOG_STORAGE_DIR") {

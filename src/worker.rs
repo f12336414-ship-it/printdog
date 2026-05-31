@@ -182,7 +182,14 @@ async fn process_job(db: Db, config: Arc<Config>, job: Job) -> Result<()> {
             let printed_job = printing.clone();
             let Some(completed) = db.blocking(move |db| db.complete_job(&printed_job)).await?
             else {
-                finish_if_canceled(&db, &claimed.id).await?;
+                if !finish_if_canceled(&db, &claimed.id).await? {
+                    tracing::warn!(
+                        job_id = %claimed.id,
+                        printer = %claimed.printer,
+                        attempt = printing.attempts,
+                        "print command succeeded but job state no longer accepted completion"
+                    );
+                }
                 return Ok(());
             };
             tracing::info!(
