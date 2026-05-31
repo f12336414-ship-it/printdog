@@ -555,7 +555,7 @@
                 <input id="webhookUrl" placeholder="https://client.example.com/printdog/callback">
               </label>
               <label>签名密钥 signing_secret
-                <span class="hint">留空＝不修改现有密钥。它的作用、生成方式与客户端验签步骤见「接入说明 → 签名密钥」。</span>
+                <span class="hint">留空＝不修改现有密钥。它的作用、生成方式与签名头说明见「接入说明 → 主动推送接口」。</span>
                 <input id="webhookSecret" type="password" placeholder="留空＝不修改现有密钥">
               </label>
               <div class="callout info">
@@ -636,7 +636,6 @@
             <a href="#sec-lookup">现场查询工具</a>
             <a href="#sec-status">状态判断</a>
             <a href="#sec-pull">主动查询接口</a>
-            <a href="#sec-signing">签名密钥</a>
             <a href="#sec-push">主动推送接口</a>
             <a href="#sec-register">注册回调地址</a>
             <a href="#sec-sample">客户端示例</a>
@@ -715,10 +714,24 @@
           <p class="lead">建议轮询间隔 1–2 秒，直到 <code>status</code> 为 <code>completed</code> / <code>failed</code> / <code>canceled</code>。需要完整状态变迁可调用 <code>GET /jobs/{id}/events</code>。</p>
         </article>
 
-        <article class="panel" id="sec-signing">
-          <div class="panel-head"><h3>签名密钥 signing_secret 是什么</h3></div>
-          <p class="lead"><code>signing_secret</code> 是 PrintDog 和客户系统共同保存的一段随机密钥，用来给 webhook 请求做 HMAC 签名。它的作用是让客户确认「这条回调确实是 PrintDog 发来的，并且请求体没有被篡改」。</p>
+        <article class="panel" id="sec-push">
+          <div class="panel-head"><h3>主动推送接口 · 入参详解</h3></div>
+          <p class="lead">客户端提供一个能接收 <code>POST</code> 的接口。任务进入 <code>completed</code> / <code>failed</code> / <code>canceled</code>（以及 <code>needs_attention</code>）时，PrintDog 主动向该接口发送一次请求。下面是 PrintDog 发出的请求的完整入参。</p>
 
+          <p><strong>1）请求行</strong></p>
+          <div class="codeblock"><pre><code>POST &lt;客户端 webhook_url&gt;  HTTP/1.1</code></pre></div>
+
+          <p><strong>2）请求头</strong></p>
+          <table class="field-table">
+            <thead><tr><th>Header</th><th>是否必有</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td><code>Content-Type</code></td><td><span class="req">总是</span></td><td>固定为 <code>application/json</code>；请求体为 UTF-8 JSON。</td></tr>
+              <tr><td><code>X-Printdog-Signature</code></td><td><span class="opt">可选</span></td><td>仅当配置了 <code>signing_secret</code> 时出现。格式 <code>t=&lt;unix秒&gt;,v1=&lt;hmac-sha256 小写hex&gt;</code>；签名对象是字符串 <code>"&lt;t&gt;.&lt;原始请求体&gt;"</code>（时间戳 + 英文句点 + 未经解析的 body 原文）。</td></tr>
+            </tbody>
+          </table>
+
+          <p><strong>签名密钥 signing_secret 是什么</strong></p>
+          <p class="lead"><code>signing_secret</code> 是 PrintDog 和客户系统共同保存的一段随机密钥，用来给 webhook 请求做 HMAC 签名。它的作用是让客户确认「这条回调确实是 PrintDog 发来的，并且请求体没有被篡改」。</p>
           <table class="field-table">
             <thead><tr><th>问题</th><th>说明</th></tr></thead>
             <tbody>
@@ -748,18 +761,6 @@ $bytes = New-Object byte[] 32
 [System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
 [Convert]::ToBase64String($bytes)</code></pre></div>
 
-          <p><strong>PrintDog 侧如何配置</strong></p>
-          <div class="codeblock"><pre><code>[webhook]
-url = "https://client.example.com/printdog/callback"
-signing_secret = "把上面生成的随机密钥放这里"
-timeout_secs = 10
-max_attempts = 3
-poll_interval_ms = 1000
-batch_size = 16</code></pre></div>
-
-          <p>也可以用环境变量配置：</p>
-          <div class="codeblock"><pre><code>PRINTDOG_WEBHOOK_SIGNING_SECRET=把上面生成的随机密钥放这里</code></pre></div>
-
           <p><strong>PrintDog 发出的签名头长这样</strong></p>
           <div class="codeblock"><pre><code>X-Printdog-Signature: t=1780249128,v1=74a1f827540216e0e2b3d07ba266332c4696052faedf4dc91e4f14d3e1580c9b</code></pre></div>
           <table class="field-table">
@@ -767,44 +768,6 @@ batch_size = 16</code></pre></div>
             <tbody>
               <tr><td><code>t</code></td><td>Unix 秒级时间戳。客户可用它判断请求是否过旧，防止旧请求被重放。</td></tr>
               <tr><td><code>v1</code></td><td>签名值。算法是 <code>HMAC-SHA256</code>，结果用小写十六进制表示。</td></tr>
-            </tbody>
-          </table>
-
-          <p><strong>客户系统验签步骤</strong></p>
-          <ol>
-            <li>读取原始请求体字节，注意是「原始 body」，不是 JSON 解析后再序列化的字符串。</li>
-            <li>读取 <code>X-Printdog-Signature</code>，拆出 <code>t</code> 和 <code>v1</code>。</li>
-            <li>拼接待签名字符串：<code>&lt;t&gt;.&lt;原始请求体&gt;</code>，中间是英文句点。</li>
-            <li>使用客户系统保存的 <code>signing_secret</code> 计算 <code>HMAC_SHA256</code>。</li>
-            <li>把计算出的十六进制结果与 <code>v1</code> 做常量时间比较。</li>
-            <li>可选：检查 <code>t</code> 和当前时间差，例如超过 5 分钟就拒绝，降低重放风险。</li>
-          </ol>
-
-          <div class="codeblock"><pre><code>signed_payload = timestamp + "." + raw_request_body
-expected = HMAC_SHA256(signing_secret, signed_payload)
-valid = constant_time_equal(expected_hex, v1_from_header)</code></pre></div>
-
-          <div class="callout warn">
-            <span class="ico">!</span>
-            <div>
-              <p><strong>常见验签失败原因：</strong>客户先把 JSON 解析成对象又重新序列化、body 编码不是原始 UTF-8、漏掉时间戳和英文句点、使用了错误的密钥、把 API Token 当作 <code>signing_secret</code>、或者比较时大小写/hex 编码处理不一致。</p>
-            </div>
-          </div>
-        </article>
-
-        <article class="panel" id="sec-push">
-          <div class="panel-head"><h3>主动推送接口 · 入参详解</h3></div>
-          <p class="lead">客户端提供一个能接收 <code>POST</code> 的接口。任务进入 <code>completed</code> / <code>failed</code> / <code>canceled</code>（以及 <code>needs_attention</code>）时，PrintDog 主动向该接口发送一次请求。下面是 PrintDog 发出的请求的完整入参。</p>
-
-          <p><strong>1）请求行</strong></p>
-          <div class="codeblock"><pre><code>POST &lt;客户端 webhook_url&gt;  HTTP/1.1</code></pre></div>
-
-          <p><strong>2）请求头</strong></p>
-          <table class="field-table">
-            <thead><tr><th>Header</th><th>是否必有</th><th>说明</th></tr></thead>
-            <tbody>
-              <tr><td><code>Content-Type</code></td><td><span class="req">总是</span></td><td>固定为 <code>application/json</code>；请求体为 UTF-8 JSON。</td></tr>
-              <tr><td><code>X-Printdog-Signature</code></td><td><span class="opt">可选</span></td><td>仅当配置了 <code>signing_secret</code> 时出现。格式 <code>t=&lt;unix秒&gt;,v1=&lt;hmac-sha256 小写hex&gt;</code>；签名对象是字符串 <code>"&lt;t&gt;.&lt;原始请求体&gt;"</code>（时间戳 + 英文句点 + 未经解析的 body 原文）。</td></tr>
             </tbody>
           </table>
 
@@ -951,7 +914,7 @@ batch_size = 16</code></pre></div>
 
         <article class="panel" id="sec-sample">
           <div class="panel-head"><h3>客户端接口示例（多语言）</h3></div>
-          <p class="lead">这些示例演示<strong>厂商如何按本文档新建一个回调接口，并在收到入参后把 JSON 解析成数据结构、按 <code>event</code> 分支处理业务</strong>。重点在解析与取字段：<code>completed</code> 取 <code>output_path</code> / <code>output_sha256</code>，<code>failed</code> 取 <code>last_error</code>。验签只用一行 <code>verify(...)</code> 表示，其完整实现见上方「<a href="#sec-signing">签名密钥</a>」段；最后按 <code>job.id + event</code> 幂等落库并返回 <code>2xx</code>。</p>
+          <p class="lead">这些示例演示<strong>厂商如何按本文档新建一个回调接口，并在收到入参后把 JSON 解析成数据结构、按 <code>event</code> 分支处理业务</strong>。重点在解析与取字段：<code>completed</code> 取 <code>output_path</code> / <code>output_sha256</code>，<code>failed</code> 取 <code>last_error</code>。验签只用一行 <code>verify(...)</code> 表示，其完整说明见「<a href="#sec-push">主动推送接口</a>」的请求头与校验签名部分；最后按 <code>job.id + event</code> 幂等落库并返回 <code>2xx</code>。</p>
           <div class="code-tabs" id="sampleTabs">
             <div class="code-tab-bar">
               <button class="code-tab active" type="button" data-lang="csharp">C#</button>
@@ -987,7 +950,7 @@ app.MapPost("/printdog/callback", async (HttpRequest req) =&gt;
     using var reader = new StreamReader(req.Body);
     string rawBody = await reader.ReadToEndAsync();
 
-    // 2) 验签（实现见「签名密钥」段；没配 signing_secret 时无此头，可跳过）
+    // 2) 验签（实现见「主动推送接口」校验签名说明；没配 signing_secret 时无此头，可跳过）
     string? sig = req.Headers["X-Printdog-Signature"];
     if (!string.IsNullOrEmpty(sig) &amp;&amp; !Verify(sig, rawBody))
         return Results.Unauthorized();
@@ -1047,7 +1010,7 @@ public class PrintdogCallback {
             @RequestHeader(value = "X-Printdog-Signature", required = false) String sig,
             @RequestBody String rawBody) throws Exception {
 
-        // 2) 验签（verify 实现见「签名密钥」段）
+        // 2) 验签（verify 实现见「主动推送接口」校验签名说明）
         if (sig != null &amp;&amp; !verify(sig, rawBody)) return ResponseEntity.status(401).build();
 
         // 3) 解析入参
@@ -1078,7 +1041,7 @@ app = Flask(__name__)
 def callback():
     raw = request.get_data()                       # 原始字节（验签要用）
 
-    # 2) 验签（verify 实现见「签名密钥」段）
+    # 2) 验签（verify 实现见「主动推送接口」校验签名说明）
     sig = request.headers.get("X-Printdog-Signature")
     if sig and not verify(sig, raw):
         abort(401)
@@ -1109,7 +1072,7 @@ def callback():
 app.post("/printdog/callback", express.raw({ type: "application/json" }), (req, res) =&gt; {
   const raw = req.body;                            // Buffer
 
-  // 2) 验签（verify 实现见「签名密钥」段）
+  // 2) 验签（verify 实现见「主动推送接口」校验签名说明）
   const sig = req.headers["x-printdog-signature"];
   if (sig &amp;&amp; !verify(sig, raw)) return res.sendStatus(401);
 
@@ -1160,7 +1123,7 @@ struct JobInfo {
 }
 
 async fn callback(headers: HeaderMap, body: Bytes) -&gt; StatusCode {
-    // 2) 验签（verify 实现见「签名密钥」段）
+    // 2) 验签（verify 实现见「主动推送接口」校验签名说明）
     if let Some(sig) = headers.get("X-Printdog-Signature").and_then(|v| v.to_str().ok()) {
         if !verify(sig, &amp;body) { return StatusCode::UNAUTHORIZED; }
     }
