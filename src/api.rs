@@ -18,12 +18,15 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
+use subtle::ConstantTimeEq;
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tower_http::trace::TraceLayer;
 
 const MAX_LIST_JOBS_LIMIT: usize = 500;
+const MAX_MULTIPART_FIELDS: usize = 32;
 const MAX_TEXT_FIELD_BYTES: usize = 16 * 1024;
+const INTERNAL_ERROR_MESSAGE: &str = "internal server error";
 
 #[derive(Clone)]
 pub struct AppState {
@@ -153,7 +156,10 @@ async fn create_job(
     let mut upload = state.jobs.new_upload(idempotency_from_headers(&headers));
 
     let parse_result = async {
+        let mut field_count = 0usize;
         while let Some(mut field) = multipart.next_field().await.map_err(ApiError::multipart)? {
+            field_count += 1;
+            ensure_multipart_field_allowed(field_count)?;
             let field_name = field.name().unwrap_or_default().to_string();
             match field_name.as_str() {
                 "file" => {
@@ -292,14 +298,14 @@ fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    let max_len = left.len().max(right.len());
-    let mut diff = left.len() ^ right.len();
-    for i in 0..max_len {
-        let a = left.get(i).copied().unwrap_or(0);
-        let b = right.get(i).copied().unwrap_or(0);
-        diff |= (a ^ b) as usize;
+    left.ct_eq(right).into()
+}
+
+fn ensure_multipart_field_allowed(field_count: usize) -> Result<(), ApiError> {
+    if field_count > MAX_MULTIPART_FIELDS {
+        return Err(ApiError::bad_request(anyhow!("too many multipart fields")));
     }
-    diff == 0
+    Ok(())
 }
 
 async fn read_text_field(
@@ -440,6 +446,14 @@ impl ApiError {
             message: error.body_text(),
         }
     }
+
+    fn client_message(&self) -> &str {
+        if self.status.is_server_error() {
+            INTERNAL_ERROR_MESSAGE
+        } else {
+            &self.message
+        }
+    }
 }
 
 impl From<anyhow::Error> for ApiError {
@@ -481,9 +495,13 @@ impl From<JobServiceError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response<Body> {
+        if self.status.is_server_error() {
+            tracing::error!(status = %self.status, error = %self.message, "internal API error");
+        }
+        let message = self.client_message().to_string();
         let body = Json(json!({
             "error": {
-                "message": self.message
+                "message": message
             }
         }));
         (self.status, body).into_response()
@@ -499,5 +517,30 @@ mod tests {
         assert!(constant_time_eq(b"secret", b"secret"));
         assert!(!constant_time_eq(b"secret", b"secRet"));
         assert!(!constant_time_eq(b"secret", b"secret-longer"));
+    }
+
+    #[test]
+    fn multipart_field_count_is_limited() {
+        assert!(ensure_multipart_field_allowed(MAX_MULTIPART_FIELDS).is_ok());
+
+        let err = ensure_multipart_field_allowed(MAX_MULTIPART_FIELDS + 1).unwrap_err();
+
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.message, "too many multipart fields");
+    }
+
+    #[test]
+    fn server_error_messages_are_not_exposed_to_clients() {
+        let err = ApiError::internal("failed to open D:\\secret\\input.pdf");
+
+        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(err.client_message(), INTERNAL_ERROR_MESSAGE);
+    }
+
+    #[test]
+    fn client_error_messages_are_preserved() {
+        let err = ApiError::bad_request("invalid printer");
+
+        assert_eq!(err.client_message(), "invalid printer");
     }
 }
