@@ -22,6 +22,9 @@ use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tower_http::trace::TraceLayer;
 
+const MAX_LIST_JOBS_LIMIT: usize = 500;
+const MAX_TEXT_FIELD_BYTES: usize = 16 * 1024;
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Db,
@@ -79,7 +82,7 @@ async fn list_jobs(
         .map(JobStatus::from_str)
         .transpose()
         .map_err(ApiError::bad_request)?;
-    let limit = query.limit.unwrap_or(50);
+    let limit = query.limit.unwrap_or(50).clamp(1, MAX_LIST_JOBS_LIMIT);
     let jobs = state
         .db
         .blocking(move |db| db.list_jobs(status, limit))
@@ -149,29 +152,32 @@ async fn create_job(
     require_auth(&state, &headers)?;
     let mut upload = state.jobs.new_upload(idempotency_from_headers(&headers));
 
-    while let Some(mut field) = multipart.next_field().await.map_err(ApiError::multipart)? {
-        let field_name = field.name().unwrap_or_default().to_string();
-        match field_name.as_str() {
-            "file" => {
-                upload.original_filename = field.file_name().map(ToOwned::to_owned);
-                upload.content_type = field.content_type().map(ToOwned::to_owned);
-                write_upload_file(&mut field, &mut upload).await?;
-            }
-            "printer" => {
-                upload.printer = optional_text(field.text().await.map_err(ApiError::multipart)?)
-            }
-            "name" => upload.name = optional_text(field.text().await.map_err(ApiError::multipart)?),
-            "webhook_url" => {
-                upload.webhook_url = optional_text(field.text().await.map_err(ApiError::multipart)?)
-            }
-            "idempotency_key" | "idempotency-key" => {
-                upload.idempotency_key =
-                    optional_text(field.text().await.map_err(ApiError::multipart)?)
-            }
-            _ => {
-                let _ = field.bytes().await;
+    let parse_result = async {
+        while let Some(mut field) = multipart.next_field().await.map_err(ApiError::multipart)? {
+            let field_name = field.name().unwrap_or_default().to_string();
+            match field_name.as_str() {
+                "file" => {
+                    upload.original_filename = field.file_name().map(ToOwned::to_owned);
+                    upload.content_type = field.content_type().map(ToOwned::to_owned);
+                    write_upload_file(&mut field, &mut upload).await?;
+                }
+                "printer" => upload.printer = optional_text(read_text_field(field).await?),
+                "name" => upload.name = optional_text(read_text_field(field).await?),
+                "webhook_url" => upload.webhook_url = optional_text(read_text_field(field).await?),
+                "idempotency_key" | "idempotency-key" => {
+                    upload.idempotency_key = optional_text(read_text_field(field).await?)
+                }
+                _ => {
+                    drain_field(field).await?;
+                }
             }
         }
+        Ok::<(), ApiError>(())
+    }
+    .await;
+    if let Err(err) = parse_result {
+        crate::storage::remove_file_if_exists(&upload.tmp_path).await;
+        return Err(err);
     }
 
     let outcome = match state.jobs.create_job(upload).await {
@@ -276,11 +282,44 @@ fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
         .and_then(|value| value.to_str().ok())
         .map(str::trim);
 
-    if bearer == Some(expected) || api_key == Some(expected) {
+    if bearer.is_some_and(|value| constant_time_eq(value.as_bytes(), expected.as_bytes()))
+        || api_key.is_some_and(|value| constant_time_eq(value.as_bytes(), expected.as_bytes()))
+    {
         Ok(())
     } else {
         Err(ApiError::unauthorized("missing or invalid API token"))
     }
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let max_len = left.len().max(right.len());
+    let mut diff = left.len() ^ right.len();
+    for i in 0..max_len {
+        let a = left.get(i).copied().unwrap_or(0);
+        let b = right.get(i).copied().unwrap_or(0);
+        diff |= (a ^ b) as usize;
+    }
+    diff == 0
+}
+
+async fn read_text_field(
+    mut field: axum::extract::multipart::Field<'_>,
+) -> Result<String, ApiError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = field.chunk().await.map_err(ApiError::multipart)? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_TEXT_FIELD_BYTES {
+            return Err(ApiError::bad_request(anyhow!(
+                "multipart text field is too large"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).map_err(ApiError::bad_request)
+}
+
+async fn drain_field(mut field: axum::extract::multipart::Field<'_>) -> Result<(), ApiError> {
+    while field.chunk().await.map_err(ApiError::multipart)?.is_some() {}
+    Ok(())
 }
 
 async fn write_upload_file(
@@ -448,5 +487,17 @@ impl IntoResponse for ApiError {
             }
         }));
         (self.status, body).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_time_eq_matches_exact_bytes_only() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secRet"));
+        assert!(!constant_time_eq(b"secret", b"secret-longer"));
     }
 }

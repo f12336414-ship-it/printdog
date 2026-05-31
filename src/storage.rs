@@ -22,11 +22,11 @@ pub async fn ensure_layout(storage_root: &Path) -> Result<()> {
 }
 
 pub fn tmp_upload_path(storage_root: &Path, job_id: &str) -> PathBuf {
-    tmp_dir(storage_root).join(format!("{job_id}.upload"))
+    tmp_dir(storage_root).join(format!("{}.upload", safe_job_id_component(job_id)))
 }
 
 pub fn job_dir(storage_root: &Path, job_id: &str) -> PathBuf {
-    jobs_dir(storage_root).join(job_id)
+    jobs_dir(storage_root).join(safe_job_id_component(job_id))
 }
 
 pub async fn persist_upload<T: Serialize>(
@@ -88,6 +88,24 @@ fn safe_input_filename(name: &str) -> String {
 
     if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
         "input.bin".to_string()
+    } else {
+        sanitized
+    }
+}
+
+fn safe_job_id_component(job_id: &str) -> String {
+    let sanitized: String = job_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        "job_invalid".to_string()
     } else {
         sanitized
     }
@@ -258,5 +276,25 @@ mod tests {
         assert!(!tmp_path.exists());
 
         let _ = fs::remove_dir_all(root).await;
+    }
+
+    #[test]
+    fn job_paths_sanitize_job_id_component() {
+        let root = PathBuf::from("data");
+
+        assert_eq!(
+            job_dir(&root, "../outside")
+                .strip_prefix(root.join("jobs"))
+                .unwrap(),
+            Path::new("___outside")
+        );
+        assert_eq!(
+            tmp_upload_path(&PathBuf::from("data"), "job/../../x")
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "job_______x.upload"
+        );
     }
 }

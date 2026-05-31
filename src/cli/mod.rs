@@ -283,7 +283,6 @@ fn run_service_command(args: ServiceArgs, config_path: Option<&std::path::Path>)
 /// Search order for the script:
 ///   1. `<exe_dir>/scripts/<name>` (dist layout — script bundled next to printdog.exe)
 ///   2. `<exe_dir>/../scripts/<name>` (cargo target/release relative to repo)
-///   3. `<cwd>/scripts/<name>` (running from repo root)
 ///
 /// If `pwsh` is not on PATH, falls back to `powershell` (Windows PowerShell 5.x).
 async fn run_driver_script(name: &str, extra: &[String]) -> Result<i32> {
@@ -296,15 +295,11 @@ async fn run_driver_script(name: &str, extra: &[String]) -> Result<i32> {
     let exe = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()));
-    let cwd = std::env::current_dir().ok();
 
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(dir) = exe.as_ref() {
         candidates.push(dir.join("scripts").join(name));
         candidates.push(dir.join("..").join("scripts").join(name));
-    }
-    if let Some(dir) = cwd.as_ref() {
-        candidates.push(dir.join("scripts").join(name));
     }
 
     let script_path = candidates

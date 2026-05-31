@@ -316,8 +316,22 @@ impl Config {
             self.pipe.target_printer = target;
         }
         if self.client.api_url.is_empty() {
-            self.client.api_url = format!("http://{}:{}", self.server.host, self.server.port);
+            self.client.api_url = format!(
+                "http://{}:{}",
+                client_api_host(&self.server.host),
+                self.server.port
+            );
         }
+    }
+}
+
+fn client_api_host(server_host: &str) -> String {
+    let trimmed = server_host.trim();
+    match trimmed {
+        "0.0.0.0" => "127.0.0.1".to_string(),
+        "::" => "[::1]".to_string(),
+        value if value.contains(':') && !value.starts_with('[') => format!("[{value}]"),
+        value => value.to_string(),
     }
 }
 
@@ -935,5 +949,17 @@ target_printer = "default"
         config.normalize_runtime();
 
         assert_eq!(config.pipe.target_printer, "default");
+    }
+
+    #[test]
+    fn client_api_url_uses_loopback_for_unspecified_bind_host() {
+        let mut config = Config::default();
+        config.server.host = "0.0.0.0".to_string();
+        config.client.api_url.clear();
+        let port = config.server.port;
+
+        config.normalize_runtime();
+
+        assert_eq!(config.client.api_url, format!("http://127.0.0.1:{port}"));
     }
 }

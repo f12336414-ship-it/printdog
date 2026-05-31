@@ -107,10 +107,15 @@ async fn run_configured_command(
 }
 
 async fn run_with_timeout(command: &mut Command, timeout_secs: u64) -> Result<String> {
-    let output = timeout(Duration::from_secs(timeout_secs.max(1)), command.output())
-        .await
-        .context("print command timed out")?
-        .context("failed to start print command")?;
+    command.kill_on_drop(true);
+    let child = command.spawn().context("failed to start print command")?;
+    let output = timeout(
+        Duration::from_secs(timeout_secs.max(1)),
+        child.wait_with_output(),
+    )
+    .await
+    .context("print command timed out")?
+    .context("failed to wait for print command")?;
     output_to_result(output)
 }
 

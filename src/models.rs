@@ -198,6 +198,7 @@ pub struct WebhookOutboxItem {
     pub job_id: String,
     pub event: String,
     pub url: String,
+    pub allow_internal_hosts: bool,
     pub payload_json: String,
     pub attempts: i64,
     pub max_attempts: i64,

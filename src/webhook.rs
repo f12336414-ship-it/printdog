@@ -3,10 +3,12 @@ use crate::db::Db;
 use crate::models::{Job, WebhookDeliveryRecord, WebhookOutboxItem};
 use anyhow::{Context, Result, anyhow};
 use chrono::{Duration as ChronoDuration, Utc};
+use futures_util::FutureExt;
 use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
 use reqwest::Client;
 use reqwest::Url;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::CONTENT_TYPE;
 use reqwest::redirect::Policy;
 use serde::Serialize;
@@ -14,6 +16,7 @@ use sha2::Sha256;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
@@ -25,10 +28,10 @@ pub async fn enqueue_terminal_delivery(db: Db, config: Arc<Config>, job: Job) ->
         return Ok(());
     }
 
-    let url = if let Some(url) = job.webhook_url.clone() {
-        validate_webhook_url(&url)?
+    let (url, allow_internal_hosts) = if let Some(url) = job.webhook_url.clone() {
+        (validate_webhook_url(&url)?, false)
     } else if let Some(url) = config.webhook.url.clone() {
-        validate_configured_webhook_url(&url)?
+        (validate_configured_webhook_url(&url)?, true)
     } else {
         return Ok(());
     };
@@ -42,23 +45,35 @@ pub async fn enqueue_terminal_delivery(db: Db, config: Arc<Config>, job: Job) ->
     let max_attempts = config.webhook.max_attempts.max(1);
 
     db.blocking(move |db| {
-        db.enqueue_webhook_outbox(&job_id, &event, &url, &payload_json, max_attempts)
+        db.enqueue_webhook_outbox(
+            &job_id,
+            &event,
+            &url,
+            allow_internal_hosts,
+            &payload_json,
+            max_attempts,
+        )
     })
     .await
 }
 
 pub fn spawn_outbox_worker(db: Db, config: Arc<Config>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let client = match webhook_client(&config) {
-            Ok(client) => client,
+        let clients = match WebhookClients::new(&config) {
+            Ok(clients) => clients,
             Err(err) => {
                 tracing::error!(error = %err, "webhook outbox worker failed to start");
                 return;
             }
         };
         loop {
-            if let Err(err) = deliver_due(&client, db.clone(), config.clone()).await {
-                tracing::warn!(error = %err, "webhook outbox tick failed");
+            let result = AssertUnwindSafe(deliver_due(&clients, db.clone(), config.clone()))
+                .catch_unwind()
+                .await;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => tracing::warn!(error = %err, "webhook outbox tick failed"),
+                Err(_) => tracing::error!("webhook outbox tick panicked; restarting loop"),
             }
             sleep(Duration::from_millis(
                 config.webhook.poll_interval_ms.max(250),
@@ -68,15 +83,39 @@ pub fn spawn_outbox_worker(db: Db, config: Arc<Config>) -> tokio::task::JoinHand
     })
 }
 
-fn webhook_client(config: &Config) -> Result<Client> {
-    Client::builder()
-        .timeout(Duration::from_secs(config.webhook.timeout_secs.max(1)))
-        .redirect(Policy::none())
-        .build()
-        .context("failed to build webhook client")
+struct WebhookClients {
+    strict: Client,
+    allow_internal: Client,
 }
 
-async fn deliver_due(client: &Client, db: Db, config: Arc<Config>) -> Result<()> {
+impl WebhookClients {
+    fn new(config: &Config) -> Result<Self> {
+        Ok(Self {
+            strict: webhook_client(config, HostPolicy::RejectInternal)?,
+            allow_internal: webhook_client(config, HostPolicy::AllowInternal)?,
+        })
+    }
+
+    fn for_item(&self, item: &WebhookOutboxItem) -> &Client {
+        if item.allow_internal_hosts {
+            &self.allow_internal
+        } else {
+            &self.strict
+        }
+    }
+}
+
+fn webhook_client(config: &Config, host_policy: HostPolicy) -> Result<Client> {
+    let mut builder = Client::builder()
+        .timeout(Duration::from_secs(config.webhook.timeout_secs.max(1)))
+        .redirect(Policy::none());
+    if matches!(host_policy, HostPolicy::RejectInternal) {
+        builder = builder.dns_resolver(Arc::new(RejectInternalResolver));
+    }
+    builder.build().context("failed to build webhook client")
+}
+
+async fn deliver_due(clients: &WebhookClients, db: Db, config: Arc<Config>) -> Result<()> {
     let batch_size = config.webhook.batch_size;
     let items = db
         .blocking(move |db| db.due_webhook_outbox(batch_size))
@@ -86,6 +125,7 @@ async fn deliver_due(client: &Client, db: Db, config: Arc<Config>) -> Result<()>
     }
 
     for item in items {
+        let client = clients.for_item(&item);
         if let Err(err) = deliver_item(client, db.clone(), config.clone(), item).await {
             tracing::warn!(error = %err, "webhook delivery item failed");
         }
@@ -234,27 +274,20 @@ fn validate_webhook_url_with_host_policy(value: &str, host_policy: HostPolicy) -
     let Some(host) = url.host_str() else {
         return Err(anyhow!("webhook URL must include a host"));
     };
-    if matches!(host_policy, HostPolicy::RejectInternal)
-        && (host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost"))
-    {
-        return Err(anyhow!("webhook URL host must not be localhost"));
+    if matches!(host_policy, HostPolicy::RejectInternal) {
+        let lower_host = host.to_ascii_lowercase();
+        if lower_host == "localhost" || lower_host.ends_with(".localhost") {
+            return Err(anyhow!("webhook URL host must not be localhost"));
+        }
     }
     let host_for_ip = host.trim_start_matches('[').trim_end_matches(']');
     if matches!(host_policy, HostPolicy::RejectInternal)
         && let Ok(addr) = host_for_ip.parse::<IpAddr>()
     {
-        match addr {
-            IpAddr::V4(addr) if ipv4_is_forbidden(addr) => {
-                return Err(anyhow!(
-                    "webhook URL host must not be loopback, private, or link-local"
-                ));
-            }
-            IpAddr::V6(addr) if ipv6_is_forbidden(addr) => {
-                return Err(anyhow!(
-                    "webhook URL host must not be loopback, private, or link-local"
-                ));
-            }
-            _ => {}
+        if ip_addr_is_forbidden(addr) {
+            return Err(anyhow!(
+                "webhook URL host must not be loopback, private, link-local, or otherwise internal"
+            ));
         }
     }
     url.set_fragment(None);
@@ -334,10 +367,51 @@ fn redact_error_message(error: &str, request_url: &str, error_url: Option<&Url>)
     redacted
 }
 
+struct RejectInternalResolver;
+
+impl Resolve for RejectInternalResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?
+                .collect::<Vec<_>>();
+            if addrs.is_empty() {
+                return Err(dns_error(format!(
+                    "webhook host {host} resolved to no addresses"
+                )));
+            }
+            if let Some(addr) = addrs.iter().find(|addr| ip_addr_is_forbidden(addr.ip())) {
+                return Err(dns_error(format!(
+                    "webhook host {host} resolved to forbidden address {}",
+                    addr.ip()
+                )));
+            }
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
+fn dns_error(message: String) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        message,
+    ))
+}
+
+fn ip_addr_is_forbidden(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(addr) => ipv4_is_forbidden(addr),
+        IpAddr::V6(addr) => ipv6_is_forbidden(addr),
+    }
+}
+
 fn ipv4_is_forbidden(addr: Ipv4Addr) -> bool {
     addr.is_loopback()
         || addr.is_private()
         || addr.is_link_local()
+        || ipv4_is_shared(addr)
         || addr.is_broadcast()
         || addr.is_documentation()
         || addr.is_unspecified()
@@ -345,11 +419,36 @@ fn ipv4_is_forbidden(addr: Ipv4Addr) -> bool {
 }
 
 fn ipv6_is_forbidden(addr: Ipv6Addr) -> bool {
-    addr.is_loopback()
+    if addr.is_loopback()
         || addr.is_unspecified()
         || addr.is_unique_local()
         || addr.is_unicast_link_local()
         || addr.is_multicast()
+    {
+        return true;
+    }
+    if let Some(mapped) = addr.to_ipv4_mapped() {
+        return ipv4_is_forbidden(mapped);
+    }
+    if let Some(compatible) = ipv6_to_ipv4_compatible(addr) {
+        return ipv4_is_forbidden(compatible);
+    }
+    false
+}
+
+fn ipv4_is_shared(addr: Ipv4Addr) -> bool {
+    let [first, second, _, _] = addr.octets();
+    first == 100 && (second & 0b1100_0000) == 0b0100_0000
+}
+
+fn ipv6_to_ipv4_compatible(addr: Ipv6Addr) -> Option<Ipv4Addr> {
+    let segments = addr.segments();
+    if !segments[..6].iter().all(|segment| *segment == 0) {
+        return None;
+    }
+    let [a, b] = segments[6].to_be_bytes();
+    let [c, d] = segments[7].to_be_bytes();
+    Some(Ipv4Addr::new(a, b, c, d))
 }
 
 #[cfg(test)]
@@ -361,8 +460,12 @@ mod tests {
         for url in [
             "http://127.0.0.1/hook",
             "http://10.0.0.1/hook",
+            "http://100.64.0.1/hook",
             "http://169.254.169.254/latest/meta-data",
             "http://[::1]/hook",
+            "http://[::ffff:127.0.0.1]/hook",
+            "http://[::ffff:10.0.0.1]/hook",
+            "http://[::ffff:169.254.169.254]/hook",
             "http://user:pass@example.com/hook",
             "http://example.com/hook?token=secret",
         ] {
@@ -376,6 +479,17 @@ mod tests {
             validate_webhook_url("https://example.com/hook").unwrap(),
             "https://example.com/hook"
         );
+    }
+
+    #[test]
+    fn ip_forbidden_checks_cover_mapped_and_shared_ranges() {
+        assert!(ipv6_is_forbidden("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(ipv6_is_forbidden("::ffff:169.254.169.254".parse().unwrap()));
+        assert!(ipv6_is_forbidden("::ffff:10.0.0.1".parse().unwrap()));
+        assert!(ipv6_is_forbidden("::10.0.0.1".parse().unwrap()));
+        assert!(ipv4_is_forbidden("100.64.0.1".parse().unwrap()));
+        assert!(ipv4_is_forbidden("100.127.255.255".parse().unwrap()));
+        assert!(!ipv4_is_forbidden("100.128.0.1".parse().unwrap()));
     }
 
     #[test]

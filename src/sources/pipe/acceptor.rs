@@ -394,20 +394,30 @@ where
 
     let mut tmp_file = File::create(&upload.tmp_path).await?;
     let pdf_started = Instant::now();
-    let copied = with_idle_timeout(
+    let copied = match with_idle_timeout(
         idle_timeout,
         read_pdf_into(&mut reader, header.pdf_len, &mut tmp_file, &frame_limits),
     )
     .await
-    .inspect_err(|_| {
-        // Best effort: file is in tmp, will be cleaned up by maintenance.
-    })?;
-    tmp_file.flush().await?;
+    {
+        Ok(copied) => copied,
+        Err(err) => {
+            drop(tmp_file);
+            storage::remove_file_if_exists(&upload.tmp_path).await;
+            return Err(err);
+        }
+    };
+    if let Err(err) = tmp_file.flush().await {
+        drop(tmp_file);
+        storage::remove_file_if_exists(&upload.tmp_path).await;
+        return Err(AcceptorError::Io(err));
+    }
     let pdf_ms = perf::elapsed_ms(pdf_started);
 
     if let Err(err) = with_idle_timeout(idle_timeout, read_trailer(&mut reader)).await {
         // Trailer is the daemon's only defense against silent truncation.
         // Drop the partial tmp file so JobService never sees it.
+        drop(tmp_file);
         storage::remove_file_if_exists(&upload.tmp_path).await;
         return Err(err);
     }
@@ -744,6 +754,8 @@ fn sanitize_capture_pdf_stem(name: &str) -> Option<String> {
     let trimmed = out.trim().trim_end_matches(|c| c == '.' || c == ' ');
     if trimmed.is_empty() {
         None
+    } else if is_windows_reserved_device_name(trimmed) {
+        Some(format!("_{trimmed}"))
     } else {
         Some(trimmed.to_string())
     }
@@ -855,10 +867,34 @@ fn sanitize_pdf_filename(job_uuid: &str, job_name: &str) -> String {
         cleaned
     };
     if base.to_ascii_lowercase().ends_with(".pdf") {
-        base
+        avoid_windows_reserved_filename(base)
     } else {
-        format!("{base}.pdf")
+        avoid_windows_reserved_filename(format!("{base}.pdf"))
     }
+}
+
+fn avoid_windows_reserved_filename(name: String) -> String {
+    let stem = name.split('.').next().unwrap_or(&name);
+    if is_windows_reserved_device_name(stem) {
+        format!("_{name}")
+    } else {
+        name
+    }
+}
+
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    let stem = stem.trim().trim_end_matches(|ch| ch == '.' || ch == ' ');
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || windows_reserved_numbered_device(&upper, "COM")
+        || windows_reserved_numbered_device(&upper, "LPT")
+}
+
+fn windows_reserved_numbered_device(value: &str, prefix: &str) -> bool {
+    let Some(suffix) = value.strip_prefix(prefix) else {
+        return false;
+    };
+    suffix.len() == 1 && matches!(suffix.as_bytes()[0], b'1'..=b'9')
 }
 
 fn extract_abort_reason(ticket_json: &str) -> String {
@@ -915,6 +951,17 @@ mod tests {
     fn sanitize_filename_preserves_existing_extension() {
         let name = sanitize_pdf_filename("u", "doc.PDF");
         assert_eq!(name, "doc.PDF");
+    }
+
+    #[test]
+    fn sanitize_filename_prefixes_windows_reserved_devices() {
+        assert_eq!(sanitize_pdf_filename("u", "NUL"), "_NUL.pdf");
+        assert_eq!(sanitize_pdf_filename("u", "COM1.pdf"), "_COM1.pdf");
+        assert_eq!(sanitize_capture_pdf_stem("LPT9").as_deref(), Some("_LPT9"));
+        assert_eq!(
+            sanitize_capture_pdf_stem("NUL.txt").as_deref(),
+            Some("_NUL")
+        );
     }
 
     #[test]

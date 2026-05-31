@@ -83,6 +83,7 @@ trait DbBackend: Send + Sync {
         job_id: &str,
         event: &str,
         url: &str,
+        allow_internal_hosts: bool,
         payload_json: &str,
         max_attempts: i64,
     ) -> Result<()>;
@@ -235,11 +236,18 @@ impl Db {
         job_id: &str,
         event: &str,
         url: &str,
+        allow_internal_hosts: bool,
         payload_json: &str,
         max_attempts: i64,
     ) -> Result<()> {
-        self.backend
-            .enqueue_webhook_outbox(job_id, event, url, payload_json, max_attempts)
+        self.backend.enqueue_webhook_outbox(
+            job_id,
+            event,
+            url,
+            allow_internal_hosts,
+            payload_json,
+            max_attempts,
+        )
     }
 
     pub fn due_webhook_outbox(&self, limit: usize) -> Result<Vec<WebhookOutboxItem>> {
@@ -634,14 +642,25 @@ impl RedbBackend {
                 continue;
             }
 
-            Self::set_status_in_write_tx(
-                &tx,
-                id,
-                JobStatus::Queued,
-                "job recovered after service restart or timeout",
-                None,
-                Some("recovered stale in-flight job"),
-            )?;
+            if job.status == JobStatus::Printing {
+                Self::set_status_in_write_tx(
+                    &tx,
+                    id,
+                    JobStatus::NeedsAttention,
+                    "print command exceeded processing timeout; manual review required before retry",
+                    None,
+                    Some("print command may still be active"),
+                )?;
+            } else {
+                Self::set_status_in_write_tx(
+                    &tx,
+                    id,
+                    JobStatus::Queued,
+                    "job recovered after service restart or timeout",
+                    None,
+                    Some("recovered stale in-flight job"),
+                )?;
+            }
             recovered += 1;
         }
         tx.commit()?;
@@ -906,7 +925,12 @@ impl DbBackend for RedbBackend {
         }
         let mut jobs = Vec::new();
         for id in ids {
-            jobs.push(Self::get_job_in_tx(&tx, &id)?);
+            match Self::get_job_in_tx(&tx, &id) {
+                Ok(job) => jobs.push(job),
+                Err(err) => {
+                    tracing::warn!(job_id = %id, error = %err, "skipping unreadable job row in list_jobs")
+                }
+            }
         }
         Ok(jobs)
     }
@@ -1275,6 +1299,7 @@ impl DbBackend for RedbBackend {
         job_id: &str,
         event: &str,
         url: &str,
+        allow_internal_hosts: bool,
         payload_json: &str,
         max_attempts: i64,
     ) -> Result<()> {
@@ -1287,6 +1312,7 @@ impl DbBackend for RedbBackend {
             job_id: job_id.to_string(),
             event: event.to_string(),
             url: url.to_string(),
+            allow_internal_hosts,
             payload_json: payload_json.to_string(),
             status: "pending".to_string(),
             attempts: 0,
@@ -1412,6 +1438,8 @@ struct WebhookOutboxRecord {
     job_id: String,
     event: String,
     url: String,
+    #[serde(default)]
+    allow_internal_hosts: bool,
     payload_json: String,
     status: String,
     attempts: i64,
@@ -1430,6 +1458,7 @@ impl WebhookOutboxRecord {
             job_id: self.job_id,
             event: self.event,
             url: self.url,
+            allow_internal_hosts: self.allow_internal_hosts,
             payload_json: self.payload_json,
             attempts: self.attempts,
             max_attempts: self.max_attempts,
@@ -1917,7 +1946,7 @@ mod tests {
         );
         assert_eq!(
             backend.get_job("job_stale_success").unwrap().status,
-            JobStatus::Queued
+            JobStatus::NeedsAttention
         );
 
         let completed = backend.complete_job(&printing).unwrap().unwrap();
@@ -1976,7 +2005,14 @@ mod tests {
             .create_job(create_job_record("job_webhook"))
             .unwrap();
         backend
-            .enqueue_webhook_outbox("job_webhook", "completed", "http://127.0.0.1/hook", "{}", 3)
+            .enqueue_webhook_outbox(
+                "job_webhook",
+                "completed",
+                "http://127.0.0.1/hook",
+                false,
+                "{}",
+                3,
+            )
             .unwrap();
 
         backend.delete_job("job_webhook").unwrap();

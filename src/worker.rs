@@ -3,7 +3,7 @@ use crate::db::Db;
 use crate::models::{Job, JobStatus};
 use crate::runtime::LimitGuards;
 use crate::{perf, print, webhook};
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
@@ -168,8 +168,17 @@ async fn process_job(db: Db, config: Arc<Config>, job: Job) -> Result<()> {
         finish_if_canceled(&db, &claimed.id).await?;
         return Ok(());
     };
+    if finish_if_canceled(&db, &claimed.id).await? {
+        return Ok(());
+    }
     let print_started = std::time::Instant::now();
-    let result = print::dispatch(config.clone(), &printing).await;
+    let result = tokio::select! {
+        result = print::dispatch(config.clone(), &printing) => result,
+        canceled = wait_until_canceled(db.clone(), claimed.id.clone()) => {
+            canceled?;
+            Err(anyhow!("job canceled while print command was running"))
+        }
+    };
     let print_dispatch_ms = perf::elapsed_ms(print_started);
 
     if finish_if_canceled(&db, &claimed.id).await? {
@@ -245,4 +254,15 @@ async fn finish_if_canceled(db: &Db, job_id: &str) -> Result<bool> {
         return Ok(true);
     }
     Ok(false)
+}
+
+async fn wait_until_canceled(db: Db, job_id: String) -> Result<()> {
+    loop {
+        sleep(Duration::from_millis(250)).await;
+        let id = job_id.clone();
+        let job = db.blocking(move |db| db.get_job(&id)).await?;
+        if job.status == JobStatus::Canceled {
+            return Ok(());
+        }
+    }
 }

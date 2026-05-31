@@ -25,6 +25,7 @@ use db::Db;
 use futures_util::FutureExt;
 use services::JobService;
 use std::future::{Future, IntoFuture};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -201,6 +202,27 @@ pub(crate) fn validate_config(config: &Config) -> Result<()> {
             "security.require_auth=true requires security.api_token or PRINTDOG_API_TOKEN"
         ));
     }
+    if !config.security.require_auth && !is_loopback_bind_host(&config.server.host) {
+        return Err(anyhow!(
+            "server.host={} is not loopback; set security.require_auth=true with security.api_token before binding outside localhost",
+            config.server.host
+        ));
+    }
+    if config.worker.max_attempts < 1 {
+        return Err(anyhow!("worker.max_attempts must be at least 1"));
+    }
+    if config.worker.processing_timeout_secs < 1 {
+        return Err(anyhow!("worker.processing_timeout_secs must be at least 1"));
+    }
+    if config.print.timeout_secs < 1 {
+        return Err(anyhow!("print.timeout_secs must be at least 1"));
+    }
+    if config.webhook.max_attempts < 1 {
+        return Err(anyhow!("webhook.max_attempts must be at least 1"));
+    }
+    if config.webhook.timeout_secs < 1 {
+        return Err(anyhow!("webhook.timeout_secs must be at least 1"));
+    }
     if config.print.mode == "command" {
         let command = config
             .print
@@ -216,6 +238,16 @@ pub(crate) fn validate_config(config: &Config) -> Result<()> {
             .with_context(|| "invalid webhook.url in configuration")?;
     }
     Ok(())
+}
+
+fn is_loopback_bind_host(host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>()
+        .map(|addr| addr.is_loopback())
+        .unwrap_or(false)
 }
 
 fn init_logging() {
@@ -248,5 +280,31 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_config_rejects_non_loopback_without_auth() {
+        let mut config = Config::default();
+        config.server.host = "0.0.0.0".to_string();
+        config.security.require_auth = false;
+
+        let err = validate_config(&config).unwrap_err();
+
+        assert!(err.to_string().contains("not loopback"));
+    }
+
+    #[test]
+    fn validate_config_allows_non_loopback_with_auth_token() {
+        let mut config = Config::default();
+        config.server.host = "0.0.0.0".to_string();
+        config.security.require_auth = true;
+        config.security.api_token = Some("secret".to_string());
+
+        validate_config(&config).unwrap();
     }
 }
