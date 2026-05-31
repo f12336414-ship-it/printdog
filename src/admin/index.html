@@ -7,18 +7,23 @@
   <style>
     :root {
       color-scheme: light;
-      --bg: #f5f7f8;
+      --bg: #f4f6f7;
       --panel: #ffffff;
       --line: #d7dde1;
-      --text: #1e2930;
-      --muted: #667781;
+      --text: #1d2930;
+      --muted: #647680;
       --accent: #176b5b;
+      --accent-soft: #e7f3ef;
       --accent-strong: #0f594b;
       --danger: #b42318;
-      --warn: #a15c05;
+      --danger-soft: #fde8e5;
+      --warn: #9a5b08;
+      --warn-soft: #fff4df;
       --code: #111827;
     }
+
     * { box-sizing: border-box; }
+
     body {
       margin: 0;
       background: var(--bg);
@@ -26,78 +31,35 @@
       font-family: "Segoe UI", "Microsoft YaHei", Arial, sans-serif;
       font-size: 14px;
     }
-    header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      padding: 14px 22px;
-      border-bottom: 1px solid var(--line);
-      background: #ffffff;
-      position: sticky;
-      top: 0;
-      z-index: 2;
-    }
-    h1 {
-      margin: 0;
-      font-size: 18px;
-      font-weight: 650;
-      letter-spacing: 0;
-    }
-    main {
-      display: grid;
-      grid-template-columns: minmax(340px, 420px) minmax(0, 1fr);
-      min-height: calc(100vh - 58px);
-    }
-    section {
-      padding: 18px 22px;
-      border-right: 1px solid var(--line);
-    }
-    section:last-child { border-right: 0; }
-    .stack { display: grid; gap: 14px; }
-    .panel {
-      background: var(--panel);
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      padding: 14px;
-    }
-    .panel h2 {
-      margin: 0 0 12px;
-      font-size: 15px;
-      font-weight: 650;
-    }
-    .grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 10px;
-    }
-    label {
-      display: grid;
-      gap: 5px;
-      color: var(--muted);
-      font-size: 12px;
-      min-width: 0;
-    }
-    input, select, textarea, button {
+
+    button,
+    input,
+    select,
+    textarea {
       font: inherit;
       letter-spacing: 0;
     }
-    input, select, textarea {
+
+    input,
+    select,
+    textarea {
       width: 100%;
+      min-width: 0;
       border: 1px solid var(--line);
       border-radius: 6px;
       padding: 8px 9px;
       background: #fff;
       color: var(--text);
-      min-width: 0;
     }
+
     textarea {
-      min-height: 460px;
+      min-height: 440px;
       resize: vertical;
       font-family: Consolas, "Cascadia Mono", monospace;
       font-size: 12px;
       line-height: 1.45;
     }
+
     button {
       border: 1px solid var(--accent);
       border-radius: 6px;
@@ -107,48 +69,260 @@
       cursor: pointer;
       white-space: nowrap;
     }
+
     button.secondary {
       background: #fff;
       color: var(--accent-strong);
     }
+
     button:disabled {
       opacity: .55;
       cursor: not-allowed;
     }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      gap: 18px;
+      align-items: center;
+      padding: 12px 22px;
+      border-bottom: 1px solid var(--line);
+      background: #fff;
+    }
+
+    .brand {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: 0;
+    }
+
+    .nav-tabs {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+      min-width: 0;
+    }
+
+    .nav-tab {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      padding: 8px 12px;
+    }
+
+    .nav-tab.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent-strong);
+      font-weight: 650;
+    }
+
     .actions {
       display: flex;
       gap: 8px;
-      flex-wrap: wrap;
       align-items: center;
+      flex-wrap: wrap;
     }
+
+    .token-input {
+      width: 220px;
+    }
+
+    main {
+      width: min(1180px, calc(100% - 44px));
+      margin: 0 auto;
+      padding: 20px 0 32px;
+    }
+
+    .page {
+      display: grid;
+      gap: 14px;
+    }
+
+    .hidden { display: none; }
+
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 16px;
+    }
+
+    .panel h2,
+    .panel h3 {
+      margin: 0 0 12px;
+      font-weight: 650;
+      letter-spacing: 0;
+    }
+
+    .panel h2 { font-size: 17px; }
+    .panel h3 { font-size: 15px; }
+
+    .stack {
+      display: grid;
+      gap: 14px;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .config-grid {
+      display: grid;
+      grid-template-columns: minmax(280px, 360px) minmax(0, 1fr);
+      gap: 14px;
+      align-items: start;
+    }
+
+    label {
+      display: grid;
+      gap: 5px;
+      min-width: 0;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
     .meta {
       color: var(--muted);
       font-size: 12px;
       word-break: break-all;
     }
+
     .status {
       min-height: 20px;
       color: var(--muted);
       font-size: 13px;
     }
+
     .status.ok { color: var(--accent-strong); }
     .status.warn { color: var(--warn); }
     .status.err { color: var(--danger); }
+
+    .status-list {
+      display: grid;
+      gap: 8px;
+    }
+
+    .status-row {
+      display: grid;
+      grid-template-columns: 92px minmax(0, 1fr);
+      gap: 10px;
+    }
+
     .logbar {
       display: grid;
-      grid-template-columns: 150px 100px minmax(120px, 1fr) auto;
+      grid-template-columns: 150px 110px minmax(160px, 1fr) auto;
       gap: 10px;
       align-items: end;
-      margin-bottom: 12px;
     }
+
+    .querybar {
+      display: grid;
+      grid-template-columns: minmax(220px, 1fr) auto;
+      gap: 10px;
+      align-items: end;
+    }
+
+    .result {
+      display: grid;
+      gap: 8px;
+      margin-top: 10px;
+      min-height: 44px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 10px;
+      background: #fbfcfd;
+    }
+
+    .result-row {
+      display: grid;
+      grid-template-columns: 120px minmax(0, 1fr);
+      gap: 10px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      width: fit-content;
+      border-radius: 999px;
+      padding: 2px 8px;
+      background: #eef3f4;
+      color: var(--text);
+      font-size: 12px;
+    }
+
+    .badge.ok {
+      background: var(--accent-soft);
+      color: var(--accent-strong);
+    }
+
+    .badge.warn {
+      background: var(--warn-soft);
+      color: var(--warn);
+    }
+
+    .badge.err {
+      background: var(--danger-soft);
+      color: var(--danger);
+    }
+
+    .doc {
+      display: grid;
+      gap: 14px;
+      max-width: 980px;
+    }
+
+    .doc p {
+      margin: 0 0 10px;
+      color: var(--muted);
+      line-height: 1.65;
+    }
+
+    .doc ul,
+    .doc ol {
+      margin: 8px 0 0;
+      padding-left: 20px;
+      line-height: 1.65;
+    }
+
+    .doc li { margin: 4px 0; }
+
+    .doc table {
+      width: 100%;
+      border-collapse: collapse;
+      overflow-wrap: anywhere;
+    }
+
+    .doc th,
+    .doc td {
+      border: 1px solid var(--line);
+      padding: 8px;
+      text-align: left;
+      vertical-align: top;
+    }
+
+    .doc th {
+      background: #eef3f4;
+      font-weight: 650;
+    }
+
+    code {
+      font-family: Consolas, "Cascadia Mono", monospace;
+      font-size: 12px;
+    }
+
     pre {
       margin: 0;
-      min-height: 520px;
-      max-height: calc(100vh - 195px);
       overflow: auto;
+      border-radius: 8px;
       background: var(--code);
       color: #e5eef5;
-      border-radius: 8px;
       padding: 12px;
       font-family: Consolas, "Cascadia Mono", monospace;
       font-size: 12px;
@@ -156,91 +330,332 @@
       white-space: pre-wrap;
       word-break: break-word;
     }
-    .hidden { display: none; }
+
+    #logs {
+      min-height: 560px;
+      max-height: calc(100vh - 235px);
+    }
+
     @media (max-width: 900px) {
-      header { align-items: flex-start; flex-direction: column; }
-      main { grid-template-columns: 1fr; }
-      section { border-right: 0; border-bottom: 1px solid var(--line); }
-      .logbar { grid-template-columns: 1fr 1fr; }
-      .logbar button { width: 100%; }
+      .topbar {
+        grid-template-columns: 1fr;
+        align-items: start;
+      }
+
+      .nav-tabs {
+        width: 100%;
+        overflow-x: auto;
+      }
+
+      .actions {
+        width: 100%;
+      }
+
+      .token-input {
+        width: min(100%, 260px);
+      }
+
+      main {
+        width: min(100% - 24px, 1180px);
+        padding-top: 14px;
+      }
+
+      .config-grid,
+      .grid,
+      .logbar,
+      .querybar,
+      .result-row,
+      .status-row {
+        grid-template-columns: 1fr;
+      }
+
+      .logbar button,
+      .querybar button {
+        width: 100%;
+      }
     }
   </style>
 </head>
 <body>
-  <header>
-    <h1>PrintDog Admin</h1>
+  <header class="topbar">
+    <h1 class="brand">PrintDog Admin</h1>
+    <nav class="nav-tabs" role="tablist" aria-label="管理页面">
+      <button id="configTab" class="nav-tab active" type="button" role="tab" aria-selected="true" data-view="configView">配置</button>
+      <button id="logsTab" class="nav-tab" type="button" role="tab" aria-selected="false" data-view="logsView">日志查询</button>
+      <button id="notifyTab" class="nav-tab" type="button" role="tab" aria-selected="false" data-view="notifyView">接入说明</button>
+    </nav>
     <div class="actions">
-      <input id="token" type="password" placeholder="API Token">
+      <input id="token" class="token-input" type="password" placeholder="API Token">
       <button id="reload" class="secondary" type="button">刷新</button>
     </div>
   </header>
+
   <main>
-    <section class="stack">
-      <div class="panel">
-        <h2>运行状态</h2>
-        <div id="status" class="status">加载中...</div>
-        <div id="configPath" class="meta"></div>
-      </div>
-
-      <div class="panel">
-        <h2>常用配置</h2>
+    <section id="configView" class="page" role="tabpanel" aria-labelledby="configTab">
+      <div class="config-grid">
         <div class="stack">
-          <label>PDF 输出目录
-            <input id="pdfDir" placeholder="D:/PrintDogOut">
-          </label>
-          <label>日志目录
-            <input id="logDir" placeholder="D:/PrintDogLogs">
-          </label>
-          <div class="grid">
-            <label>诊断保留天数
-              <input id="retentionDays" type="number" min="0" max="365" step="1">
-            </label>
-            <label>日志级别
-              <select id="logLevel">
-                <option value="">默认</option>
-                <option value="error">error</option>
-                <option value="warn">warn</option>
-                <option value="info">info</option>
-                <option value="debug">debug</option>
-                <option value="trace">trace</option>
-              </select>
-            </label>
-          </div>
-          <div class="actions">
-            <button id="saveCapture" type="button">保存常用配置</button>
-          </div>
-          <div id="saveHint" class="status"></div>
-        </div>
-      </div>
+          <article class="panel">
+            <h2>运行状态</h2>
+            <div class="status-list">
+              <div class="status-row">
+                <strong>服务</strong>
+                <span id="status" class="status">加载中...</span>
+              </div>
+              <div class="status-row">
+                <strong>配置文件</strong>
+                <span id="configPath" class="meta"></span>
+              </div>
+            </div>
+          </article>
 
-      <div class="panel">
-        <h2>高级 TOML</h2>
-        <textarea id="toml" spellcheck="false"></textarea>
-        <div class="actions" style="margin-top:10px">
-          <button id="saveToml" type="button">保存 TOML</button>
+          <article class="panel">
+            <h2>常用配置</h2>
+            <div class="stack">
+              <label>PDF 输出目录
+                <input id="pdfDir" placeholder="D:/PrintDogOut">
+              </label>
+              <label>日志目录
+                <input id="logDir" placeholder="D:/PrintDogLogs">
+              </label>
+              <div class="grid">
+                <label>诊断保留天数
+                  <input id="retentionDays" type="number" min="0" max="365" step="1">
+                </label>
+                <label>日志级别
+                  <select id="logLevel">
+                    <option value="">默认</option>
+                    <option value="error">error</option>
+                    <option value="warn">warn</option>
+                    <option value="info">info</option>
+                    <option value="debug">debug</option>
+                    <option value="trace">trace</option>
+                  </select>
+                </label>
+              </div>
+              <div class="actions">
+                <button id="saveCapture" type="button">保存常用配置</button>
+              </div>
+              <div id="saveHint" class="status"></div>
+            </div>
+          </article>
         </div>
+
+        <article class="panel">
+          <h2>高级 TOML</h2>
+          <textarea id="toml" spellcheck="false"></textarea>
+          <div class="actions" style="margin-top:10px">
+            <button id="saveToml" type="button">保存 TOML</button>
+          </div>
+        </article>
       </div>
     </section>
 
-    <section>
-      <div class="logbar">
-        <label>日志来源
-          <select id="logSource">
-            <option value="daemon">daemon</option>
-            <option value="filter">filter</option>
-            <option value="diagnostics">diagnostics</option>
-          </select>
-        </label>
-        <label>行数
-          <input id="logLines" type="number" min="1" max="2000" step="50" value="200">
-        </label>
-        <label>关键字
-          <input id="logQuery" placeholder="job id / error / perf">
-        </label>
-        <button id="loadLogs" type="button">查询日志</button>
+    <section id="logsView" class="page hidden" role="tabpanel" aria-labelledby="logsTab">
+      <article class="panel">
+        <h2>日志查询</h2>
+        <div class="logbar">
+          <label>日志来源
+            <select id="logSource">
+              <option value="daemon">daemon</option>
+              <option value="filter">filter</option>
+              <option value="diagnostics">diagnostics</option>
+            </select>
+          </label>
+          <label>行数
+            <input id="logLines" type="number" min="1" max="2000" step="50" value="200">
+          </label>
+          <label>关键字
+            <input id="logQuery" placeholder="job id / error / perf">
+          </label>
+          <button id="loadLogs" type="button">查询日志</button>
+        </div>
+        <div id="logMeta" class="meta" style="margin:10px 0 8px"></div>
+        <pre id="logs">等待查询...</pre>
+      </article>
+    </section>
+
+    <section id="notifyView" class="page hidden" role="tabpanel" aria-labelledby="notifyTab">
+      <div class="doc">
+        <article class="panel">
+          <h2>打印完成通知接入说明</h2>
+          <p>客户可以用两种方式确认文件是否打印完成：按任务 ID 主动查询，或者提供一个 HTTP API 让 PrintDog 在打印完成后主动回调。</p>
+          <table>
+            <thead>
+              <tr>
+                <th>方式</th>
+                <th>适用场景</th>
+                <th>客户需要做什么</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>主动查询</td>
+                <td>脚本、低频任务、客户不方便开放回调接口</td>
+                <td>保存创建任务时返回的 <code>job.id</code>，轮询 <code>GET /jobs/{id}</code>。</td>
+              </tr>
+              <tr>
+                <td>主动推送</td>
+                <td>批量任务、需要接近实时同步结果</td>
+                <td>提供可访问的 HTTP API，并在创建任务时传入 <code>webhook_url</code>。</td>
+              </tr>
+            </tbody>
+          </table>
+        </article>
+
+        <article class="panel">
+          <h3>现场查询工具</h3>
+          <p>输入任务 ID 后会调用 <code>GET /jobs/{id}</code>。如果上方配置了 API Token，这里会自动带上同一个 Token。</p>
+          <div class="querybar">
+            <label>Job/File ID
+              <input id="jobLookupId" placeholder="例如 job_01H...">
+            </label>
+            <button id="checkJob" type="button">查询状态</button>
+          </div>
+          <div id="jobLookupResult" class="result">
+            <span class="meta">等待输入任务 ID。</span>
+          </div>
+        </article>
+
+        <article class="panel">
+          <h3>状态如何判断</h3>
+          <table>
+            <thead>
+              <tr>
+                <th>状态</th>
+                <th>是否完成</th>
+                <th>说明</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>completed</code></td>
+                <td>是，成功</td>
+                <td>文件已经打印成功，或者 capture 模式已经生成 PDF。</td>
+              </tr>
+              <tr>
+                <td><code>failed</code></td>
+                <td>是，失败</td>
+                <td>所有打印尝试都失败。查看 <code>last_error</code> 和日志定位原因。</td>
+              </tr>
+              <tr>
+                <td><code>canceled</code></td>
+                <td>是，取消</td>
+                <td>任务被取消，不会继续打印。</td>
+              </tr>
+              <tr>
+                <td><code>queued</code> / <code>processing</code> / <code>dispatching</code> / <code>printing</code></td>
+                <td>否</td>
+                <td>任务仍在排队或打印中，客户可以继续轮询。</td>
+              </tr>
+              <tr>
+                <td><code>needs_attention</code></td>
+                <td>否</td>
+                <td>需要人工关注，后续仍可能变成 <code>completed</code> 或 <code>failed</code>。</td>
+              </tr>
+            </tbody>
+          </table>
+        </article>
+
+        <article class="panel">
+          <h3>主动查询接口</h3>
+          <p>接口地址：</p>
+          <pre><code>GET /jobs/{id}</code></pre>
+          <p>请求示例：</p>
+          <pre><code>curl -H "Authorization: Bearer &lt;token&gt;" \
+  http://127.0.0.1:8642/jobs/job_01H...</code></pre>
+          <p>响应示例：</p>
+          <pre><code>{
+  "job": {
+    "id": "job_01H...",
+    "status": "completed",
+    "printer": "PrintDog",
+    "completed_at": "2026-05-31T08:00:03.120Z",
+    "last_error": null
+  }
+}</code></pre>
+        </article>
+
+        <article class="panel">
+          <h3>主动推送接口</h3>
+          <p>客户需要提供一个可以接收 POST 请求的接口。PrintDog 会在任务进入 <code>completed</code>、<code>failed</code> 或 <code>canceled</code> 后发送通知。</p>
+          <pre><code>POST &lt;客户提供的 webhook_url&gt;
+Content-Type: application/json
+X-Printdog-Signature: t=1717142400,v1=&lt;hmac-sha256&gt;  # 配置 signing_secret 后才会有</code></pre>
+          <p>通知内容：</p>
+          <pre><code>{
+  "event": "completed",
+  "job": {
+    "id": "job_01H...",
+    "status": "completed",
+    "printer": "PrintDog",
+    "completed_at": "2026-05-31T08:00:03.120Z",
+    "last_error": null
+  }
+}</code></pre>
+          <ul>
+            <li>客户接口返回任意 <code>2xx</code> 状态码即表示接收成功。</li>
+            <li>网络错误、超时或非 <code>2xx</code> 会触发重试。</li>
+            <li>通知是至少一次投递，客户需要按 <code>job.id + event</code> 做幂等处理。</li>
+          </ul>
+        </article>
+
+        <article class="panel">
+          <h3>如何注册回调地址</h3>
+          <p>HTTP 上传文件时，把 <code>webhook_url</code> 作为 multipart 字段传入：</p>
+          <pre><code>curl -X POST http://127.0.0.1:8642/jobs \
+  -H "Authorization: Bearer &lt;token&gt;" \
+  -F "printer=PrintDog" \
+  -F "webhook_url=https://client.example.com/printdog/callback" \
+  -F "file=@invoice.pdf"</code></pre>
+          <p>从本地路径创建任务时，把 <code>webhook_url</code> 放在 JSON 中：</p>
+          <pre><code>curl -X POST http://127.0.0.1:8642/jobs/from-path \
+  -H "Authorization: Bearer &lt;token&gt;" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "path": "D:/inbox/invoice.pdf",
+    "printer": "PrintDog",
+    "webhook_url": "https://client.example.com/printdog/callback"
+  }'</code></pre>
+          <p>也可以在配置中设置全局回调地址，适合所有任务统一通知：</p>
+          <pre><code>[webhook]
+url = "https://client.example.com/printdog/callback"
+signing_secret = "replace-with-a-long-random-secret"
+timeout_secs = 10
+max_attempts = 3
+poll_interval_ms = 1000
+batch_size = 16</code></pre>
+        </article>
+
+        <article class="panel">
+          <h3>客户 API 示例</h3>
+          <p>Node.js / Express 示例：</p>
+          <pre><code>app.post("/printdog/callback", express.json(), async (req, res) =&gt; {
+  const { event, job } = req.body;
+
+  // 按 job.id + event 做幂等处理，避免重复通知造成重复业务动作。
+  await savePrintResult({
+    jobId: job.id,
+    event,
+    status: job.status,
+    completedAt: job.completed_at,
+    error: job.last_error
+  });
+
+  res.sendStatus(204);
+});</code></pre>
+        </article>
+
+        <article class="panel">
+          <h3>排查建议</h3>
+          <ul>
+            <li>查不到任务：确认使用的是创建任务返回的 <code>job.id</code>，不是文件名。</li>
+            <li>一直未完成：用日志查询搜索 job id，查看是否卡在队列、打印命令或驱动层。</li>
+            <li>没有收到 webhook：确认客户地址可从 PrintDog 服务所在机器访问，且返回 <code>2xx</code>。</li>
+            <li>收到重复通知：这是正常重试语义，客户侧必须做幂等。</li>
+            <li>启用鉴权后：查询接口需要 <code>Authorization: Bearer &lt;token&gt;</code> 或 <code>x-api-key: &lt;token&gt;</code>。</li>
+          </ul>
+        </article>
       </div>
-      <div id="logMeta" class="meta" style="margin-bottom:8px"></div>
-      <pre id="logs">等待查询...</pre>
     </section>
   </main>
 
@@ -274,7 +689,7 @@
     function fillConfig(doc) {
       state.config = doc;
       $("toml").value = doc.toml || "";
-      $("configPath").textContent = doc.path ? `配置文件: ${doc.path}` : "";
+      $("configPath").textContent = doc.path || "-";
       const capture = doc.parsed?.capture || {};
       $("pdfDir").value = capture.pdf_dir || "";
       $("logDir").value = capture.log_dir || "";
@@ -290,7 +705,11 @@
         const doc = await api("/admin/api/config");
         fillConfig(doc);
         if (!options.preserveSaveHint) {
-          setStatus("saveHint", doc.exists ? "配置已加载" : "配置文件不存在，当前显示默认模板", doc.exists ? "ok" : "warn");
+          setStatus(
+            "saveHint",
+            doc.exists ? "配置已加载" : "配置文件不存在，当前显示默认模板",
+            doc.exists ? "ok" : "warn"
+          );
         }
       } catch (err) {
         setStatus("status", err.message, "err");
@@ -351,6 +770,70 @@
       }
     }
 
+    function switchView(viewId) {
+      for (const page of document.querySelectorAll(".page")) {
+        page.classList.toggle("hidden", page.id !== viewId);
+      }
+      for (const tab of document.querySelectorAll(".nav-tab")) {
+        const active = tab.dataset.view === viewId;
+        tab.classList.toggle("active", active);
+        tab.setAttribute("aria-selected", active ? "true" : "false");
+      }
+    }
+
+    function statusKind(status) {
+      if (status === "completed") return "ok";
+      if (status === "failed" || status === "canceled") return "err";
+      if (status === "needs_attention") return "warn";
+      return "";
+    }
+
+    function statusText(job) {
+      if (job.status === "completed") return "已完成，打印成功";
+      if (job.status === "failed") return "已完成，打印失败";
+      if (job.status === "canceled") return "已完成，已取消";
+      if (job.status === "needs_attention") return "需要人工关注";
+      return "未完成，继续等待";
+    }
+
+    function escapeHtml(value) {
+      return String(value ?? "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#39;");
+    }
+
+    function renderJobLookup(job) {
+      const rows = [
+        ["任务 ID", escapeHtml(job.id)],
+        ["当前状态", `<span class="badge ${statusKind(job.status)}">${escapeHtml(job.status)}</span> ${escapeHtml(statusText(job))}`],
+        ["打印机", escapeHtml(job.printer || "-")],
+        ["创建时间", escapeHtml(job.created_at || "-")],
+        ["完成时间", escapeHtml(job.completed_at || "-")],
+        ["失败原因", escapeHtml(job.last_error || "-")]
+      ];
+      $("jobLookupResult").innerHTML = rows
+        .map(([label, value]) => `<div class="result-row"><strong>${label}</strong><span>${value}</span></div>`)
+        .join("");
+    }
+
+    async function checkJobStatus() {
+      const id = $("jobLookupId").value.trim();
+      if (!id) {
+        $("jobLookupResult").innerHTML = '<span class="status err">请输入任务 ID。</span>';
+        return;
+      }
+      $("jobLookupResult").innerHTML = '<span class="meta">查询中...</span>';
+      try {
+        const result = await api(`/jobs/${encodeURIComponent(id)}`);
+        renderJobLookup(result.job);
+      } catch (err) {
+        $("jobLookupResult").innerHTML = `<span class="status err">${escapeHtml(err.message)}</span>`;
+      }
+    }
+
     $("reload").addEventListener("click", refreshAll);
     $("saveCapture").addEventListener("click", saveCapture);
     $("saveToml").addEventListener("click", saveToml);
@@ -358,6 +841,13 @@
     $("logQuery").addEventListener("keydown", (event) => {
       if (event.key === "Enter") loadLogs();
     });
+    $("checkJob").addEventListener("click", checkJobStatus);
+    $("jobLookupId").addEventListener("keydown", (event) => {
+      if (event.key === "Enter") checkJobStatus();
+    });
+    for (const tab of document.querySelectorAll(".nav-tab")) {
+      tab.addEventListener("click", () => switchView(tab.dataset.view));
+    }
 
     refreshAll();
   </script>
