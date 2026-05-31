@@ -33,17 +33,6 @@ dry_run_delay_ms = 0
 # program = "lp"
 # args = ["-d", "{printer}", "{file}", "--job-id", "{job_id}"]
 
-[ipp]
-# Enable this to expose an IPP network printer at /ipp/printdog.
-enabled = false
-printer_name = "PrintDog"
-printer_uuid = "urn:uuid:35d5d45c-6f2d-4f90-9496-9bb05189a342"
-printer_info = "PrintDog Virtual IPP Printer"
-printer_make_and_model = "PrintDog IPP Virtual Printer"
-uri_path = "/ipp/printdog"
-target_printer = "default"
-document_formats = ["application/pdf", "image/pwg-raster", "image/jpeg"]
-
 [webhook]
 # url = "https://example.com/printdog/webhook"
 timeout_secs = 10
@@ -77,7 +66,7 @@ api_url = "http://127.0.0.1:8642"
 
 # Global resource caps. Tune these to control memory and concurrency under load.
 [limits]
-# Max number of upload streams (REST + IPP + pipe) being received at the same time.
+# Max number of upload streams (REST + pipe) being received at the same time.
 max_inflight_uploads = 32
 # Max number of v4 driver pipe connections accepted in parallel.
 max_concurrent_pipe_accepts = 16
@@ -92,6 +81,8 @@ process_output_capture_bytes = 8192
 enabled = false
 # Per-job named pipe path: <name_prefix>\<job_uuid>
 name_prefix = '\\.\pipe\printdog\spool'
+# Backend printer used for jobs accepted from the v4 driver.
+target_printer = "default"
 # Idle disconnect when no bytes flow for this many seconds.
 idle_timeout_secs = 30
 # Reject frames whose PDF payload exceeds this size.
@@ -137,5 +128,5 @@ enabled = true
 # [[printers]]
 # name = "office-a"
 # driver = "system"
-# uri = "ipp://printer.local/ipp/print"
+# uri = "socket://printer.local:9100"
 # enabled = true

@@ -409,7 +409,7 @@ pwsh -NoProfile -File scripts\v4_mock_filter.ps1 -Abort
 
 ---
 
-## 6. 测试 D：现有 IPP / REST 回归
+## 6. 测试 D：REST / v4 回归
 
 **目的**：保证 v4 改动没破坏 P0 阶段建立的功能。
 
@@ -425,11 +425,9 @@ pwsh -NoProfile -File scripts\e2e.ps1 *> 14_e2e.log
 
 **失败处理**：把 `14_e2e.log` 末尾 60 行报告。
 
-### 6.2 IPP 路径手测（可选）
+### 6.2 v4 路径手测（可选）
 
-如果 e2e 通过，IPP 路径已经覆盖了。跳过。
-
-如果想额外验：参考 `docs/WINDOWS_PRODUCTION_TEST.md` 的步骤，跟之前的 IPP 装机方式一致即可。
+IPP 路径已经移除。需要额外验系统打印入口时，参考 `docs/WINDOWS_PRODUCTION_TEST.md` 跑 v4 driver smoke。
 
 ---
 

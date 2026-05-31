@@ -10,7 +10,7 @@ V1 targets a single-node deployment:
 - REST API
 - CLI
 - Background workers
-- PDF-first printing through IPP, CUPS, or platform print commands
+- PDF-first printing through the Windows v4 driver, future CUPS/Linux sources, or platform print commands
 
 See [docs/PLAN.md](docs/PLAN.md) for the current V1 plan.
 
@@ -36,4 +36,4 @@ The example config uses `print.mode = "dry-run"` so the server can be verified b
 
 For packaging and single-node deployment, see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
-For a Windows production trial with the IPP virtual printer, see [docs/WINDOWS_PRODUCTION_TEST.md](docs/WINDOWS_PRODUCTION_TEST.md).
+For a Windows production trial with the v4 virtual printer, see [docs/WINDOWS_PRODUCTION_TEST.md](docs/WINDOWS_PRODUCTION_TEST.md).

@@ -33,7 +33,8 @@ use crate::cli::ServiceCommand;
 /// `printdog driver doctor` and operators have one name to remember.
 pub const SERVICE_NAME: &str = "PrintDog";
 const SERVICE_DISPLAY_NAME: &str = "PrintDog Print Server";
-const SERVICE_DESCRIPTION: &str = "printdog async print server — accepts spool jobs over the v4 named pipe / IPP and prints them.";
+const SERVICE_DESCRIPTION: &str =
+    "printdog async print server — accepts spool jobs over the v4 named pipe and prints them.";
 const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
 
 /// Hard cap on graceful shutdown. The SCM is given a slightly larger wait

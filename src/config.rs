@@ -19,8 +19,8 @@ pub struct Config {
     pub worker: WorkerConfig,
     #[serde(default)]
     pub print: PrintConfig,
-    #[serde(default)]
-    pub ipp: IppConfig,
+    #[serde(default, rename = "ipp", skip_serializing)]
+    legacy_ipp: LegacyIppConfig,
     #[serde(default)]
     pub webhook: WebhookConfig,
     #[serde(default)]
@@ -65,7 +65,7 @@ impl Config {
         };
 
         config.apply_env();
-        config.normalize_paths();
+        config.normalize_runtime();
         Ok(config)
     }
 
@@ -164,18 +164,6 @@ impl Config {
                 .get_or_insert_with(PrintCommandConfig::empty);
             command.args = parse_print_command_args(&value);
         }
-        if let Ok(value) = env::var("PRINTDOG_IPP_ENABLED") {
-            self.ipp.enabled = parse_bool(&value);
-        }
-        if let Ok(value) = env::var("PRINTDOG_IPP_PRINTER_NAME") {
-            self.ipp.printer_name = value;
-        }
-        if let Ok(value) = env::var("PRINTDOG_IPP_PRINTER_UUID") {
-            self.ipp.printer_uuid = value;
-        }
-        if let Ok(value) = env::var("PRINTDOG_IPP_TARGET_PRINTER") {
-            self.ipp.target_printer = value;
-        }
         if let Ok(value) = env::var("PRINTDOG_WORKER_ENABLED") {
             self.worker.enabled = parse_bool(&value);
         }
@@ -193,6 +181,12 @@ impl Config {
         }
         if let Ok(value) = env::var("PRINTDOG_WEBHOOK_URL") {
             self.webhook.url = Some(value);
+        }
+        if let Ok(value) = env::var("PRINTDOG_WEBHOOK_SIGNING_SECRET") {
+            let secret = value.trim().to_string();
+            if !secret.is_empty() {
+                self.webhook.signing_secret = Some(secret);
+            }
         }
         if let Some(value) = env::var("PRINTDOG_WEBHOOK_POLL_INTERVAL_MS")
             .ok()
@@ -259,6 +253,19 @@ impl Config {
                 self.pipe.name_prefix = trimmed.to_string();
             }
         }
+        if let Ok(value) = env::var("PRINTDOG_PIPE_TARGET_PRINTER") {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                self.pipe.target_printer = trimmed.to_string();
+                self.pipe.target_printer_was_set = true;
+            }
+        } else if let Ok(value) = env::var("PRINTDOG_IPP_TARGET_PRINTER") {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                self.pipe.target_printer = trimmed.to_string();
+                self.pipe.target_printer_was_set = true;
+            }
+        }
         if let Some(value) = env::var("PRINTDOG_PIPE_IDLE_TIMEOUT_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -282,7 +289,7 @@ impl Config {
         }
     }
 
-    fn normalize_paths(&mut self) {
+    pub(crate) fn normalize_runtime(&mut self) {
         if self.database.path.is_empty() {
             self.database.path = "data/printdog.redb".to_string();
         }
@@ -291,6 +298,15 @@ impl Config {
         }
         self.capture.pdf_dir = clean_optional_path(self.capture.pdf_dir.take());
         self.capture.log_dir = clean_optional_path(self.capture.log_dir.take());
+        self.pipe.target_printer = clean_required_value(
+            std::mem::take(&mut self.pipe.target_printer),
+            default_printer_name(),
+        );
+        if !self.pipe.target_printer_was_set
+            && let Some(target) = clean_optional_path(self.legacy_ipp.target_printer.take())
+        {
+            self.pipe.target_printer = target;
+        }
         if self.client.api_url.is_empty() {
             self.client.api_url = format!("http://{}:{}", self.server.host, self.server.port);
         }
@@ -303,6 +319,15 @@ fn clean_optional_path(value: Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn clean_required_value(value: String, fallback: String) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        fallback
+    } else {
+        trimmed.to_string()
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -312,7 +337,7 @@ impl Default for Config {
             queue: QueueConfig::default(),
             worker: WorkerConfig::default(),
             print: PrintConfig::default(),
-            ipp: IppConfig::default(),
+            legacy_ipp: LegacyIppConfig::default(),
             webhook: WebhookConfig::default(),
             security: SecurityConfig::default(),
             maintenance: MaintenanceConfig::default(),
@@ -459,45 +484,18 @@ impl PrintCommandConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IppConfig {
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct LegacyIppConfig {
     #[serde(default)]
-    pub enabled: bool,
-    #[serde(default = "default_ipp_printer_name")]
-    pub printer_name: String,
-    #[serde(default = "default_ipp_printer_uuid")]
-    pub printer_uuid: String,
-    #[serde(default = "default_ipp_printer_info")]
-    pub printer_info: String,
-    #[serde(default = "default_ipp_make_and_model")]
-    pub printer_make_and_model: String,
-    #[serde(default = "default_ipp_uri_path")]
-    pub uri_path: String,
-    #[serde(default = "default_printer_name")]
-    pub target_printer: String,
-    #[serde(default = "default_ipp_document_formats")]
-    pub document_formats: Vec<String>,
-}
-
-impl Default for IppConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            printer_name: default_ipp_printer_name(),
-            printer_uuid: default_ipp_printer_uuid(),
-            printer_info: default_ipp_printer_info(),
-            printer_make_and_model: default_ipp_make_and_model(),
-            uri_path: default_ipp_uri_path(),
-            target_printer: default_printer_name(),
-            document_formats: default_ipp_document_formats(),
-        }
-    }
+    target_printer: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebhookConfig {
     #[serde(default)]
     pub url: Option<String>,
+    #[serde(default)]
+    pub signing_secret: Option<String>,
     #[serde(default = "default_webhook_timeout_secs")]
     pub timeout_secs: u64,
     #[serde(default = "default_webhook_max_attempts")]
@@ -512,6 +510,7 @@ impl Default for WebhookConfig {
     fn default() -> Self {
         Self {
             url: None,
+            signing_secret: None,
             timeout_secs: default_webhook_timeout_secs(),
             max_attempts: default_webhook_max_attempts(),
             poll_interval_ms: default_webhook_poll_interval_ms(),
@@ -628,10 +627,17 @@ impl Default for LimitsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PipeConfig {
     #[serde(default)]
     pub enabled: bool,
+    /// Backend printer name used for jobs that arrive from the Windows v4
+    /// pipe source. Kept source-local so future Linux/CUPS sources can carry
+    /// their own routing policy without coupling to Windows driver config.
+    #[serde(default = "default_printer_name")]
+    pub target_printer: String,
+    #[serde(skip)]
+    target_printer_was_set: bool,
     #[serde(default = "default_pipe_name_prefix")]
     pub name_prefix: String,
     #[serde(default = "default_pipe_idle_timeout_secs")]
@@ -661,12 +667,52 @@ impl Default for PipeConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            target_printer: default_printer_name(),
+            target_printer_was_set: false,
             name_prefix: default_pipe_name_prefix(),
             idle_timeout_secs: default_pipe_idle_timeout_secs(),
             max_pdf_bytes: default_pipe_max_pdf_bytes(),
             max_ticket_bytes: default_pipe_max_ticket_bytes(),
             relax_acl_for_dev: false,
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct PipeConfigInput {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    target_printer: Option<String>,
+    #[serde(default = "default_pipe_name_prefix")]
+    name_prefix: String,
+    #[serde(default = "default_pipe_idle_timeout_secs")]
+    idle_timeout_secs: u64,
+    #[serde(default = "default_pipe_max_pdf_bytes")]
+    max_pdf_bytes: u64,
+    #[serde(default = "default_pipe_max_ticket_bytes")]
+    max_ticket_bytes: u32,
+    #[serde(default)]
+    relax_acl_for_dev: bool,
+}
+
+impl<'de> Deserialize<'de> for PipeConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let input = PipeConfigInput::deserialize(deserializer)?;
+        let target_printer_was_set = input.target_printer.is_some();
+        Ok(Self {
+            enabled: input.enabled,
+            target_printer: input.target_printer.unwrap_or_else(default_printer_name),
+            target_printer_was_set,
+            name_prefix: input.name_prefix,
+            idle_timeout_secs: input.idle_timeout_secs,
+            max_pdf_bytes: input.max_pdf_bytes,
+            max_ticket_bytes: input.max_ticket_bytes,
+            relax_acl_for_dev: input.relax_acl_for_dev,
+        })
     }
 }
 
@@ -760,34 +806,6 @@ fn default_dry_run_delay_ms() -> u64 {
     0
 }
 
-fn default_ipp_printer_name() -> String {
-    "PrintDog".to_string()
-}
-
-fn default_ipp_printer_uuid() -> String {
-    "urn:uuid:35d5d45c-6f2d-4f90-9496-9bb05189a342".to_string()
-}
-
-fn default_ipp_printer_info() -> String {
-    "PrintDog Virtual IPP Printer".to_string()
-}
-
-fn default_ipp_make_and_model() -> String {
-    "PrintDog IPP Virtual Printer".to_string()
-}
-
-fn default_ipp_uri_path() -> String {
-    "/ipp/printdog".to_string()
-}
-
-fn default_ipp_document_formats() -> Vec<String> {
-    vec![
-        "application/pdf".to_string(),
-        "image/pwg-raster".to_string(),
-        "image/jpeg".to_string(),
-    ]
-}
-
 fn parse_print_command(value: &str) -> Option<PrintCommandConfig> {
     let mut parts = value.split_whitespace();
     let program = parts.next()?.to_string();
@@ -872,4 +890,42 @@ fn default_pipe_max_pdf_bytes() -> u64 {
 
 fn default_pipe_max_ticket_bytes() -> u32 {
     64 * 1024
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_ipp_target_migrates_when_pipe_target_is_absent() {
+        let raw = r#"
+[ipp]
+target_printer = "BackOfficeHP"
+
+[pipe]
+enabled = true
+"#;
+        let mut config: Config = toml::from_str(raw).unwrap();
+
+        config.normalize_runtime();
+
+        assert_eq!(config.pipe.target_printer, "BackOfficeHP");
+    }
+
+    #[test]
+    fn explicit_default_pipe_target_is_not_overridden_by_legacy_ipp_target() {
+        let raw = r#"
+[ipp]
+target_printer = "BackOfficeHP"
+
+[pipe]
+enabled = true
+target_printer = "default"
+"#;
+        let mut config: Config = toml::from_str(raw).unwrap();
+
+        config.normalize_runtime();
+
+        assert_eq!(config.pipe.target_printer, "default");
+    }
 }

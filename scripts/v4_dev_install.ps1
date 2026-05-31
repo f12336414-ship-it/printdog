@@ -41,7 +41,7 @@ running in a VM with secure boot off.
 .PARAMETER InstallDir
 Where the daemon binary, config, and logs live. Default C:\printdog
 matches packaging\windows\install.ps1 so a single install location works
-whether the host came from the legacy IPP path or v4.
+whether the host came from an older service install or the v4 path.
 
 .PARAMETER SkipDaemonAutoStart
 Skip the entire daemon staging + Windows service block. The driver is
@@ -69,6 +69,10 @@ param(
     [string]$DriverName    = "PrintDog Virtual Printer",
     [string]$PortName      = "PRINTDOGV4PORT",
     [string]$InstallDir    = "C:\printdog",
+    [int]$Port             = 631,
+    [ValidateSet("dry-run", "system")]
+    [string]$PrintMode     = "dry-run",
+    [string]$ApiToken      = "",
     [switch]$SkipBuild,
     [switch]$SkipTestSigning,
     [switch]$SkipDaemonAutoStart,
@@ -126,7 +130,7 @@ function Find-Tool([string]$name) {
 
 function Open-AdminPage {
     if ($NoOpenAdmin -or $SkipDaemonAutoStart) { return }
-    $url = "http://127.0.0.1:631/admin/"
+    $url = "http://127.0.0.1:$Port/admin/"
     Write-Host "==> Opening admin page: $url"
     try {
         Start-Process -FilePath $url -ErrorAction Stop | Out-Null
@@ -795,7 +799,7 @@ foreach ($oldInf in @(Get-PrintDogPublishedInfs)) {
 #      no Spooler dependency) so the daemon starts after every reboot
 #   d) starts the service and waits for /health to return ok
 #
-# A legacy "PrintDog" scheduled task from an older install (the IPP path
+# A legacy "PrintDog" scheduled task from an older install
 # or a prior v4 build) is removed first so a task and the service don't
 # both launch printdog.exe at boot.
 
@@ -809,8 +813,21 @@ function Write-Utf8NoBomFile([string]$Path, [string]$Content) {
     [System.IO.File]::WriteAllText($Path, $Content, $enc)
 }
 
+function Backup-ConfigIfExists([string]$Path) {
+    if (-not (Test-Path $Path)) { return $null }
+    $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+    $backup = "$Path.bak-$stamp"
+    Copy-Item -LiteralPath $Path -Destination $backup -Force
+    return $backup
+}
+
 function To-TomlPath([string]$Path) {
     return $Path.Replace("\", "/")
+}
+
+function Escape-TomlString([string]$Value) {
+    if ($null -eq $Value) { return "" }
+    return $Value.Replace("\", "\\").Replace('"', '\"')
 }
 
 function Test-HealthEndpoint([string]$Url) {
@@ -866,18 +883,31 @@ function Get-ConfigSection([string]$Content, [string]$SectionName) {
     return $section
 }
 
-function New-DaemonConfig([string]$ConfigPath, [string]$Root, [string]$ExistingCaptureSection = "") {
+function New-DaemonConfig(
+    [string]$ConfigPath,
+    [string]$Root,
+    [int]$Port,
+    [string]$PrintMode,
+    [string]$ApiToken,
+    [string]$ExistingCaptureSection = ""
+) {
     $dataDir = To-TomlPath (Join-Path $Root "data\printdog.redb")
     $filesDir = To-TomlPath (Join-Path $Root "files")
+    $apiUrl = "http://127.0.0.1:$Port"
+    $safePrintMode = Escape-TomlString $PrintMode
+    $token = if ($null -eq $ApiToken) { "" } else { $ApiToken.Trim() }
+    $requireAuth = if ($token.Length -gt 0) { "true" } else { "false" }
+    $safeToken = Escape-TomlString $token
+    $securityTokenLine = if ($token.Length -gt 0) { "api_token = `"$safeToken`"" } else { "" }
+    $clientTokenLine = if ($token.Length -gt 0) { "api_token = `"$safeToken`"" } else { "" }
     # v4-friendly defaults:
     #   pipe.enabled         = true   ← required for v4 filter ↔ daemon
-    #   ipp.enabled          = false  ← v4 path doesn't need IPP endpoint
-    #   security.require_auth = false ← personal-use loopback only
+    #   security.require_auth = false unless -ApiToken is supplied
     #   server.host          = 127.0.0.1 ← v4 is local-only; no LAN exposure
     $config = @"
 [server]
 host = "127.0.0.1"
-port = 631
+port = $Port
 body_limit_bytes = 536870912
 
 [database]
@@ -899,16 +929,14 @@ max_attempts = 3
 processing_timeout_secs = 300
 
 [print]
-mode = "dry-run"
+mode = "$safePrintMode"
 timeout_secs = 60
 dry_run_delay_ms = 0
-
-[ipp]
-enabled = false
 
 [pipe]
 enabled = true
 name_prefix = "\\\\.\\pipe\\printdog\\spool"
+target_printer = "default"
 
 [webhook]
 timeout_secs = 10
@@ -917,7 +945,12 @@ poll_interval_ms = 1000
 batch_size = 16
 
 [security]
-require_auth = false
+require_auth = $requireAuth
+$securityTokenLine
+
+[client]
+api_url = "$apiUrl"
+$clientTokenLine
 
 [maintenance]
 enabled = true
@@ -949,9 +982,8 @@ function Test-V4FriendlyDaemonConfig([string]$Content) {
         '(?ms)^\s*\[server\][^\[]*?host\s*=\s*"?127\.0\.0\.1"?',
         '(?ms)^\s*\[database\][^\[]*?driver\s*=\s*"?redb"?',
         '(?ms)^\s*\[queue\][^\[]*?driver\s*=\s*"?redb"?',
-        '(?ms)^\s*\[ipp\][^\[]*?enabled\s*=\s*false',
         '(?ms)^\s*\[pipe\][^\[]*?enabled\s*=\s*true',
-        '(?ms)^\s*\[security\][^\[]*?require_auth\s*=\s*false'
+        '(?ms)^\s*\[pipe\][^\[]*?target_printer\s*=\s*"?default"?'
     )
 
     foreach ($pattern in $requiredPatterns) {
@@ -980,13 +1012,13 @@ function Get-LatestLogTail([string]$LogDir, [int]$Lines) {
     try { return (Get-Content $latest.FullName -Tail $Lines -ErrorAction Stop) -join "`n" } catch { return "" }
 }
 
-function Start-PrintDogService([string]$ExePath, [string]$LogDir) {
+function Start-PrintDogService([string]$ExePath, [string]$LogDir, [int]$Port) {
     & $ExePath service start
     if ($LASTEXITCODE -ne 0) {
         throw "printdog.exe service start failed ($LASTEXITCODE)"
     }
     $deadline = (Get-Date).AddSeconds(30)
-    $url = "http://127.0.0.1:631/health"
+    $url = "http://127.0.0.1:$Port/health"
     while ((Get-Date) -lt $deadline) {
         if (Test-HealthEndpoint $url) { return }
         Start-Sleep -Milliseconds 500
@@ -1050,14 +1082,16 @@ re-run with -SkipDaemonAutoStart.
         Write-Host "    Keeping existing $configPath (use -ForceConfig to overwrite)"
         $existing = Get-Content $configPath -Raw -ErrorAction SilentlyContinue
         if (-not (Test-V4FriendlyDaemonConfig $existing)) {
-            throw "Existing $configPath is not v4-friendly ([database].driver=redb, [queue].driver=redb, [server].host=127.0.0.1, [ipp].enabled=false, [pipe].enabled=true, [security].require_auth=false are required). Re-run with -ForceConfig to rewrite the config, or edit the file by hand."
+            throw "Existing $configPath is not v4-friendly ([database].driver=redb, [queue].driver=redb, [server].host=127.0.0.1, [pipe].enabled=true, [pipe].target_printer=default are required). Re-run with -ForceConfig to rewrite the config, or edit the file by hand."
         }
     } else {
         $preservedCapture = ""
         if (Test-Path $configPath) {
+            $backup = Backup-ConfigIfExists $configPath
+            Write-Host "    Backed up existing config to $backup"
             $preservedCapture = Get-ConfigSection (Get-Content $configPath -Raw -ErrorAction SilentlyContinue) "capture"
         }
-        New-DaemonConfig $configPath $InstallDir $preservedCapture
+        New-DaemonConfig $configPath $InstallDir $Port $PrintMode $ApiToken $preservedCapture
         Write-Host "    Wrote $configPath"
         if ($preservedCapture) {
             Write-Host "    Preserved existing [capture] section"
@@ -1068,8 +1102,8 @@ re-run with -SkipDaemonAutoStart.
     Install-PrintDogService $installExe $configPath
 
     Write-DaemonInstallStep "Starting the service and waiting for /health"
-    Start-PrintDogService $installExe (Join-Path $InstallDir "logs")
-    Write-Host "    Daemon healthy at http://127.0.0.1:631/health"
+    Start-PrintDogService $installExe (Join-Path $InstallDir "logs") $Port
+    Write-Host "    Daemon healthy at http://127.0.0.1:$Port/health"
     $DaemonStaged = $true
 }
 
@@ -1151,12 +1185,12 @@ Write-Host "Pipe:      \\.\pipe\printdog\spool\v1"
 if ($DaemonStaged) {
     Write-Host "Daemon:    $InstallDir\printdog.exe  (Windows service '$ServiceName', autostart)"
     Write-Host "Config:    $InstallDir\printdog.toml  (add a [capture] section to capture PDF/logs)"
-    Write-Host "Health:    http://127.0.0.1:631/health"
-    Write-Host "Admin:     http://127.0.0.1:631/admin/"
+    Write-Host "Health:    http://127.0.0.1:$Port/health"
+    Write-Host "Admin:     http://127.0.0.1:$Port/admin/"
     Write-Host ""
     Write-Host "Next:"
     Write-Host "  1. Reboot once to verify auto-start: shutdown /r /t 0"
-    Write-Host "  2. After login, Invoke-RestMethod http://127.0.0.1:631/health"
+    Write-Host "  2. After login, Invoke-RestMethod http://127.0.0.1:$Port/health"
     Write-Host "  3. Print to '$PrinterName' from Notepad"
     Write-Host "  4. $InstallDir\printdog.exe driver doctor --printer-name `"$PrinterName`"    # 10 checks"
     Open-AdminPage

@@ -30,6 +30,9 @@ printdog v4 — 一键部署测试应用（自动 UAC 提权 + 安装 + 冒烟�
 .PARAMETER PortName
 要创建/复用的本地端口名。默认 "PRINTDOGV4PORT"。
 
+.PARAMETER Port
+daemon HTTP/admin 端口。默认 631。
+
 .PARAMETER Relaunched
 内部参数：标记本进程是 UAC 提权后新开的副本，结束时暂停窗口让你看清结果。
 正常使用不要手动传这个参数。
@@ -45,6 +48,7 @@ param(
     [switch]$ForceConfig,
     [string]$PrinterName = "PrintDog V4",
     [string]$PortName = "PRINTDOGV4PORT",
+    [int]$Port = 631,
     [switch]$NoOpenAdmin,
     [switch]$Relaunched
 )
@@ -88,6 +92,8 @@ if (-not (Test-Admin)) {
     $argList += $PrinterName
     $argList += "-PortName"
     $argList += $PortName
+    $argList += "-Port"
+    $argList += $Port
     try {
         Start-Process -FilePath "powershell.exe" -ArgumentList (Join-ProcessArguments $argList) -Verb RunAs | Out-Null
     } catch {
@@ -109,7 +115,7 @@ function Stop-Here([int]$code) {
 
 function Open-AdminPage {
     if ($NoOpenAdmin) { return }
-    $url = "http://127.0.0.1:631/admin/"
+    $url = "http://127.0.0.1:$Port/admin/"
     Write-Host "==> 打开本机管理页: $url" -ForegroundColor Cyan
     try {
         Start-Process -FilePath $url -ErrorAction Stop | Out-Null
@@ -155,7 +161,8 @@ $installArgs = @(
     "-NoProfile", "-ExecutionPolicy", "Bypass",
     "-File", $installScript,
     "-PrinterName", $PrinterName,
-    "-PortName", $PortName
+    "-PortName", $PortName,
+    "-Port", $Port
 )
 if ($ForceConfig) { $installArgs += "-ForceConfig" }
 $installArgs += "-NoOpenAdmin"

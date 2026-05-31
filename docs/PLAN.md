@@ -33,7 +33,7 @@ Local File Storage
 Worker
   |
   v
-IPP / CUPS / Platform Print Command
+Windows v4 / CUPS / Platform Print Command
 ```
 
 ## V1 模块
@@ -92,7 +92,7 @@ IPP / CUPS / Platform Print Command
 
 7. 打印适配
    - V1 优先支持 PDF
-   - Linux/macOS 优先 CUPS/IPP
+   - Linux/macOS 优先 CUPS 或平台打印命令
    - Windows 优先平台打印命令或 Windows Print Server
    - 后续再补虚拟打印机 Agent
 
@@ -126,7 +126,7 @@ IPP / CUPS / Platform Print Command
 ## V1 不做
 
 - 不做 Web UI
-- 不做 IPP 虚拟打印机入口
+- 不做 IPP 虚拟打印机入口（已删除；Windows 走 v4 driver）
 - 不做本地桌面 Agent
 - 不做 Redis
 - 不做 PostgreSQL/MySQL adapter
@@ -151,7 +151,7 @@ IPP / CUPS / Platform Print Command
 ## 后续扩展
 
 - Web 管理后台
-- IPP 虚拟打印机入口
+- Linux/CUPS source
 - 本地 Agent
 - Hot Folder
 - PostgreSQL/MySQL adapter

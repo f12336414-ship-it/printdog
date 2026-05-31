@@ -62,7 +62,7 @@
 │ printdog.exe（Windows Service）      │  ← 复用现有 daemon
 │   ┌──────────────────────────────┐   │
 │   │ sources::pipe::Acceptor (新) │   │
-│   │ sources::ipp (现有)          │   │
+│   │ sources::pipe (Windows v4)   │   │
 │   │ sources::rest (现有)         │   │
 │   │ sources::local_file (现有)   │   │
 │   └──────────────┬───────────────┘   │
@@ -77,7 +77,7 @@
 └──────────────────────────────────────┘
 ```
 
-关键观察：**所有"输入源"（IPP / REST / 本地路径 / 命名管道）汇聚到 `JobService::create_job` 同一个口子**。这是整个解耦设计的支点 —— 新增源 = 新增一个 `sources::*` 模块 + 调一次 `create_job`，下游零修改。
+关键观察：**所有"输入源"（REST / 本地路径 / Windows 命名管道 / 未来 CUPS）汇聚到 `JobService::create_job` 同一个口子**。这是整个解耦设计的支点 —— 新增源 = 新增一个 `sources::*` 模块 + 调一次 `create_job`，下游零修改。
 
 ---
 
@@ -253,8 +253,8 @@ daemon 把这块原样存到 `Job.metadata`，不做强校验，未知字段保�
 
 ```text
 src/
-├── api.rs               REST + IPP 路由
-├── ipp.rs               IPP source（现有）
+├── api.rs               REST 路由
+├── sources/pipe         Windows v4 source（现有）
 ├── services/
 │   └── job_service.rs   应用编排（现有）
 ├── db.rs                redb 持久化
@@ -290,7 +290,7 @@ src/
 
 ### 6.3 核心抽象：把"输入源"统一
 
-现有 IPP / REST / local-file 各自调 `JobService::create_job(PendingJobUpload)`，已经收敛到一个口子。新增 pipe source 直接复用这个口子即可。**先不抽 trait**，等出现第二个非 HTTP 源（pipe 是第二个）后再观察是否需要。
+现有 REST / local-file / pipe 各自调 `JobService::create_job(PendingJobUpload)`，已经收敛到一个口子。后续 Linux/CUPS source 直接复用这个口子即可。**先不抽 trait**，等出现第二个长期维护的非 HTTP source 后再观察是否需要。
 
 判定准则（什么时候抽 `trait JobSource`）：
 
@@ -324,7 +324,7 @@ pub struct LimitGuards {
 
 - **Strategy**（已有）：`PrintDispatcher` 已经是 dry-run / system / command 三策略，保留
 - **Repository**（半成品）：`Db` 仍是 god object，**不在 v4 工作中拆分**，但要避免在新代码里继续往 `Db` 加方法；新代码引入 `JobRepository` 等小接口时再说
-- **Adapter**：`sources::pipe` 把 IPC stream 适配成 `PendingJobUpload`，与 IPP / REST 平级
+- **Adapter**：`sources::pipe` 把 IPC stream 适配成 `PendingJobUpload`，与 REST / local-file 平级
 - **Observer**（已有）：webhook 模式保留
 - **Guard / RAII**：`runtime::limits::LimitGuards` 通过 `OwnedSemaphorePermit` 实现，drop 时自动归还
 - **不引入**：Visitor、Factory、Decorator、Mediator —— 没有真实 2 实现需求时不抽
@@ -338,7 +338,7 @@ pub struct LimitGuards {
 ```text
 [潜在的微服务划分线]
 ┌──────────────────────────┐
-│ Ingestion                │  api.rs + ipp.rs + sources/
+│ Ingestion                │  api.rs + sources/
 │   暴露入口、转化为 Job    │
 └──────────┬───────────────┘
            │ JobService trait（v1.0 不抽，先函数）
@@ -368,12 +368,12 @@ pub struct LimitGuards {
 
 | 现有模块 | v4 工作里的影响 | 备注 |
 |---|---|---|
-| `api.rs` / `ipp.rs` / `services/` / `db.rs` / `storage.rs` / `worker.rs` / `print.rs` / `webhook.rs` / `maintenance.rs` | **不动** | 任何破坏性修改都要专门提 PR 评估 |
+| `api.rs` / `sources/` / `services/` / `db.rs` / `storage.rs` / `worker.rs` / `print.rs` / `webhook.rs` / `maintenance.rs` | **不动** | 任何破坏性修改都要专门提 PR 评估 |
 | `models.rs` | 可能加 `Job.source: enum {Rest, Ipp, LocalFile, Pipe}` | 加可选字段，向后兼容 |
 | `config.rs` | 新增 `[limits]` `[pipe]` 两段，旧字段不动 | 默认值要让现有用户升级零感知 |
 | `main.rs` | 新增 `sources::pipe::spawn(...)`，`runtime::limits` 注入 `AppState` | 启动顺序：limits → db → services → sources |
 | `cli.rs` | 新增 `printdog driver install/uninstall/status` | 不破坏现有命令 |
-| 现有 `IppRuntime` | 保留作为 IPP 路径专用 job 跟踪；不复用到 pipe | 概念不一样，强行复用反而耦合 |
+| 旧 `IppRuntime` | 已删除；pipe 不需要协议内 job tracking | 概念不一样，强行复用反而耦合 |
 
 ---
 
@@ -393,7 +393,7 @@ pub struct LimitGuards {
 
 | 维度 | 工具 / 做法 |
 |---|---|
-| 性能基线 | `scripts/v4_benchmark.ps1`（待建）：固定文档集打三种打印机（PDFCreator / 现 IPP / v4），输出 CSV |
+| 性能基线 | `scripts/v4_benchmark.ps1`（待建）：固定文档集打 PDFCreator / v4，输出 CSV |
 | 内存压力 | `Application Verifier` + `vmmap`，filter 24h 灌测试集 RSS 不涨超过基线 + 50 MB |
 | 故障注入 | `scripts/v4_fault_inject.ps1`（待建）：损坏 XPS、断 pipe、daemon 假死，filter 不能崩 spooler |
 | 兼容性 | Win10 1809 / Win10 22H2 / Win11 23H2 / Server 2019 / Server 2022 矩阵手测 |
@@ -409,7 +409,7 @@ pub struct LimitGuards {
 | Filter | 跑在 `PrintFilterPipelineSvc` 里的 COM DLL，本文档专指 `printdog_filter.dll` |
 | Daemon | 现有 `printdog.exe`，作为 Windows Service 常驻 |
 | Wire | Filter 与 Daemon 之间的二进制帧协议 |
-| Source | daemon 侧的"输入源"模块（IPP / REST / pipe / local-file） |
+| Source | daemon 侧的"输入源"模块（REST / pipe / local-file / future CUPS） |
 | Ticket | PrintTicket，Windows 打印属性的 XML 描述 |
 | WHQL | Windows Hardware Quality Lab，驱动签名认证 |
 

@@ -1,9 +1,7 @@
 use crate::config::Config;
 use crate::db::Db;
-use crate::ipp::IppRuntime;
 use crate::models::JobStatus;
 use crate::perf;
-use crate::runtime::LimitGuards;
 use crate::services::{JobService, JobServiceError, LocalFileJobInput, PendingJobUpload};
 use crate::worker::QueueSignal;
 use anyhow::anyhow;
@@ -30,9 +28,7 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub config_path: Arc<PathBuf>,
     pub jobs: JobService,
-    pub ipp: IppRuntime,
     pub queue_signal: QueueSignal,
-    pub limits: LimitGuards,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -46,10 +42,6 @@ pub fn router(state: AppState) -> Router {
         .route("/jobs/{id}/events", get(get_job_events))
         .route("/jobs/{id}/cancel", post(cancel_job))
         .route("/jobs/{id}/retry", post(retry_job))
-        .route(
-            "/ipp/printdog",
-            get(crate::ipp::probe).post(crate::ipp::handle),
-        )
         .merge(crate::admin::router())
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(TraceLayer::new_for_http())

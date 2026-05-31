@@ -171,10 +171,17 @@ pub async fn remove_stale_capture_tmp(dir: &Path, max_age: Duration) -> Result<u
     Ok(removed)
 }
 
-pub async fn remove_job_dir_if_exists(storage_root: &Path, job_id: &str) {
+pub async fn remove_job_dir_if_exists(storage_root: &Path, job_id: &str) -> Result<bool> {
     let path = job_dir(storage_root, job_id);
-    if path.exists() {
-        let _ = fs::remove_dir_all(path).await;
+    match fs::metadata(&path).await {
+        Ok(_) => {
+            fs::remove_dir_all(&path)
+                .await
+                .with_context(|| format!("failed to remove {}", path.display()))?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("failed to inspect {}", path.display())),
     }
 }
 

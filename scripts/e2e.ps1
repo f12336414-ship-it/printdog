@@ -174,15 +174,6 @@ mode = "$PrintMode"
 timeout_secs = 5
 $commandBlock
 
-[ipp]
-enabled = true
-printer_name = "PrintDog"
-printer_info = "PrintDog E2E Virtual Printer"
-printer_make_and_model = "PrintDog IPP Virtual Printer"
-uri_path = "/ipp/printdog"
-target_printer = "default"
-document_formats = ["application/pdf", "image/pwg-raster", "image/jpeg"]
-
 [webhook]
 timeout_secs = 2
 max_attempts = 2
@@ -205,6 +196,7 @@ allowed_roots = [$localFileRoots]
 
 [pipe]
 enabled = $($PipeEnabled.ToString().ToLowerInvariant())
+target_printer = "default"
 name_prefix = '$PipeNamePrefix'
 
 [client]
@@ -328,269 +320,11 @@ function Invoke-CurlMultipart([int]$Port, [string]$FilePath, [string]$Printer, [
     return [pscustomobject]@{ Status = $status; Body = $body }
 }
 
-function Write-U16BE([System.IO.Stream]$Stream, [int]$Value) {
-    $Stream.WriteByte(($Value -shr 8) -band 0xff)
-    $Stream.WriteByte($Value -band 0xff)
-}
-
-function Write-U32BE([System.IO.Stream]$Stream, [int64]$Value) {
-    $Stream.WriteByte(($Value -shr 24) -band 0xff)
-    $Stream.WriteByte(($Value -shr 16) -band 0xff)
-    $Stream.WriteByte(($Value -shr 8) -band 0xff)
-    $Stream.WriteByte($Value -band 0xff)
-}
-
-function Add-IppStringAttr([System.IO.Stream]$Stream, [byte]$Tag, [string]$Name, [string]$Value) {
-    $nameBytes = [System.Text.Encoding]::ASCII.GetBytes($Name)
-    $valueBytes = [System.Text.Encoding]::UTF8.GetBytes($Value)
-    $Stream.WriteByte($Tag)
-    Write-U16BE $Stream $nameBytes.Length
-    $Stream.Write($nameBytes, 0, $nameBytes.Length)
-    Write-U16BE $Stream $valueBytes.Length
-    $Stream.Write($valueBytes, 0, $valueBytes.Length)
-}
-
-function Add-IppIntegerAttr([System.IO.Stream]$Stream, [byte]$Tag, [string]$Name, [int]$Value) {
-    $nameBytes = [System.Text.Encoding]::ASCII.GetBytes($Name)
-    $Stream.WriteByte($Tag)
-    Write-U16BE $Stream $nameBytes.Length
-    $Stream.Write($nameBytes, 0, $nameBytes.Length)
-    Write-U16BE $Stream 4
-    Write-U32BE $Stream $Value
-}
-
-function New-IppGetPrinterAttributesRequest {
-    $stream = [System.IO.MemoryStream]::new()
-    $stream.WriteByte(0x02)
-    $stream.WriteByte(0x00)
-    Write-U16BE $stream 0x000b
-    Write-U32BE $stream 101
-    $stream.WriteByte(0x01)
-    Add-IppStringAttr $stream 0x47 "attributes-charset" "utf-8"
-    Add-IppStringAttr $stream 0x48 "attributes-natural-language" "en-us"
-    Add-IppStringAttr $stream 0x45 "printer-uri" "ipp://127.0.0.1:18642/ipp/printdog"
-    $stream.WriteByte(0x03)
-    return $stream.ToArray()
-}
-
-function New-IppValidateJobRequest([string]$Format, [string]$JobName, [int]$RequestId = 201) {
-    $stream = [System.IO.MemoryStream]::new()
-    $stream.WriteByte(0x02)
-    $stream.WriteByte(0x00)
-    Write-U16BE $stream 0x0004
-    Write-U32BE $stream $RequestId
-    $stream.WriteByte(0x01)
-    Add-IppStringAttr $stream 0x47 "attributes-charset" "utf-8"
-    Add-IppStringAttr $stream 0x48 "attributes-natural-language" "en-us"
-    Add-IppStringAttr $stream 0x45 "printer-uri" "ipp://127.0.0.1:18642/ipp/printdog"
-    Add-IppStringAttr $stream 0x42 "requesting-user-name" "printdog-e2e"
-    Add-IppStringAttr $stream 0x42 "job-name" $JobName
-    Add-IppStringAttr $stream 0x49 "document-format" $Format
-    $stream.WriteByte(0x03)
-    return $stream.ToArray()
-}
-
-function New-IppPrintJobRequestBytes([byte[]]$DocumentBytes, [string]$Format, [string]$JobName, [string]$DocumentName, [int]$RequestId = 202) {
-    $stream = [System.IO.MemoryStream]::new()
-    $stream.WriteByte(0x02)
-    $stream.WriteByte(0x00)
-    Write-U16BE $stream 0x0002
-    Write-U32BE $stream $RequestId
-    $stream.WriteByte(0x01)
-    Add-IppStringAttr $stream 0x47 "attributes-charset" "utf-8"
-    Add-IppStringAttr $stream 0x48 "attributes-natural-language" "en-us"
-    Add-IppStringAttr $stream 0x45 "printer-uri" "ipp://127.0.0.1:18642/ipp/printdog"
-    Add-IppStringAttr $stream 0x42 "requesting-user-name" "printdog-e2e"
-    Add-IppStringAttr $stream 0x42 "job-name" $JobName
-    Add-IppStringAttr $stream 0x49 "document-format" $Format
-    Add-IppStringAttr $stream 0x42 "document-name" $DocumentName
-    $stream.WriteByte(0x03)
-    $stream.Write($DocumentBytes, 0, $DocumentBytes.Length)
-    return $stream.ToArray()
-}
-
-function New-IppPrintJobRequest([string]$PdfPath, [string]$JobName) {
-    $pdfBytes = [System.IO.File]::ReadAllBytes($PdfPath)
-    return New-IppPrintJobRequestBytes $pdfBytes "application/pdf" $JobName "$JobName.pdf" 102
-}
-
-function New-IppPrintJobNoDocumentRequest([string]$Format, [string]$JobName, [string]$DocumentName, [int]$RequestId = 203) {
-    return New-IppPrintJobRequestBytes ([byte[]]@()) $Format $JobName $DocumentName $RequestId
-}
-
-function New-IppCreateJobRequest([string]$Format, [string]$JobName, [string]$DocumentName, [int]$RequestId = 204) {
-    $stream = [System.IO.MemoryStream]::new()
-    $stream.WriteByte(0x02)
-    $stream.WriteByte(0x00)
-    Write-U16BE $stream 0x0005
-    Write-U32BE $stream $RequestId
-    $stream.WriteByte(0x01)
-    Add-IppStringAttr $stream 0x47 "attributes-charset" "utf-8"
-    Add-IppStringAttr $stream 0x48 "attributes-natural-language" "en-us"
-    Add-IppStringAttr $stream 0x45 "printer-uri" "ipp://127.0.0.1:18642/ipp/printdog"
-    Add-IppStringAttr $stream 0x42 "requesting-user-name" "printdog-e2e"
-    Add-IppStringAttr $stream 0x42 "job-name" $JobName
-    Add-IppStringAttr $stream 0x49 "document-format" $Format
-    Add-IppStringAttr $stream 0x42 "document-name" $DocumentName
-    $stream.WriteByte(0x03)
-    return $stream.ToArray()
-}
-
-function New-IppSendDocumentRequest([int]$JobId, [byte[]]$DocumentBytes, [int]$RequestId = 205) {
-    $stream = [System.IO.MemoryStream]::new()
-    $stream.WriteByte(0x02)
-    $stream.WriteByte(0x00)
-    Write-U16BE $stream 0x0006
-    Write-U32BE $stream $RequestId
-    $stream.WriteByte(0x01)
-    Add-IppStringAttr $stream 0x47 "attributes-charset" "utf-8"
-    Add-IppStringAttr $stream 0x48 "attributes-natural-language" "en-us"
-    Add-IppStringAttr $stream 0x45 "printer-uri" "ipp://127.0.0.1:18642/ipp/printdog"
-    Add-IppIntegerAttr $stream 0x21 "job-id" $JobId
-    Add-IppStringAttr $stream 0x42 "requesting-user-name" "printdog-e2e"
-    $stream.WriteByte(0x03)
-    $stream.Write($DocumentBytes, 0, $DocumentBytes.Length)
-    return $stream.ToArray()
-}
-
-function New-IppGetJobAttributesRequest([int]$JobId, [int]$RequestId = 206) {
-    $stream = [System.IO.MemoryStream]::new()
-    $stream.WriteByte(0x02)
-    $stream.WriteByte(0x00)
-    Write-U16BE $stream 0x0009
-    Write-U32BE $stream $RequestId
-    $stream.WriteByte(0x01)
-    Add-IppStringAttr $stream 0x47 "attributes-charset" "utf-8"
-    Add-IppStringAttr $stream 0x48 "attributes-natural-language" "en-us"
-    Add-IppStringAttr $stream 0x45 "printer-uri" "ipp://127.0.0.1:18642/ipp/printdog"
-    Add-IppIntegerAttr $stream 0x21 "job-id" $JobId
-    $stream.WriteByte(0x03)
-    return $stream.ToArray()
-}
-
-function New-IppGetJobsRequest([int]$RequestId = 207) {
-    $stream = [System.IO.MemoryStream]::new()
-    $stream.WriteByte(0x02)
-    $stream.WriteByte(0x00)
-    Write-U16BE $stream 0x000a
-    Write-U32BE $stream $RequestId
-    $stream.WriteByte(0x01)
-    Add-IppStringAttr $stream 0x47 "attributes-charset" "utf-8"
-    Add-IppStringAttr $stream 0x48 "attributes-natural-language" "en-us"
-    Add-IppStringAttr $stream 0x45 "printer-uri" "ipp://127.0.0.1:18642/ipp/printdog"
-    $stream.WriteByte(0x03)
-    return $stream.ToArray()
-}
-
-function New-IppCancelJobRequest([int]$JobId, [int]$RequestId = 208) {
-    $stream = [System.IO.MemoryStream]::new()
-    $stream.WriteByte(0x02)
-    $stream.WriteByte(0x00)
-    Write-U16BE $stream 0x0008
-    Write-U32BE $stream $RequestId
-    $stream.WriteByte(0x01)
-    Add-IppStringAttr $stream 0x47 "attributes-charset" "utf-8"
-    Add-IppStringAttr $stream 0x48 "attributes-natural-language" "en-us"
-    Add-IppStringAttr $stream 0x45 "printer-uri" "ipp://127.0.0.1:18642/ipp/printdog"
-    Add-IppIntegerAttr $stream 0x21 "job-id" $JobId
-    $stream.WriteByte(0x03)
-    return $stream.ToArray()
-}
-
-function New-IppUnsupportedOperationRequest([int]$RequestId = 209) {
-    $stream = [System.IO.MemoryStream]::new()
-    $stream.WriteByte(0x02)
-    $stream.WriteByte(0x00)
-    Write-U16BE $stream 0x7fff
-    Write-U32BE $stream $RequestId
-    $stream.WriteByte(0x01)
-    Add-IppStringAttr $stream 0x47 "attributes-charset" "utf-8"
-    Add-IppStringAttr $stream 0x48 "attributes-natural-language" "en-us"
-    Add-IppStringAttr $stream 0x45 "printer-uri" "ipp://127.0.0.1:18642/ipp/printdog"
-    $stream.WriteByte(0x03)
-    return $stream.ToArray()
-}
-
-function Get-IppIntegerAttribute([byte[]]$Bytes, [string]$Name) {
-    $position = 8
-    $lastName = ""
-    while ($position -lt $Bytes.Length) {
-        $tag = $Bytes[$position]
-        $position += 1
-        if ($tag -eq 0x03) { break }
-        if ($tag -in @(0x01, 0x02, 0x04, 0x05)) { continue }
-        if ($position + 2 -gt $Bytes.Length) { break }
-        $nameLen = (([int]$Bytes[$position]) -shl 8) -bor ([int]$Bytes[$position + 1])
-        $position += 2
-        if ($position + $nameLen + 2 -gt $Bytes.Length) { break }
-        if ($nameLen -gt 0) {
-            $lastName = [System.Text.Encoding]::ASCII.GetString($Bytes, $position, $nameLen)
-        }
-        $position += $nameLen
-        $valueLen = (([int]$Bytes[$position]) -shl 8) -bor ([int]$Bytes[$position + 1])
-        $position += 2
-        if ($position + $valueLen -gt $Bytes.Length) { break }
-        if (($lastName -eq $Name) -and ($valueLen -eq 4) -and ($tag -in @(0x21, 0x23))) {
-            return ((([int]$Bytes[$position]) -shl 24) -bor (([int]$Bytes[$position + 1]) -shl 16) -bor (([int]$Bytes[$position + 2]) -shl 8) -bor ([int]$Bytes[$position + 3]))
-        }
-        $position += $valueLen
-    }
-    throw "IPP integer attribute not found: $Name"
-}
-
 function Resolve-RepoPath([string]$PathValue) {
     if ([System.IO.Path]::IsPathRooted($PathValue)) {
         return $PathValue
     }
     return [System.IO.Path]::GetFullPath((Join-Path $Repo $PathValue))
-}
-
-function Count-TmpUploads([string]$StorageDir) {
-    $tmpDir = Join-Path $StorageDir "tmp"
-    if (-not (Test-Path $tmpDir)) { return 0 }
-    return (Get-ChildItem $tmpDir -File -ErrorAction SilentlyContinue | Measure-Object).Count
-}
-
-function Assert-IppStoredDocument([string]$Config, [string]$DocumentName, [string]$ContentType, [byte[]]$ExpectedBytes, [string]$Message) {
-    $job = Wait-JobByOriginalFilename $Config $DocumentName "completed" 20
-    $jobId = $job.id
-    Assert ($job.content_type -eq $ContentType) "$Message records content type"
-    $filePath = Resolve-RepoPath $job.file_path
-    Assert (Test-Path $filePath) "$Message stored file exists"
-    $storedBytes = [System.IO.File]::ReadAllBytes($filePath)
-    Assert ($storedBytes.Length -eq $ExpectedBytes.Length) "$Message stored byte length matches"
-    Assert ([Convert]::ToBase64String($storedBytes) -eq [Convert]::ToBase64String($ExpectedBytes)) "$Message stored bytes match"
-    return $jobId
-}
-
-function Invoke-IppRequest([int]$Port, [byte[]]$Bytes, [string]$Name) {
-    $dir = Join-Path $Root "ipp-requests"
-    New-Item -ItemType Directory -Force -Path $dir | Out-Null
-    $requestPath = Join-Path $dir "$Name.req"
-    $responsePath = Join-Path $dir "$Name.resp"
-    [System.IO.File]::WriteAllBytes($requestPath, $Bytes)
-    $oldErrorActionPreference = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        $httpStatus = & curl.exe --noproxy "*" -s -S -o $responsePath -w "%{http_code}" -H "Content-Type: application/ipp" --data-binary "@$requestPath" "http://127.0.0.1:$Port/ipp/printdog" 2>&1 | Out-String
-        $exitCode = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $oldErrorActionPreference
-    }
-    if ($exitCode -ne 0) {
-        throw "IPP request failed with curl exit code $exitCode`n$httpStatus"
-    }
-    $responseBytes = [System.IO.File]::ReadAllBytes($responsePath)
-    if ($responseBytes.Length -lt 8) {
-        throw "IPP response is too short"
-    }
-    $ippStatus = (([int]$responseBytes[2]) -shl 8) -bor ([int]$responseBytes[3])
-    return [pscustomobject]@{
-        HttpStatus = [int]$httpStatus.Trim()
-        IppStatus = $ippStatus
-        Bytes = $responseBytes
-        Text = [System.Text.Encoding]::UTF8.GetString($responseBytes)
-    }
 }
 
 function Start-WebhookServer([int]$Port, [string]$OutDir) {
@@ -682,16 +416,10 @@ try {
     $empty = Join-Path $pdfDir "empty.pdf"
     $large = Join-Path $pdfDir "large-25m.pdf"
     $oversized = Join-Path $pdfDir "oversized-11m.pdf"
-    $jpeg = Join-Path $pdfDir "tiny.jpg"
-    $pwg = Join-Path $pdfDir "tiny.pwg"
     New-Pdf $pdf1 "printdog e2e invoice-001"
     New-Pdf $pdf2 "printdog e2e invoice-002"
     [System.IO.File]::WriteAllText($txt, "not a pdf", [System.Text.Encoding]::ASCII)
     [System.IO.File]::WriteAllBytes($empty, [byte[]]@())
-    $jpegBytes = [byte[]](0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x01, 0x00, 0x48, 0x00, 0x48, 0x00, 0x00, 0xff, 0xd9)
-    $pwgBytes = [byte[]]([System.Text.Encoding]::ASCII.GetBytes("RaS2printdog-e2e-pwg-raster-placeholder"))
-    [System.IO.File]::WriteAllBytes($jpeg, $jpegBytes)
-    [System.IO.File]::WriteAllBytes($pwg, $pwgBytes)
     $largeBytes = New-Object byte[] (25 * 1024 * 1024)
     [System.Text.Encoding]::ASCII.GetBytes("%PDF-1.4`n") | ForEach-Object -Begin { $i = 0 } -Process { $largeBytes[$i++] = $_ }
     [System.IO.File]::WriteAllBytes($large, $largeBytes)
@@ -773,66 +501,6 @@ try {
     Assert ($repeat.idempotent) "repeat submit reports idempotent"
     Assert ($repeat.job.id -eq $job1Id) "repeat submit returns same job id"
     Assert ((Count-JobsByIdempotencyKey $dryConfig "idem-main-001") -eq 1) "idempotency key created one job"
-
-    $ippAttrs = Invoke-IppRequest 18642 (New-IppGetPrinterAttributesRequest) "get-printer-attributes"
-    Assert ($ippAttrs.HttpStatus -eq 200) "IPP Get-Printer-Attributes returns HTTP 200"
-    Assert ($ippAttrs.IppStatus -eq 0) "IPP Get-Printer-Attributes returns successful-ok"
-    Assert ($ippAttrs.Text.Contains("PrintDog")) "IPP printer attributes include PrintDog name"
-
-    $ippPrint = Invoke-IppRequest 18642 (New-IppPrintJobRequest $pdf1 "ipp-e2e") "print-job"
-    Assert ($ippPrint.HttpStatus -eq 200) "IPP Print-Job returns HTTP 200"
-    Assert ($ippPrint.IppStatus -eq 0) "IPP Print-Job returns successful-ok"
-    $ippProtocolJobId = Get-IppIntegerAttribute $ippPrint.Bytes "job-id"
-    $ippJob = Wait-JobByOriginalFilename $dryConfig "ipp-e2e.pdf" "completed" 20
-    $ippJobId = $ippJob.id
-    Assert (Test-Path (Join-Path $Root "dry\files\jobs\$ippJobId\ipp-e2e.pdf")) "IPP document stored under job directory"
-
-    $ippJobAttrs = Invoke-IppRequest 18642 (New-IppGetJobAttributesRequest $ippProtocolJobId) "get-job-attributes"
-    Assert ($ippJobAttrs.IppStatus -eq 0) "IPP Get-Job-Attributes returns successful-ok"
-    $ippJobs = Invoke-IppRequest 18642 (New-IppGetJobsRequest) "get-jobs"
-    Assert ($ippJobs.IppStatus -eq 0) "IPP Get-Jobs returns successful-ok"
-
-    $pdfBytes = [System.IO.File]::ReadAllBytes($pdf1)
-    $formatCases = @(
-        [pscustomobject]@{ Format = "application/pdf"; Name = "ipp-format-pdf"; DocumentName = "ipp-format-pdf.pdf"; Bytes = $pdfBytes },
-        [pscustomobject]@{ Format = "image/jpeg"; Name = "ipp-format-jpeg"; DocumentName = "ipp-format-jpeg.jpg"; Bytes = $jpegBytes },
-        [pscustomobject]@{ Format = "image/pwg-raster"; Name = "ipp-format-pwg"; DocumentName = "ipp-format-pwg.pwg"; Bytes = $pwgBytes }
-    )
-    foreach ($case in $formatCases) {
-        $validate = Invoke-IppRequest 18642 (New-IppValidateJobRequest $case.Format $case.Name) "validate-$($case.Name)"
-        Assert ($validate.IppStatus -eq 0) "IPP Validate-Job accepts $($case.Format)"
-        $print = Invoke-IppRequest 18642 (New-IppPrintJobRequestBytes $case.Bytes $case.Format $case.Name $case.DocumentName) "print-$($case.Name)"
-        Assert ($print.IppStatus -eq 0) "IPP Print-Job accepts $($case.Format)"
-        Assert-IppStoredDocument $dryConfig $case.DocumentName $case.Format $case.Bytes "IPP $($case.Format)" | Out-Null
-    }
-
-    $dryStorage = Join-Path $Root "dry\files"
-    $tmpBeforeInvalidIpp = Count-TmpUploads $dryStorage
-    $unsupportedValidate = Invoke-IppRequest 18642 (New-IppValidateJobRequest "application/postscript" "ipp-unsupported-validate") "validate-unsupported"
-    Assert ($unsupportedValidate.IppStatus -eq 0x040a) "IPP Validate-Job rejects unsupported document format"
-    $postScriptBytes = [System.Text.Encoding]::ASCII.GetBytes("%!PS-Adobe-3.0`nshowpage`n")
-    $unsupportedPrint = Invoke-IppRequest 18642 (New-IppPrintJobRequestBytes $postScriptBytes "application/postscript" "ipp-unsupported-print" "ipp-unsupported.ps") "print-unsupported"
-    Assert ($unsupportedPrint.IppStatus -eq 0x040a) "IPP Print-Job rejects unsupported document format"
-    Assert ((Count-JobsByOriginalFilename $dryConfig "ipp-unsupported.ps") -eq 0) "unsupported IPP document is not persisted as a job"
-    Assert ((Count-TmpUploads $dryStorage) -eq $tmpBeforeInvalidIpp) "unsupported IPP document leaves no tmp upload"
-
-    $emptyIppPrint = Invoke-IppRequest 18642 (New-IppPrintJobNoDocumentRequest "application/pdf" "ipp-empty" "ipp-empty.pdf") "print-empty"
-    Assert ($emptyIppPrint.IppStatus -eq 0x0400) "IPP Print-Job rejects empty document"
-    Assert ((Count-JobsByOriginalFilename $dryConfig "ipp-empty.pdf") -eq 0) "empty IPP document is not persisted as a job"
-    Assert ((Count-TmpUploads $dryStorage) -eq $tmpBeforeInvalidIpp) "empty IPP document leaves no tmp upload"
-
-    $create = Invoke-IppRequest 18642 (New-IppCreateJobRequest "application/pdf" "ipp-create-send" "ipp-create-send.pdf") "create-job"
-    Assert ($create.IppStatus -eq 0) "IPP Create-Job returns successful-ok"
-    $createdIppJobId = Get-IppIntegerAttribute $create.Bytes "job-id"
-    $send = Invoke-IppRequest 18642 (New-IppSendDocumentRequest $createdIppJobId $pdfBytes) "send-document"
-    Assert ($send.IppStatus -eq 0) "IPP Send-Document returns successful-ok"
-    Assert-IppStoredDocument $dryConfig "ipp-create-send.pdf" "application/pdf" $pdfBytes "IPP Create-Job/Send-Document" | Out-Null
-
-    $unknownSend = Invoke-IppRequest 18642 (New-IppSendDocumentRequest 999999 $jpegBytes) "send-document-unknown-job"
-    Assert ($unknownSend.IppStatus -eq 0x0406) "IPP Send-Document rejects unknown job-id"
-    Assert ((Count-TmpUploads $dryStorage) -eq $tmpBeforeInvalidIpp) "unknown IPP job-id leaves no tmp upload"
-    $unsupportedOperation = Invoke-IppRequest 18642 (New-IppUnsupportedOperationRequest) "unsupported-operation"
-    Assert ($unsupportedOperation.IppStatus -eq 0x0501) "IPP unsupported operation returns operation-not-supported"
 
     Invoke-PrintdogFailure $dryConfig @("submit", $pdf2, "--printer", "missing-printer", "--name", "bad-printer") "unknown or disabled printer" | Out-Null
 
@@ -931,13 +599,6 @@ try {
     Assert ($canceled.job.status -eq "canceled") "queued job can be canceled"
     $retried = Invoke-PrintdogJson $cancelConfig @("retry", $queuedId)
     Assert ($retried.job.status -eq "queued") "canceled job can be retried"
-    $ippQueued = Invoke-IppRequest 18644 (New-IppPrintJobRequestBytes $pdfBytes "application/pdf" "ipp-cancel" "ipp-cancel.pdf") "cancel-service-print-job"
-    Assert ($ippQueued.IppStatus -eq 0) "IPP Print-Job queues when worker is disabled"
-    $ippQueuedJobId = Get-IppIntegerAttribute $ippQueued.Bytes "job-id"
-    Wait-JobByOriginalFilename $cancelConfig "ipp-cancel.pdf" "queued" 20 | Out-Null
-    $ippCancel = Invoke-IppRequest 18644 (New-IppCancelJobRequest $ippQueuedJobId) "cancel-service-cancel-job"
-    Assert ($ippCancel.IppStatus -lt 0x0400) "IPP Cancel-Job returns successful status"
-    Wait-JobByOriginalFilename $cancelConfig "ipp-cancel.pdf" "canceled" 20 | Out-Null
     Stop-TrackedProcess $cancel
 
     Write-Step "failing command service: retries to failed"

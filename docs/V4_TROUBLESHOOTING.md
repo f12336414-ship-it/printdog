@@ -4,7 +4,7 @@
 下面找对应症状 → 跟着"先试"动作走。出现新模式就回灌到这里。
 
 适用范围：v4 路径（PrintDog V4 打印机 + filter DLL + daemon over named pipe）。
-旧 IPP 路径排错请看 `docs/WINDOWS_PRODUCTION_TEST.md`。
+旧 IPP 路径已删除；`docs/WINDOWS_PRODUCTION_TEST.md` 现在只覆盖 v4 链路。
 
 ---
 
@@ -58,11 +58,9 @@ C:\printdog\printdog.exe driver doctor
 host = "127.0.0.1"      # 只 loopback，不上 LAN
 port = 631
 
-[ipp]
-enabled = false         # v4 路径不需要 IPP，关掉避免端口与逻辑冲突
-
 [pipe]
 enabled = true          # 这就是 v4 入口
+target_printer = "default"
 
 [security]
 require_auth = false    # 个人 loopback；要 token 就改 true 但 v4_dev_install 不写 token

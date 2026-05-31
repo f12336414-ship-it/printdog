@@ -59,11 +59,11 @@ Copy-PackageFile (Join-Path $Repo "packaging\windows\print-test.ps1") (Join-Path
 Copy-PackageFile (Join-Path $Repo "packaging\windows\default-printer-bench.ps1") (Join-Path $Stage "default-printer-bench.ps1")
 Copy-PackageFile (Join-Path $Repo "packaging\windows\README.md") (Join-Path $Stage "README.md")
 Copy-PackageFile (Join-Path $Repo "printdog.example.toml") (Join-Path $Stage "printdog.example.toml")
+Copy-PackageFile (Join-Path $Repo "docs\DEPLOYMENT.md") (Join-Path $Stage "docs\DEPLOYMENT.md")
 Copy-PackageFile (Join-Path $Repo "docs\WINDOWS_PRODUCTION_TEST.md") (Join-Path $Stage "docs\WINDOWS_PRODUCTION_TEST.md")
 Copy-PackageFile (Join-Path $Repo "docs\PERFORMANCE_LOGS.md") (Join-Path $Stage "docs\PERFORMANCE_LOGS.md")
-Copy-PackageFile (Join-Path $Repo "docs\NEXT_SESSION_HANDOFF.md") (Join-Path $Stage "docs\NEXT_SESSION_HANDOFF.md")
-Copy-PackageFile (Join-Path $Repo "docs\V4_DRIVER_PLAN.md") (Join-Path $Stage "docs\V4_DRIVER_PLAN.md")
 Copy-PackageFile (Join-Path $Repo "docs\V4_DRIVER_ARCHITECTURE.md") (Join-Path $Stage "docs\V4_DRIVER_ARCHITECTURE.md")
+Copy-PackageFile (Join-Path $Repo "docs\V4_TROUBLESHOOTING.md") (Join-Path $Stage "docs\V4_TROUBLESHOOTING.md")
 
 # v4 driver tree (filter dll + INF + manifest + dev install scripts)
 Copy-PackageFile (Join-Path $Repo "target\$Configuration\printdog_filter.dll") (Join-Path $Stage "driver\printdog_filter.dll")

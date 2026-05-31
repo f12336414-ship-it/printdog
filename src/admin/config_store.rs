@@ -23,7 +23,7 @@ pub struct ConfigSummary {
     pub database_driver: String,
     pub queue_driver: String,
     pub pipe_enabled: bool,
-    pub ipp_enabled: bool,
+    pub pipe_target_printer: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -107,6 +107,7 @@ pub async fn save_capture_patch(path: &Path, patch: CaptureConfigPatch) -> Resul
 fn parse_and_validate(raw: &str) -> Result<Config> {
     let mut config: Config = toml::from_str(raw).context("failed to parse TOML")?;
     crate::validate_config(&config)?;
+    config.normalize_runtime();
     config.normalize_for_admin();
     Ok(config)
 }
@@ -126,7 +127,7 @@ fn summarize(config: &Config) -> ConfigSummary {
         database_driver: config.database.driver.clone(),
         queue_driver: config.queue.driver.clone(),
         pipe_enabled: config.pipe.enabled,
-        ipp_enabled: config.ipp.enabled,
+        pipe_target_printer: config.pipe.target_printer.clone(),
     }
 }
 
@@ -162,11 +163,6 @@ async fn write_with_backup(path: &Path, raw: &str) -> Result<SaveResult> {
     fs::write(&tmp, raw)
         .await
         .with_context(|| format!("failed to write {}", tmp.display()))?;
-    if path.exists() {
-        fs::remove_file(path)
-            .await
-            .with_context(|| format!("failed to replace {}", path.display()))?;
-    }
     fs::rename(&tmp, path)
         .await
         .with_context(|| format!("failed to publish {}", path.display()))?;

@@ -3,7 +3,6 @@ mod api;
 mod cli;
 mod config;
 mod db;
-mod ipp;
 mod maintenance;
 mod models;
 mod perf;
@@ -17,7 +16,7 @@ mod storage;
 mod webhook;
 mod worker;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use api::AppState;
 use clap::Parser;
 use cli::{Cli, Commands};
@@ -95,8 +94,8 @@ where
 
     let config = Arc::new(config);
     let queue_signal = worker::QueueSignal::new();
-    let jobs = JobService::new(db.clone(), config.clone());
     let limits = runtime::LimitGuards::from_config(&config.limits);
+    let jobs = JobService::new(db.clone(), config.clone(), limits.clone());
     tracing::info!(
         max_inflight_uploads = config.limits.max_inflight_uploads,
         max_concurrent_pipe_accepts = config.limits.max_concurrent_pipe_accepts,
@@ -108,15 +107,14 @@ where
         config: config.clone(),
         config_path: Arc::new(config_path),
         jobs,
-        ipp: ipp::IppRuntime::new(),
         queue_signal: queue_signal.clone(),
-        limits: limits.clone(),
     };
 
     let _worker = if config.worker.enabled {
         Some(worker::spawn(
             db.clone(),
             config.clone(),
+            limits.clone(),
             queue_signal.clone(),
         ))
     } else {
@@ -212,6 +210,10 @@ pub(crate) fn validate_config(config: &Config) -> Result<()> {
         if command.program.trim().is_empty() {
             return Err(anyhow!("print.command.program is required"));
         }
+    }
+    if let Some(url) = config.webhook.url.as_deref() {
+        webhook::validate_configured_webhook_url(url)
+            .with_context(|| "invalid webhook.url in configuration")?;
     }
     Ok(())
 }

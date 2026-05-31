@@ -192,7 +192,16 @@ fn tail_lines(path: &Path, limit: usize) -> Result<Vec<String>> {
         File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let len = file.metadata()?.len();
     let tail_len = len.min(MAX_TAIL_BYTES);
-    file.seek(SeekFrom::Start(len.saturating_sub(tail_len)))?;
+    let start = len.saturating_sub(tail_len);
+    let drop_partial_first_line = if start > 0 {
+        file.seek(SeekFrom::Start(start - 1))?;
+        let mut previous = [0_u8; 1];
+        file.read_exact(&mut previous)?;
+        previous[0] != b'\n'
+    } else {
+        false
+    };
+    file.seek(SeekFrom::Start(start))?;
     let mut buf = Vec::with_capacity(tail_len as usize);
     file.read_to_end(&mut buf)?;
     let text = String::from_utf8_lossy(&buf);
@@ -200,7 +209,7 @@ fn tail_lines(path: &Path, limit: usize) -> Result<Vec<String>> {
         .lines()
         .map(|line| line.trim_end_matches('\r').to_string())
         .collect();
-    if len > tail_len && !lines.is_empty() {
+    if drop_partial_first_line && !lines.is_empty() {
         lines.remove(0);
     }
     if lines.len() > limit {
@@ -236,6 +245,22 @@ mod tests {
         assert_eq!(result.lines.len(), 2);
         assert!(result.lines[0].text.contains("needle two"));
         assert!(result.lines[1].text.contains("needle four"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tail_lines_keeps_boundary_aligned_first_line() {
+        let root = std::env::temp_dir().join(format!("printdog-logs-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("large.log");
+        let first_tail_line = "first complete tail line\n";
+        let mut tail = first_tail_line.as_bytes().to_vec();
+        tail.resize(MAX_TAIL_BYTES as usize, b'x');
+        fs::write(&path, [b"prefix\n".as_slice(), tail.as_slice()].concat()).unwrap();
+
+        let lines = tail_lines(&path, 10).unwrap();
+
+        assert_eq!(lines.first().unwrap(), "first complete tail line");
         let _ = fs::remove_dir_all(root);
     }
 }

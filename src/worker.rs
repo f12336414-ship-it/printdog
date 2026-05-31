@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::db::Db;
 use crate::models::{Job, JobStatus};
+use crate::runtime::LimitGuards;
 use crate::{perf, print, webhook};
 use anyhow::Result;
 use std::collections::HashSet;
@@ -59,12 +60,20 @@ impl QueueSignal {
 pub fn spawn(
     db: Db,
     config: Arc<Config>,
+    limits: LimitGuards,
     queue_signal: QueueSignal,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let active_printers = Arc::new(Mutex::new(HashSet::<String>::new()));
         loop {
-            if let Err(err) = tick(db.clone(), config.clone(), active_printers.clone()).await {
+            if let Err(err) = tick(
+                db.clone(),
+                config.clone(),
+                limits.clone(),
+                active_printers.clone(),
+            )
+            .await
+            {
                 tracing::error!(error = %err, "worker tick failed");
             }
             tokio::select! {
@@ -78,6 +87,7 @@ pub fn spawn(
 async fn tick(
     db: Db,
     config: Arc<Config>,
+    limits: LimitGuards,
     active_printers: Arc<Mutex<HashSet<String>>>,
 ) -> Result<()> {
     let batch_size = config.worker.batch_size;
@@ -110,12 +120,14 @@ async fn tick(
             }
         };
 
+        let job_permit = limits.jobs_concurrent.clone().acquire_owned().await?;
         let db = db.clone();
         let config = config.clone();
         tokio::spawn(async move {
             // `_slot` releases the active_printers entry on Drop, including
             // the panic-unwind path. Keep the binding alive across the await.
             let _slot = slot;
+            let _job_permit = job_permit;
             if let Err(err) = process_job(db.clone(), config.clone(), job).await {
                 tracing::error!(error = %err, "job processing failed");
             }
@@ -142,41 +154,37 @@ async fn process_job(db: Db, config: Arc<Config>, job: Job) -> Result<()> {
         "perf worker.claim"
     );
 
-    if is_canceled(&db, &claimed.id).await? {
-        let claimed_id = claimed.id.clone();
-        db.blocking(move |db| db.cancel_current_attempt(&claimed_id))
-            .await?;
+    let claimed_id = claimed.id.clone();
+    let Some(_dispatching) = db
+        .blocking(move |db| db.mark_dispatching(&claimed_id))
+        .await?
+    else {
+        finish_if_canceled(&db, &claimed.id).await?;
         return Ok(());
-    }
+    };
 
     let claimed_id = claimed.id.clone();
-    db.blocking(move |db| db.mark_dispatching(&claimed_id))
-        .await?;
-    if is_canceled(&db, &claimed.id).await? {
-        let claimed_id = claimed.id.clone();
-        db.blocking(move |db| db.cancel_current_attempt(&claimed_id))
-            .await?;
+    let Some(printing) = db.blocking(move |db| db.mark_printing(&claimed_id)).await? else {
+        finish_if_canceled(&db, &claimed.id).await?;
         return Ok(());
-    }
-
-    let claimed_id = claimed.id.clone();
-    let printing = db.blocking(move |db| db.mark_printing(&claimed_id)).await?;
+    };
     let print_started = std::time::Instant::now();
     let result = print::dispatch(config.clone(), &printing).await;
     let print_dispatch_ms = perf::elapsed_ms(print_started);
 
-    if is_canceled(&db, &claimed.id).await? {
-        let claimed_id = claimed.id.clone();
-        db.blocking(move |db| db.cancel_current_attempt(&claimed_id))
-            .await?;
+    if finish_if_canceled(&db, &claimed.id).await? {
         return Ok(());
     }
 
     match result {
         Ok(message) => {
             tracing::info!(job_id = %claimed.id, printer = %claimed.printer, message = %message, "print job completed");
-            let claimed_id = claimed.id.clone();
-            let completed = db.blocking(move |db| db.complete_job(&claimed_id)).await?;
+            let printed_job = printing.clone();
+            let Some(completed) = db.blocking(move |db| db.complete_job(&printed_job)).await?
+            else {
+                finish_if_canceled(&db, &claimed.id).await?;
+                return Ok(());
+            };
             tracing::info!(
                 target: "printdog::perf",
                 job_id = %completed.id,
@@ -193,9 +201,13 @@ async fn process_job(db: Db, config: Arc<Config>, job: Job) -> Result<()> {
         Err(err) => {
             let error = err.to_string();
             tracing::warn!(job_id = %claimed.id, printer = %claimed.printer, error = %error, "print job attempt failed");
-            let updated = db
+            let Some(updated) = db
                 .blocking(move |db| db.fail_or_retry_job(&printing, &error))
-                .await?;
+                .await?
+            else {
+                finish_if_canceled(&db, &claimed.id).await?;
+                return Ok(());
+            };
             tracing::warn!(
                 target: "printdog::perf",
                 job_id = %updated.id,
@@ -216,7 +228,14 @@ async fn process_job(db: Db, config: Arc<Config>, job: Job) -> Result<()> {
     Ok(())
 }
 
-async fn is_canceled(db: &Db, job_id: &str) -> Result<bool> {
+async fn finish_if_canceled(db: &Db, job_id: &str) -> Result<bool> {
     let job_id = job_id.to_string();
-    Ok(db.blocking(move |db| db.get_job(&job_id)).await?.status == JobStatus::Canceled)
+    let job = db.blocking(move |db| db.get_job(&job_id)).await?;
+    if job.status == JobStatus::Canceled {
+        let job_id = job.id;
+        db.blocking(move |db| db.cancel_current_attempt(&job_id))
+            .await?;
+        return Ok(true);
+    }
+    Ok(false)
 }

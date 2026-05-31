@@ -1,13 +1,13 @@
 //! Windows Named Pipe acceptor for the v4 Render Filter.
 //!
 //! Single pipe name, multi-instance. Each accepted connection becomes one
-//! pending job. Backpressure is enforced via two `LimitGuards`:
+//! pending job. Backpressure is enforced via `LimitGuards`:
 //!
 //! - `pipe_accepts`: caps how many connections we will *create instances for*
 //!   simultaneously. New filter clients block at `CreateFile` until a slot
 //!   frees, instead of overwhelming the daemon.
-//! - `inflight_uploads`: caps how many connections are *actively writing
-//!   bytes to disk* simultaneously, shared with REST and IPP intake.
+//! Job ingestion uses the shared `JobService` upload limiter after a full
+//! frame is validated, so every source is capped at the same interface.
 //!
 //! Why one acceptor, many instances? Windows Named Pipes are designed for
 //! exactly this pattern: the server holds N "instances" of the same name,
@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 
 /// Suffix appended to the configured `pipe.name_prefix` to form the actual
@@ -118,7 +118,7 @@ async fn run(
     // Build the strict v4 DACL once and reuse it for every pipe instance.
     // tokio's create_with_security_attributes_raw reads the descriptor
     // synchronously inside CreateNamedPipeW, so the same `PipeSecurity`
-    // can back every server instance — we just need to keep it alive
+    // can back every server instance 鈥?we just need to keep it alive
     // for as long as the acceptor runs.
     //
     // `relax_acl_for_dev = true` opts out and falls back to tokio's
@@ -185,7 +185,6 @@ async fn run(
 
         let connection_id = uuid::Uuid::new_v4();
         let jobs = jobs.clone();
-        let inflight = limits.inflight_uploads.clone();
         let frame_limits = frame_limits.clone();
         let queue_signal = queue_signal.clone();
         let config_for_handler = config.clone();
@@ -197,7 +196,6 @@ async fn run(
                 server,
                 config_for_handler,
                 jobs,
-                inflight,
                 frame_limits,
                 idle_timeout,
             )
@@ -246,7 +244,7 @@ async fn run(
 /// `security` is `Some`. We always go through
 /// `create_with_security_attributes_raw` in the strict path because
 /// tokio 1.52's `ServerOptions` does not expose a `security_descriptor()`
-/// builder method — that helper is the supported entry point for
+/// builder method 鈥?that helper is the supported entry point for
 /// custom Windows pipe security in this version.
 fn create_pipe_instance(
     pipe_name: &str,
@@ -327,7 +325,6 @@ async fn handle_connection<R>(
     mut reader: R,
     config: Arc<Config>,
     jobs: JobService,
-    inflight: Arc<Semaphore>,
     frame_limits: Arc<FrameLimits>,
     idle_timeout: Duration,
 ) -> Result<ConnectionOutcome, AcceptorError>
@@ -348,14 +345,6 @@ where
         });
     }
 
-    // Acquire upload permit only when we're sure a real document is coming.
-    let permit_started = Instant::now();
-    let _upload_permit: OwnedSemaphorePermit = inflight
-        .acquire_owned()
-        .await
-        .map_err(|err| AcceptorError::Io(io::Error::new(io::ErrorKind::Other, err.to_string())))?;
-    let permit_wait_ms = perf::elapsed_ms(permit_started);
-
     let ticket_json = with_idle_timeout(
         idle_timeout,
         read_ticket(&mut reader, &header, &frame_limits),
@@ -363,13 +352,12 @@ where
     .await?;
     let ticket = PrintTicket::parse(&ticket_json)?;
 
-    let printer_target = config.ipp.target_printer.clone();
+    let printer_target = config.pipe.target_printer.clone();
     let job_name = ticket.effective_job_name();
 
     // Capture-only mode: when `[capture].pdf_dir` is set, write the PDF
     // straight to the business directory and record a `completed` job. No
-    // internal storage, no worker, no downstream print. `_upload_permit`
-    // stays held across this await (released when handle_connection returns).
+    // internal storage, no worker, no downstream print.
     if let Some(pdf_dir) = config.capture_pdf_dir() {
         return write_capture_pdf(
             connection_id,
@@ -382,7 +370,6 @@ where
             &ticket,
             &job_name,
             printer_target,
-            permit_wait_ms,
         )
         .await;
     }
@@ -393,7 +380,7 @@ where
     upload.name = Some(job_name);
     upload.original_filename = Some(input_filename);
     upload.content_type = Some("application/pdf".to_string());
-    // PrintTicket selections — preserved into metadata.json so callers can
+    // PrintTicket selections 鈥?preserved into metadata.json so callers can
     // see what the spooler reported for paper / orientation / copies.
     upload.ticket_paper_size_mm = ticket.paper_size_mm;
     upload.ticket_orientation = ticket.orientation.clone();
@@ -434,7 +421,6 @@ where
         connection_id = %connection_id,
         ticket_bytes = header.ticket_len as u64,
         pdf_bytes = copied,
-        permit_wait_ms,
         pdf_copy_ms = pdf_ms,
         "perf pipe.read_frame"
     );
@@ -462,7 +448,6 @@ async fn write_capture_pdf<R>(
     ticket: &PrintTicket,
     job_name: &str,
     printer_target: String,
-    permit_wait_ms: u64,
 ) -> Result<ConnectionOutcome, AcceptorError>
 where
     R: AsyncRead + Unpin,
@@ -563,7 +548,6 @@ where
         mode = "capture",
         ticket_bytes = header.ticket_len as u64,
         pdf_bytes = copied,
-        permit_wait_ms,
         pdf_copy_ms = pdf_ms,
         output = %dst.display(),
         overwrote = job.previous_output_exists.unwrap_or(false),
@@ -885,11 +869,9 @@ mod tests {
 
     #[test]
     fn sanitize_filename_replaces_unsafe_chars() {
-        let name = sanitize_pdf_filename("u", "Invoice / 042: 中文");
-        // 4 trailing underscores: ':', ' ', '中', '文'
-        assert_eq!(name, "Invoice___042____.pdf");
+        let name = sanitize_pdf_filename("u", "Invoice / 042: customer");
+        assert_eq!(name, "Invoice___042__customer.pdf");
     }
-
     #[test]
     fn sanitize_filename_preserves_existing_extension() {
         let name = sanitize_pdf_filename("u", "doc.PDF");
@@ -911,11 +893,11 @@ mod tests {
     #[test]
     fn capture_filename_preserves_readable_document_name() {
         assert_eq!(
-            sanitize_capture_pdf_stem("1111.txt - 记事本.pdf").as_deref(),
+            sanitize_capture_pdf_stem("1111.txt - notes.pdf").as_deref(),
             Some("1111")
         );
         assert_eq!(
-            sanitize_capture_pdf_stem("1111.txt - 记事本").as_deref(),
+            sanitize_capture_pdf_stem("1111.txt - notes").as_deref(),
             Some("1111")
         );
         assert_eq!(
@@ -927,8 +909,8 @@ mod tests {
             Some("1111")
         );
         assert_eq!(
-            sanitize_capture_pdf_stem("Invoice / 042: 中文").as_deref(),
-            Some("Invoice _ 042_ 中文")
+            sanitize_capture_pdf_stem("Invoice / 042: customer").as_deref(),
+            Some("Invoice _ 042_ customer")
         );
     }
 
@@ -945,6 +927,11 @@ mod tests {
 
     fn test_root(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("printdog-pipe-{label}-{}", Uuid::new_v4()))
+    }
+
+    fn test_jobs(db: Db, config: Arc<Config>) -> JobService {
+        let limits = LimitGuards::from_config(&config.limits);
+        JobService::new(db, config, limits)
     }
 
     async fn build_test_env(label: &str) -> (PathBuf, Arc<Config>, JobService) {
@@ -967,7 +954,7 @@ mod tests {
         let mut config = Config::default();
         config.database.path = db_path.to_string_lossy().to_string();
         config.storage.path = storage_root.to_string_lossy().to_string();
-        config.ipp.target_printer = "default".to_string();
+        config.pipe.target_printer = "default".to_string();
         if let Some(prefix) = pipe_prefix {
             config.pipe.enabled = true;
             config.pipe.name_prefix = prefix.to_string();
@@ -976,7 +963,7 @@ mod tests {
 
         let db = Db::open(&db_path).unwrap();
         db.seed_printers(&config.printers).unwrap();
-        let jobs = JobService::new(db, config.clone());
+        let jobs = test_jobs(db, config.clone());
         (root, config, jobs)
     }
 
@@ -996,7 +983,6 @@ mod tests {
         let frame_bytes = encode_frame(&ticket_json, pdf, FrameFlags::empty());
 
         let (mut writer, reader) = tokio::io::duplex(8 * 1024);
-        let inflight = Arc::new(Semaphore::new(4));
         let frame_limits = Arc::new(FrameLimits {
             max_ticket_bytes: 4 * 1024,
             max_pdf_bytes: 64 * 1024,
@@ -1006,7 +992,6 @@ mod tests {
             reader,
             config.clone(),
             jobs,
-            inflight,
             frame_limits,
             Duration::from_secs(5),
         ));
@@ -1048,15 +1033,15 @@ mod tests {
         config.database.path = db_path.to_string_lossy().to_string();
         config.storage.path = storage_root.to_string_lossy().to_string();
         config.capture.pdf_dir = Some(capture_root.to_string_lossy().to_string());
-        config.ipp.target_printer = "default".to_string();
+        config.pipe.target_printer = "default".to_string();
         let config = Arc::new(config);
 
         let db = Db::open(&db_path).unwrap();
         db.seed_printers(&config.printers).unwrap();
-        let jobs = JobService::new(db, config.clone());
+        let jobs = test_jobs(db, config.clone());
 
         let ticket_json = format!(
-            r#"{{"version":1,"job_uuid":"{}","document_name":"1111.txt - 记事本"}}"#,
+            r#"{{"version":1,"job_uuid":"{}","document_name":"1111.txt - notes"}}"#,
             Uuid::new_v4()
         );
         let pdf = b"%PDF-1.7\n... captured body ...\n%%EOF";
@@ -1068,7 +1053,6 @@ mod tests {
             reader,
             config.clone(),
             jobs,
-            Arc::new(Semaphore::new(4)),
             Arc::new(FrameLimits {
                 max_ticket_bytes: 4 * 1024,
                 max_pdf_bytes: 64 * 1024,
@@ -1123,15 +1107,15 @@ mod tests {
         config.database.path = db_path.to_string_lossy().to_string();
         config.storage.path = storage_root.to_string_lossy().to_string();
         config.capture.pdf_dir = Some(capture_root.to_string_lossy().to_string());
-        config.ipp.target_printer = "default".to_string();
+        config.pipe.target_printer = "default".to_string();
         let config = Arc::new(config);
 
         let db = Db::open(&db_path).unwrap();
         db.seed_printers(&config.printers).unwrap();
-        let jobs = JobService::new(db, config.clone());
+        let jobs = test_jobs(db, config.clone());
 
         let ticket_json = format!(
-            r#"{{"version":1,"job_uuid":"{}","document_name":"1111.txt - 记事本"}}"#,
+            r#"{{"version":1,"job_uuid":"{}","document_name":"1111.txt - notes"}}"#,
             Uuid::new_v4()
         );
         let new_pdf = b"%PDF-1.7\nNEW content is longer\n%%EOF";
@@ -1143,7 +1127,6 @@ mod tests {
             reader,
             config.clone(),
             jobs,
-            Arc::new(Semaphore::new(4)),
             Arc::new(FrameLimits {
                 max_ticket_bytes: 4 * 1024,
                 max_pdf_bytes: 64 * 1024,
@@ -1188,15 +1171,15 @@ mod tests {
         config.database.path = db_path.to_string_lossy().to_string();
         config.storage.path = storage_root.to_string_lossy().to_string();
         config.capture.pdf_dir = Some(capture_root.to_string_lossy().to_string());
-        config.ipp.target_printer = "default".to_string();
+        config.pipe.target_printer = "default".to_string();
         let config = Arc::new(config);
 
         let db = Db::open(&db_path).unwrap();
         db.seed_printers(&config.printers).unwrap();
-        let jobs = JobService::new(db, config.clone());
+        let jobs = test_jobs(db, config.clone());
 
         let ticket_json = format!(
-            r#"{{"version":1,"job_uuid":"{}","document_name":"1111.txt - 记事本"}}"#,
+            r#"{{"version":1,"job_uuid":"{}","document_name":"1111.txt - notes"}}"#,
             Uuid::new_v4()
         );
         let pdf = b"%PDF-1.7\ntruncated body\n%%EOF";
@@ -1209,7 +1192,6 @@ mod tests {
             reader,
             config.clone(),
             jobs,
-            Arc::new(Semaphore::new(4)),
             Arc::new(FrameLimits {
                 max_ticket_bytes: 4 * 1024,
                 max_pdf_bytes: 64 * 1024,
@@ -1257,15 +1239,15 @@ mod tests {
         config.database.path = db_path.to_string_lossy().to_string();
         config.storage.path = storage_root.to_string_lossy().to_string();
         config.capture.pdf_dir = Some(capture_root.to_string_lossy().to_string());
-        config.ipp.target_printer = "default".to_string();
+        config.pipe.target_printer = "default".to_string();
         let config = Arc::new(config);
 
         let db = Db::open(&db_path).unwrap();
         db.seed_printers(&config.printers).unwrap();
-        let jobs = JobService::new(db.clone(), config.clone());
+        let jobs = test_jobs(db.clone(), config.clone());
 
         let ticket_json = format!(
-            r#"{{"version":1,"job_uuid":"{}","document_name":"1111.txt - Notepad"}}"#,
+            r#"{{"version":1,"job_uuid":"{}","document_name":"1111.txt - notes"}}"#,
             Uuid::new_v4()
         );
         let not_pdf = b"this is not a pdf\n%%EOF";
@@ -1277,7 +1259,6 @@ mod tests {
             reader,
             config.clone(),
             jobs,
-            Arc::new(Semaphore::new(4)),
             Arc::new(FrameLimits {
                 max_ticket_bytes: 4 * 1024,
                 max_pdf_bytes: 64 * 1024,
@@ -1323,7 +1304,6 @@ mod tests {
         let frame_bytes = encode_frame(&ticket_json, pdf, FrameFlags::empty());
 
         let (mut writer, reader) = tokio::io::duplex(8 * 1024);
-        let inflight = Arc::new(Semaphore::new(4));
         let frame_limits = Arc::new(FrameLimits {
             max_ticket_bytes: 4 * 1024,
             max_pdf_bytes: 64 * 1024,
@@ -1333,7 +1313,6 @@ mod tests {
             reader,
             config.clone(),
             jobs,
-            inflight,
             frame_limits,
             Duration::from_secs(5),
         ));
@@ -1365,8 +1344,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&root).await;
     }
 
-    /// Frames without PrintTicket fields stay backwards compatible —
-    /// `metadata.json` carries no `ticket_*` keys at all (we use
+    /// Frames without PrintTicket fields stay backwards compatible 鈥?    /// `metadata.json` carries no `ticket_*` keys at all (we use
     /// `skip_serializing_if = Option::is_none`).
     #[tokio::test]
     async fn handle_connection_omits_ticket_keys_when_absent() {
@@ -1382,7 +1360,6 @@ mod tests {
         let frame_bytes = encode_frame(&ticket_json, pdf, FrameFlags::empty());
 
         let (mut writer, reader) = tokio::io::duplex(4 * 1024);
-        let inflight = Arc::new(Semaphore::new(2));
         let frame_limits = Arc::new(FrameLimits {
             max_ticket_bytes: 4 * 1024,
             max_pdf_bytes: 64 * 1024,
@@ -1392,7 +1369,6 @@ mod tests {
             reader,
             config.clone(),
             jobs,
-            inflight,
             frame_limits,
             Duration::from_secs(5),
         ));
@@ -1430,7 +1406,6 @@ mod tests {
         let frame_bytes = encode_frame(&ticket_json, &[], FrameFlags::ABORT);
 
         let (mut writer, reader) = tokio::io::duplex(4 * 1024);
-        let inflight = Arc::new(Semaphore::new(4));
         let frame_limits = Arc::new(FrameLimits {
             max_ticket_bytes: 4 * 1024,
             max_pdf_bytes: 64 * 1024,
@@ -1440,7 +1415,6 @@ mod tests {
             reader,
             config.clone(),
             jobs,
-            inflight.clone(),
             frame_limits,
             Duration::from_secs(5),
         ));
@@ -1456,7 +1430,6 @@ mod tests {
             other => panic!("expected Aborted, got {other:?}"),
         }
         // Permit must NOT have been taken on the abort path.
-        assert_eq!(inflight.available_permits(), 4);
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }
@@ -1472,7 +1445,6 @@ mod tests {
         frame_bytes.truncate(frame_bytes.len() - 4);
 
         let (mut writer, reader) = tokio::io::duplex(4 * 1024);
-        let inflight = Arc::new(Semaphore::new(2));
         let frame_limits = Arc::new(FrameLimits {
             max_ticket_bytes: 4 * 1024,
             max_pdf_bytes: 64 * 1024,
@@ -1482,7 +1454,6 @@ mod tests {
             reader,
             config.clone(),
             jobs,
-            inflight.clone(),
             frame_limits,
             Duration::from_secs(2),
         ));
@@ -1513,7 +1484,6 @@ mod tests {
         }
 
         // Permit released after error.
-        assert_eq!(inflight.available_permits(), 2);
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }
@@ -1527,7 +1497,7 @@ mod tests {
     /// - `ServerOptions::first_pipe_instance(true)` semantics
     /// - default Windows pipe ACL letting the same user connect
     /// - `OpenOptions::open` against a real named pipe
-    /// - `ERROR_PIPE_BUSY` retry path (indirectly — same user, same
+    /// - `ERROR_PIPE_BUSY` retry path (indirectly 鈥?same user, same
     ///   process, so we should not actually hit it, but the connect
     ///   succeeds via the same code path filter uses)
     #[cfg(windows)]

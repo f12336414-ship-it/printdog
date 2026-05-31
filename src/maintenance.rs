@@ -74,9 +74,15 @@ async fn cleanup_once(db: Db, config: Arc<Config>) -> Result<()> {
         .await?;
 
     for job in jobs {
-        storage::remove_job_dir_if_exists(&config.storage_path(), &job.id).await;
+        if let Err(err) = storage::remove_job_dir_if_exists(&config.storage_path(), &job.id).await {
+            tracing::warn!(job_id = %job.id, error = %err, "failed to remove retained terminal job files");
+            continue;
+        }
         let job_id = job.id.clone();
-        db.blocking(move |db| db.delete_job(&job_id)).await?;
+        if let Err(err) = db.blocking(move |db| db.delete_job(&job_id)).await {
+            tracing::warn!(job_id = %job.id, error = %err, "failed to delete retained terminal job row");
+            continue;
+        }
         tracing::info!(job_id = %job.id, "removed retained terminal job");
     }
 

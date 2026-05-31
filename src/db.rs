@@ -67,24 +67,16 @@ trait DbBackend: Send + Sync {
         limit: usize,
     ) -> Result<Vec<Job>>;
     fn delete_job(&self, job_id: &str) -> Result<()>;
-    fn set_status(
-        &self,
-        job_id: &str,
-        status: JobStatus,
-        message: &str,
-        details_json: Option<&str>,
-        last_error: Option<&str>,
-    ) -> Result<Job>;
     fn cancel_job(&self, job_id: &str) -> Result<Job>;
     fn retry_job(&self, job_id: &str) -> Result<Job>;
     fn recover_stale_jobs(&self, processing_timeout_secs: i64) -> Result<usize>;
     fn queued_jobs(&self, limit: usize) -> Result<Vec<Job>>;
     fn claim_job(&self, job_id: &str) -> Result<Option<Job>>;
-    fn complete_job(&self, job_id: &str) -> Result<Job>;
+    fn complete_job(&self, job: &Job) -> Result<Option<Job>>;
     fn cancel_current_attempt(&self, job_id: &str) -> Result<()>;
-    fn fail_or_retry_job(&self, job: &Job, error: &str) -> Result<Job>;
-    fn mark_dispatching(&self, job_id: &str) -> Result<Job>;
-    fn mark_printing(&self, job_id: &str) -> Result<Job>;
+    fn fail_or_retry_job(&self, job: &Job, error: &str) -> Result<Option<Job>>;
+    fn mark_dispatching(&self, job_id: &str) -> Result<Option<Job>>;
+    fn mark_printing(&self, job_id: &str) -> Result<Option<Job>>;
     fn record_webhook_delivery(&self, delivery: WebhookDeliveryRecord) -> Result<()>;
     fn enqueue_webhook_outbox(
         &self,
@@ -139,6 +131,7 @@ impl Db {
         self.backend.seed_printers(printers)
     }
 
+    #[cfg(test)]
     pub fn upsert_printer(
         &self,
         name: &str,
@@ -213,23 +206,23 @@ impl Db {
         self.backend.claim_job(job_id)
     }
 
-    pub fn complete_job(&self, job_id: &str) -> Result<Job> {
-        self.backend.complete_job(job_id)
+    pub fn complete_job(&self, job: &Job) -> Result<Option<Job>> {
+        self.backend.complete_job(job)
     }
 
     pub fn cancel_current_attempt(&self, job_id: &str) -> Result<()> {
         self.backend.cancel_current_attempt(job_id)
     }
 
-    pub fn fail_or_retry_job(&self, job: &Job, error: &str) -> Result<Job> {
+    pub fn fail_or_retry_job(&self, job: &Job, error: &str) -> Result<Option<Job>> {
         self.backend.fail_or_retry_job(job, error)
     }
 
-    pub fn mark_dispatching(&self, job_id: &str) -> Result<Job> {
+    pub fn mark_dispatching(&self, job_id: &str) -> Result<Option<Job>> {
         self.backend.mark_dispatching(job_id)
     }
 
-    pub fn mark_printing(&self, job_id: &str) -> Result<Job> {
+    pub fn mark_printing(&self, job_id: &str) -> Result<Option<Job>> {
         self.backend.mark_printing(job_id)
     }
 
@@ -1001,28 +994,24 @@ impl DbBackend for RedbBackend {
         Ok(())
     }
 
-    fn set_status(
-        &self,
-        job_id: &str,
-        status: JobStatus,
-        message: &str,
-        details_json: Option<&str>,
-        last_error: Option<&str>,
-    ) -> Result<Job> {
+    fn cancel_job(&self, job_id: &str) -> Result<Job> {
         let _guard = self.write_guard()?;
         let tx = self.db.begin_write()?;
-        let job =
-            Self::set_status_in_write_tx(&tx, job_id, status, message, details_json, last_error)?;
-        tx.commit()?;
-        Ok(job)
-    }
-
-    fn cancel_job(&self, job_id: &str) -> Result<Job> {
-        let job = self.get_job(job_id)?;
+        let job = Self::get_job_in_write_tx(&tx, job_id)?;
         if job.status.is_terminal() {
+            tx.commit()?;
             return Ok(job);
         }
-        self.set_status(job_id, JobStatus::Canceled, "job canceled", None, None)
+        let job = Self::set_status_in_write_tx(
+            &tx,
+            job_id,
+            JobStatus::Canceled,
+            "job canceled",
+            None,
+            None,
+        )?;
+        tx.commit()?;
+        Ok(job)
     }
 
     fn retry_job(&self, job_id: &str) -> Result<Job> {
@@ -1091,10 +1080,7 @@ impl DbBackend for RedbBackend {
         let tx = self.db.begin_write()?;
         let mut job = match Self::get_job_in_write_tx(&tx, job_id) {
             Ok(job) if job.status == JobStatus::Queued => job,
-            Ok(_) | Err(_) => {
-                tx.commit()?;
-                return Ok(None);
-            }
+            Ok(_) | Err(_) => return Ok(None),
         };
         let timestamp = format_time(now());
         Self::remove_job_indexes(&tx, &job)?;
@@ -1137,20 +1123,27 @@ impl DbBackend for RedbBackend {
         Ok(Some(job))
     }
 
-    fn complete_job(&self, job_id: &str) -> Result<Job> {
+    fn complete_job(&self, job: &Job) -> Result<Option<Job>> {
         let _guard = self.write_guard()?;
         let tx = self.db.begin_write()?;
-        Self::finish_attempt_in_write_tx(&tx, job_id, JobStatus::Completed, None)?;
+        let current = Self::get_job_in_write_tx(&tx, job.id.as_str())?;
+        if current.status.is_terminal()
+            || current.status == JobStatus::Canceled
+            || current.attempts != job.attempts
+        {
+            return Ok(None);
+        }
+        Self::finish_attempt_in_write_tx(&tx, job.id.as_str(), JobStatus::Completed, None)?;
         let job = Self::set_status_in_write_tx(
             &tx,
-            job_id,
+            &job.id,
             JobStatus::Completed,
             "job completed",
             None,
             None,
         )?;
         tx.commit()?;
-        Ok(job)
+        Ok(Some(job))
     }
 
     fn cancel_current_attempt(&self, job_id: &str) -> Result<()> {
@@ -1166,19 +1159,23 @@ impl DbBackend for RedbBackend {
         Ok(())
     }
 
-    fn fail_or_retry_job(&self, job: &Job, error: &str) -> Result<Job> {
+    fn fail_or_retry_job(&self, job: &Job, error: &str) -> Result<Option<Job>> {
         let _guard = self.write_guard()?;
         let tx = self.db.begin_write()?;
+        let current = Self::get_job_in_write_tx(&tx, job.id.as_str())?;
+        if current.status != JobStatus::Printing || current.attempts != job.attempts {
+            return Ok(None);
+        }
         Self::finish_attempt_in_write_tx(&tx, job.id.as_str(), JobStatus::Failed, Some(error))?;
         let details = serde_json::json!({
-            "attempt": job.attempts,
-            "max_attempts": job.max_attempts
+            "attempt": current.attempts,
+            "max_attempts": current.max_attempts
         })
         .to_string();
-        let updated = if job.attempts < job.max_attempts {
+        let updated = if current.attempts < current.max_attempts {
             Self::set_status_in_write_tx(
                 &tx,
-                &job.id,
+                &current.id,
                 JobStatus::Queued,
                 "print attempt failed; job queued for retry",
                 Some(&details),
@@ -1187,7 +1184,7 @@ impl DbBackend for RedbBackend {
         } else {
             Self::set_status_in_write_tx(
                 &tx,
-                &job.id,
+                &current.id,
                 JobStatus::Failed,
                 "job failed",
                 Some(&details),
@@ -1195,27 +1192,45 @@ impl DbBackend for RedbBackend {
             )?
         };
         tx.commit()?;
-        Ok(updated)
+        Ok(Some(updated))
     }
 
-    fn mark_dispatching(&self, job_id: &str) -> Result<Job> {
-        self.set_status(
+    fn mark_dispatching(&self, job_id: &str) -> Result<Option<Job>> {
+        let _guard = self.write_guard()?;
+        let tx = self.db.begin_write()?;
+        let current = Self::get_job_in_write_tx(&tx, job_id)?;
+        if current.status != JobStatus::Processing {
+            return Ok(None);
+        }
+        let job = Self::set_status_in_write_tx(
+            &tx,
             job_id,
             JobStatus::Dispatching,
             "dispatching to print adapter",
             None,
             None,
-        )
+        )?;
+        tx.commit()?;
+        Ok(Some(job))
     }
 
-    fn mark_printing(&self, job_id: &str) -> Result<Job> {
-        self.set_status(
+    fn mark_printing(&self, job_id: &str) -> Result<Option<Job>> {
+        let _guard = self.write_guard()?;
+        let tx = self.db.begin_write()?;
+        let current = Self::get_job_in_write_tx(&tx, job_id)?;
+        if current.status != JobStatus::Dispatching {
+            return Ok(None);
+        }
+        let job = Self::set_status_in_write_tx(
+            &tx,
             job_id,
             JobStatus::Printing,
             "print command started",
             None,
             None,
-        )
+        )?;
+        tx.commit()?;
+        Ok(Some(job))
     }
 
     fn record_webhook_delivery(&self, delivery: WebhookDeliveryRecord) -> Result<()> {
@@ -1764,7 +1779,10 @@ mod tests {
         let backend = backend_with_default_printer(&db_path);
         backend.create_job(create_job_record("job_done")).unwrap();
         backend.claim_job("job_done").unwrap().unwrap();
-        backend.complete_job("job_done").unwrap();
+        backend.mark_dispatching("job_done").unwrap().unwrap();
+        backend.mark_printing("job_done").unwrap().unwrap();
+        let printing = backend.get_job("job_done").unwrap();
+        backend.complete_job(&printing).unwrap().unwrap();
 
         insert_stale_inflight_candidate(&backend, "job_done");
 
@@ -1806,6 +1824,98 @@ mod tests {
             backend.get_job("job_equal").unwrap().status,
             JobStatus::Queued
         );
+
+        drop(backend);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn canceled_job_is_not_revived_by_inflight_transitions() {
+        let db_path = temp_db_path();
+        let backend = backend_with_default_printer(&db_path);
+        backend.create_job(create_job_record("job_cancel")).unwrap();
+        let claimed = backend.claim_job("job_cancel").unwrap().unwrap();
+        backend.cancel_job("job_cancel").unwrap();
+
+        assert!(backend.mark_dispatching("job_cancel").unwrap().is_none());
+        assert!(
+            backend
+                .fail_or_retry_job(&claimed, "printer failed")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            backend.get_job("job_cancel").unwrap().status,
+            JobStatus::Canceled
+        );
+
+        drop(backend);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn canceled_printing_job_is_not_completed_late() {
+        let db_path = temp_db_path();
+        let backend = backend_with_default_printer(&db_path);
+        backend
+            .create_job(create_job_record("job_late_cancel"))
+            .unwrap();
+        backend.claim_job("job_late_cancel").unwrap().unwrap();
+        backend
+            .mark_dispatching("job_late_cancel")
+            .unwrap()
+            .unwrap();
+        backend.mark_printing("job_late_cancel").unwrap().unwrap();
+        backend.cancel_job("job_late_cancel").unwrap();
+
+        let printing = Job {
+            status: JobStatus::Printing,
+            ..backend.get_job("job_late_cancel").unwrap()
+        };
+        assert!(backend.complete_job(&printing).unwrap().is_none());
+        assert_eq!(
+            backend.get_job("job_late_cancel").unwrap().status,
+            JobStatus::Canceled
+        );
+
+        drop(backend);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn successful_stale_print_completes_requeued_same_attempt() {
+        let db_path = temp_db_path();
+        let backend = backend_with_default_printer(&db_path);
+        backend
+            .create_job(create_job_record("job_stale_success"))
+            .unwrap();
+        backend.claim_job("job_stale_success").unwrap().unwrap();
+        backend
+            .mark_dispatching("job_stale_success")
+            .unwrap()
+            .unwrap();
+        let printing = backend.mark_printing("job_stale_success").unwrap().unwrap();
+        force_job_updated_at(
+            &backend,
+            "job_stale_success",
+            Utc::now() - ChronoDuration::seconds(30),
+        );
+
+        assert_eq!(
+            backend
+                .recover_stale_jobs_before(Utc::now() - ChronoDuration::seconds(1))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            backend.get_job("job_stale_success").unwrap().status,
+            JobStatus::Queued
+        );
+
+        let completed = backend.complete_job(&printing).unwrap().unwrap();
+
+        assert_eq!(completed.status, JobStatus::Completed);
+        assert!(backend.queued_jobs(10).unwrap().is_empty());
 
         drop(backend);
         let _ = fs::remove_file(db_path);

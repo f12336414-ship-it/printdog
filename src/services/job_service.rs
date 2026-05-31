@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::db::Db;
 use crate::models::{CreateCaptureJobRecord, CreateJobRecord, Job, JobStatus, now};
+use crate::runtime::LimitGuards;
 use crate::{perf, storage, webhook};
 use anyhow::anyhow;
 use serde::Serialize;
@@ -14,11 +15,12 @@ use tokio::io::AsyncReadExt;
 pub struct JobService {
     db: Db,
     config: Arc<Config>,
+    limits: LimitGuards,
 }
 
 impl JobService {
-    pub fn new(db: Db, config: Arc<Config>) -> Self {
-        Self { db, config }
+    pub fn new(db: Db, config: Arc<Config>, limits: LimitGuards) -> Self {
+        Self { db, config, limits }
     }
 
     pub fn new_upload(&self, idempotency_key: Option<String>) -> PendingJobUpload {
@@ -57,11 +59,20 @@ impl JobService {
 
     pub async fn create_job(
         &self,
-        upload: PendingJobUpload,
+        mut upload: PendingJobUpload,
     ) -> Result<CreateJobOutcome, JobServiceError> {
         let total_started = Instant::now();
         let incoming_job_id = upload.job_id.clone();
         let incoming_size_bytes = upload.size_bytes;
+        let permit_started = Instant::now();
+        let _upload_permit = self
+            .limits
+            .inflight_uploads
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|err| JobServiceError::Internal(anyhow!("upload limiter is closed: {err}")))?;
+        let permit_wait_ms = perf::elapsed_ms(permit_started);
         let storage_root = self.config.storage_path();
         let ensure_layout_started = Instant::now();
         storage::ensure_layout(&storage_root).await?;
@@ -74,6 +85,7 @@ impl JobService {
                 target: "printdog::perf",
                 job_id = %incoming_job_id,
                 size_bytes = incoming_size_bytes,
+                permit_wait_ms,
                 ensure_layout_ms,
                 validate_ms = perf::elapsed_ms(validate_started),
                 total_ms = perf::elapsed_ms(total_started),
@@ -81,6 +93,26 @@ impl JobService {
                 "perf job.create"
             );
             return Err(err);
+        }
+        if let Some(url) = upload.webhook_url.as_deref() {
+            match webhook::validate_webhook_url(url) {
+                Ok(url) => upload.webhook_url = Some(url),
+                Err(err) => {
+                    storage::remove_file_if_exists(&upload.tmp_path).await;
+                    tracing::warn!(
+                        target: "printdog::perf",
+                        job_id = %incoming_job_id,
+                        size_bytes = incoming_size_bytes,
+                        permit_wait_ms,
+                        ensure_layout_ms,
+                        validate_ms = perf::elapsed_ms(validate_started),
+                        total_ms = perf::elapsed_ms(total_started),
+                        error = %err,
+                        "perf job.create"
+                    );
+                    return Err(JobServiceError::bad_request(err));
+                }
+            }
         }
         let validate_ms = perf::elapsed_ms(validate_started);
 
@@ -103,6 +135,7 @@ impl JobService {
                 job_id = %incoming_job_id,
                 printer = %printer,
                 size_bytes = incoming_size_bytes,
+                permit_wait_ms,
                 ensure_layout_ms,
                 validate_ms,
                 printer_check_ms = perf::elapsed_ms(printer_check_started),
@@ -133,6 +166,7 @@ impl JobService {
                         printer = %existing.printer,
                         idempotent = true,
                         size_bytes = existing.size_bytes,
+                        permit_wait_ms,
                         ensure_layout_ms,
                         validate_ms,
                         printer_check_ms,
@@ -153,6 +187,7 @@ impl JobService {
                         job_id = %incoming_job_id,
                         printer = %printer,
                         size_bytes = incoming_size_bytes,
+                        permit_wait_ms,
                         ensure_layout_ms,
                         validate_ms,
                         printer_check_ms,
@@ -203,6 +238,7 @@ impl JobService {
                     job_id = %incoming_job_id,
                     printer = %printer,
                     size_bytes = incoming_size_bytes,
+                    permit_wait_ms,
                     ensure_layout_ms,
                     validate_ms,
                     printer_check_ms,
@@ -240,6 +276,7 @@ impl JobService {
                     printer = %job.printer,
                     idempotent = false,
                     size_bytes = job.size_bytes,
+                    permit_wait_ms,
                     ensure_layout_ms,
                     validate_ms,
                     printer_check_ms,
@@ -253,7 +290,7 @@ impl JobService {
             }
             Err(err) => {
                 let db_create_ms = perf::elapsed_ms(db_create_started);
-                storage::remove_job_dir_if_exists(&storage_root, &job_id).await;
+                let _ = storage::remove_job_dir_if_exists(&storage_root, &job_id).await;
                 if let Some(key) = upload.idempotency_key.as_deref() {
                     let key = key.to_string();
                     let idempotency_retry_started = Instant::now();
@@ -269,6 +306,7 @@ impl JobService {
                             printer = %existing.printer,
                             idempotent = true,
                             size_bytes = existing.size_bytes,
+                            permit_wait_ms,
                             ensure_layout_ms,
                             validate_ms,
                             printer_check_ms,
@@ -287,6 +325,7 @@ impl JobService {
                     job_id = %incoming_job_id,
                     printer = %printer,
                     size_bytes = incoming_size_bytes,
+                    permit_wait_ms,
                     ensure_layout_ms,
                     validate_ms,
                     printer_check_ms,
@@ -383,6 +422,19 @@ impl JobService {
         &self,
         input: CaptureJobInput,
     ) -> Result<Job, JobServiceError> {
+        let _upload_permit = self
+            .limits
+            .inflight_uploads
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|err| JobServiceError::Internal(anyhow!("upload limiter is closed: {err}")))?;
+        let webhook_url = input
+            .webhook_url
+            .as_deref()
+            .map(webhook::validate_webhook_url)
+            .transpose()
+            .map_err(JobServiceError::bad_request)?;
         let record = CreateCaptureJobRecord {
             id: input.job_id,
             name: input.name,
@@ -397,7 +449,7 @@ impl JobService {
             previous_output_modified_at: input.previous_output_modified_at,
             source_job_name: input.source_job_name,
             source_document_name: input.source_document_name,
-            webhook_url: input.webhook_url,
+            webhook_url,
         };
         let job = self
             .db
@@ -479,7 +531,7 @@ pub struct PendingJobUpload {
     pub wrote_file: bool,
     /// PrintTicket-derived fields. Populated by the v4 pipe acceptor from
     /// `PrintTicket` it parses out of the wire frame; left as `None` for
-    /// IPP / API uploads that don't carry a PrintTicket. Persisted into
+    /// REST/API uploads that don't carry a PrintTicket. Persisted into
     /// `metadata.json` alongside the rest of `UploadMetadata` so callers
     /// can introspect what the spooler told us about the user's paper /
     /// orientation / copies selection.
@@ -655,7 +707,7 @@ struct UploadMetadata {
     webhook_url: Option<String>,
     submitted_at: String,
     /// PrintTicket-derived fields, only populated for v4 pipe uploads.
-    /// `skip_serializing_if = Option::is_none` keeps the IPP-only case
+    /// `skip_serializing_if = Option::is_none` keeps API-only jobs
     /// from gaining empty fields in `metadata.json`.
     #[serde(skip_serializing_if = "Option::is_none")]
     ticket_paper_size_mm: Option<[f64; 2]>,
@@ -674,6 +726,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::db::Db;
+    use crate::runtime::LimitGuards;
     use uuid::Uuid;
 
     #[tokio::test]
@@ -760,8 +813,10 @@ mod tests {
         let mut config = Config::default();
         config.database.path = db_path.to_string_lossy().to_string();
         config.storage.path = storage_root.to_string_lossy().to_string();
-        config.webhook.url = Some("http://127.0.0.1:9/hook".to_string());
-        let service = JobService::new(db.clone(), Arc::new(config));
+        config.webhook.url = Some("https://example.com/hook".to_string());
+        let config = Arc::new(config);
+        let limits = LimitGuards::from_config(&config.limits);
+        let service = JobService::new(db.clone(), config, limits);
 
         let job = service
             .create_completed_capture_job(CaptureJobInput {
@@ -800,7 +855,9 @@ mod tests {
         config.storage.path = storage_root.to_string_lossy().to_string();
         config.local_file.enabled = true;
         config.local_file.allowed_roots = allowed_roots.to_vec();
-        JobService::new(db, Arc::new(config))
+        let config = Arc::new(config);
+        let limits = LimitGuards::from_config(&config.limits);
+        JobService::new(db, config, limits)
     }
 
     fn test_root(name: &str) -> PathBuf {

@@ -9,13 +9,11 @@ use tokio::sync::Semaphore;
 /// here, do not introduce a parallel counter elsewhere.
 #[derive(Clone)]
 pub struct LimitGuards {
-    /// Cap on concurrent inbound upload streams (REST + IPP + pipe).
+    /// Cap on concurrent inbound upload streams (REST + named pipe).
     pub inflight_uploads: Arc<Semaphore>,
     /// Cap on concurrent v4 driver pipe connections being accepted.
     pub pipe_accepts: Arc<Semaphore>,
-    /// Reserved for V4 P3 worker rate limiting; kept here so that limit
-    /// caps stay in one struct from day one.
-    #[allow(dead_code)]
+    /// Cap on concurrently running worker print jobs.
     pub jobs_concurrent: Arc<Semaphore>,
 }
 

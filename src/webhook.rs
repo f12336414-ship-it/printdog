@@ -1,28 +1,37 @@
 use crate::config::Config;
 use crate::db::Db;
 use crate::models::{Job, WebhookDeliveryRecord, WebhookOutboxItem};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use chrono::{Duration as ChronoDuration, Utc};
+use futures_util::StreamExt;
+use hmac::{Hmac, Mac};
 use reqwest::Client;
+use reqwest::Url;
 use reqwest::header::CONTENT_TYPE;
+use reqwest::redirect::Policy;
 use serde::Serialize;
+use sha2::Sha256;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
+
+const MAX_WEBHOOK_RESPONSE_BODY_BYTES: usize = 4096;
 
 pub async fn enqueue_terminal_delivery(db: Db, config: Arc<Config>, job: Job) -> Result<()> {
     if !job.status.is_terminal() {
         return Ok(());
     }
 
-    let Some(url) = job
-        .webhook_url
-        .clone()
-        .or_else(|| config.webhook.url.clone())
-    else {
+    let url = if let Some(url) = job.webhook_url.clone() {
+        validate_webhook_url(&url)?
+    } else if let Some(url) = config.webhook.url.clone() {
+        validate_configured_webhook_url(&url)?
+    } else {
         return Ok(());
     };
-
     let event = job.status.as_str().to_string();
     let payload = WebhookPayload {
         event: event.clone(),
@@ -63,11 +72,12 @@ async fn deliver_due(db: Db, config: Arc<Config>) -> Result<()> {
 
     let client = Client::builder()
         .timeout(Duration::from_secs(config.webhook.timeout_secs.max(1)))
+        .redirect(Policy::none())
         .build()
         .context("failed to build webhook client")?;
 
     for item in items {
-        if let Err(err) = deliver_item(&client, db.clone(), item).await {
+        if let Err(err) = deliver_item(&client, db.clone(), config.clone(), item).await {
             tracing::warn!(error = %err, "webhook delivery item failed");
         }
     }
@@ -75,26 +85,34 @@ async fn deliver_due(db: Db, config: Arc<Config>) -> Result<()> {
     Ok(())
 }
 
-async fn deliver_item(client: &Client, db: Db, item: WebhookOutboxItem) -> Result<()> {
+async fn deliver_item(
+    client: &Client,
+    db: Db,
+    config: Arc<Config>,
+    item: WebhookOutboxItem,
+) -> Result<()> {
     let attempt = item.attempts + 1;
-    let result = client
+    let mut request = client
         .post(&item.url)
         .header(CONTENT_TYPE, "application/json")
-        .body(item.payload_json.clone())
-        .send()
-        .await;
+        .body(item.payload_json.clone());
+    if let Some(signature) = signature_header(&config, &item.payload_json) {
+        request = request.header("X-Printdog-Signature", signature);
+    }
+    let result = request.send().await;
+    let redacted_url = redact_url(&item.url);
 
     match result {
         Ok(response) => {
             let status = response.status();
-            let body = truncate(response.text().await.unwrap_or_default(), 4096);
+            let body = read_limited_response_body(response, MAX_WEBHOOK_RESPONSE_BODY_BYTES).await;
             let success = status.is_success();
             let status_code = status.as_u16() as i64;
 
             let delivery = WebhookDeliveryRecord {
                 job_id: item.job_id.clone(),
                 event: item.event.clone(),
-                url: item.url.clone(),
+                url: redacted_url,
                 attempt,
                 status_code: Some(status_code),
                 response_body: Some(body),
@@ -117,11 +135,11 @@ async fn deliver_item(client: &Client, db: Db, item: WebhookOutboxItem) -> Resul
             }
         }
         Err(err) => {
-            let error = err.to_string();
+            let error = err.to_string().replace(&item.url, &redact_url(&item.url));
             let delivery = WebhookDeliveryRecord {
                 job_id: item.job_id.clone(),
                 event: item.event.clone(),
-                url: item.url.clone(),
+                url: redacted_url,
                 attempt,
                 status_code: None,
                 response_body: None,
@@ -142,13 +160,15 @@ async fn schedule_retry_or_fail(
     attempt: i64,
     error: String,
 ) -> Result<()> {
-    if attempt >= item.max_attempts {
+    let max_attempts = item.max_attempts.max(1);
+    if attempt >= max_attempts {
         db.blocking(move |db| db.mark_webhook_outbox_failed(item.id, attempt, &error))
             .await?;
         return Ok(());
     }
 
-    let next_attempt_at = Utc::now() + ChronoDuration::seconds(backoff_secs(attempt));
+    let next_attempt_at =
+        Utc::now() + ChronoDuration::seconds(backoff_secs(attempt) + jitter_secs(item.id, attempt));
     db.blocking(move |db| db.mark_webhook_outbox_retry(item.id, attempt, next_attempt_at, &error))
         .await
 }
@@ -163,9 +183,203 @@ fn backoff_secs(attempt: i64) -> i64 {
     2_i64.pow(attempt.clamp(1, 6) as u32)
 }
 
-fn truncate(value: String, max_chars: usize) -> String {
-    if value.chars().count() <= max_chars {
-        return value;
+fn jitter_secs(item_id: i64, attempt: i64) -> i64 {
+    let base = backoff_secs(attempt).max(1);
+    let mut hasher = DefaultHasher::new();
+    item_id.hash(&mut hasher);
+    attempt.hash(&mut hasher);
+    (hasher.finish() % base as u64) as i64
+}
+
+pub fn validate_webhook_url(value: &str) -> Result<String> {
+    validate_webhook_url_with_host_policy(value, HostPolicy::RejectInternal)
+}
+
+pub fn validate_configured_webhook_url(value: &str) -> Result<String> {
+    validate_webhook_url_with_host_policy(value, HostPolicy::AllowInternal)
+}
+
+#[derive(Clone, Copy)]
+enum HostPolicy {
+    RejectInternal,
+    AllowInternal,
+}
+
+fn validate_webhook_url_with_host_policy(value: &str, host_policy: HostPolicy) -> Result<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("webhook URL is empty"));
     }
-    value.chars().take(max_chars).collect()
+    let mut url = Url::parse(trimmed).context("invalid webhook URL")?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(anyhow!("webhook URL must use http or https"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(anyhow!("webhook URL must not include userinfo credentials"));
+    }
+    if url.query().is_some() {
+        return Err(anyhow!(
+            "webhook URL query strings are not accepted; use X-Printdog-Signature for authentication"
+        ));
+    }
+    let Some(host) = url.host_str() else {
+        return Err(anyhow!("webhook URL must include a host"));
+    };
+    if matches!(host_policy, HostPolicy::RejectInternal)
+        && (host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost"))
+    {
+        return Err(anyhow!("webhook URL host must not be localhost"));
+    }
+    let host_for_ip = host.trim_start_matches('[').trim_end_matches(']');
+    if matches!(host_policy, HostPolicy::RejectInternal)
+        && let Ok(addr) = host_for_ip.parse::<IpAddr>()
+    {
+        match addr {
+            IpAddr::V4(addr) if ipv4_is_forbidden(addr) => {
+                return Err(anyhow!(
+                    "webhook URL host must not be loopback, private, or link-local"
+                ));
+            }
+            IpAddr::V6(addr) if ipv6_is_forbidden(addr) => {
+                return Err(anyhow!(
+                    "webhook URL host must not be loopback, private, or link-local"
+                ));
+            }
+            _ => {}
+        }
+    }
+    url.set_fragment(None);
+    Ok(url.to_string())
+}
+
+async fn read_limited_response_body(response: reqwest::Response, max_bytes: usize) -> String {
+    let mut stream = response.bytes_stream();
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            break;
+        };
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = remaining.min(chunk.len());
+        out.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn signature_header(config: &Config, payload: &str) -> Option<String> {
+    let secret = config
+        .webhook
+        .signing_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let timestamp = Utc::now().timestamp();
+    let signed_payload = format!("{timestamp}.{payload}");
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).ok()?;
+    mac.update(signed_payload.as_bytes());
+    let digest = mac.finalize().into_bytes();
+    Some(format!("t={timestamp},v1={}", hex_lower(&digest)))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn redact_url(value: &str) -> String {
+    let Ok(mut url) = Url::parse(value) else {
+        return "<invalid webhook url>".to_string();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    if url.query().is_some() {
+        url.set_query(Some("<redacted>"));
+    }
+    url.to_string()
+}
+
+fn ipv4_is_forbidden(addr: Ipv4Addr) -> bool {
+    addr.is_loopback()
+        || addr.is_private()
+        || addr.is_link_local()
+        || addr.is_broadcast()
+        || addr.is_documentation()
+        || addr.is_unspecified()
+        || addr.is_multicast()
+}
+
+fn ipv6_is_forbidden(addr: Ipv6Addr) -> bool {
+    addr.is_loopback()
+        || addr.is_unspecified()
+        || addr.is_unique_local()
+        || addr.is_unicast_link_local()
+        || addr.is_multicast()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webhook_url_rejects_internal_targets_and_credentials() {
+        for url in [
+            "http://127.0.0.1/hook",
+            "http://10.0.0.1/hook",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]/hook",
+            "http://user:pass@example.com/hook",
+            "http://example.com/hook?token=secret",
+        ] {
+            assert!(validate_webhook_url(url).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn webhook_url_accepts_public_http_hosts() {
+        assert_eq!(
+            validate_webhook_url("https://example.com/hook").unwrap(),
+            "https://example.com/hook"
+        );
+    }
+
+    #[test]
+    fn configured_webhook_url_allows_operator_owned_internal_hosts() {
+        assert_eq!(
+            validate_configured_webhook_url("http://10.0.0.5/hook").unwrap(),
+            "http://10.0.0.5/hook"
+        );
+        assert_eq!(
+            validate_configured_webhook_url("http://127.0.0.1/hook").unwrap(),
+            "http://127.0.0.1/hook"
+        );
+    }
+
+    #[test]
+    fn signature_header_uses_configured_secret() {
+        let mut config = Config::default();
+        config.webhook.signing_secret = Some("secret".to_string());
+
+        let header = signature_header(&config, "{}").unwrap();
+
+        assert!(header.starts_with("t="));
+        assert!(header.contains(",v1="));
+    }
+
+    #[test]
+    fn signature_header_does_not_reuse_api_token() {
+        let mut config = Config::default();
+        config.security.api_token = Some("api-token".to_string());
+
+        assert!(signature_header(&config, "{}").is_none());
+    }
 }
