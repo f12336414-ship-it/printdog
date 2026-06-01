@@ -37,6 +37,26 @@ pub fn install(db: Db) {
     });
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnqueueLogError {
+    NotInstalled,
+    Closed,
+}
+
+pub fn enqueue(record: CreateLogRecord) -> Result<(), EnqueueLogError> {
+    let Some(sender) = current_sender() else {
+        return Err(EnqueueLogError::NotInstalled);
+    };
+    send_record(sender, record)
+}
+
+fn send_record(
+    sender: mpsc::Sender<CreateLogRecord>,
+    record: CreateLogRecord,
+) -> Result<(), EnqueueLogError> {
+    sender.send(record).map_err(|_| EnqueueLogError::Closed)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct DbLogLayer;
 
@@ -77,7 +97,7 @@ where
             connection_id: visitor.lookup_string("connection_id"),
             created_at: Some(created_at),
         };
-        if sender.send(record).is_err() {
+        if send_record(sender, record).is_err() {
             write_fallback_log(&format!(
                 "{} db_log_channel_closed message={}\n",
                 Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
