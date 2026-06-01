@@ -979,11 +979,14 @@ fn record_filter_log(log_json: &str) -> Result<(), AcceptorError> {
         connection_id,
         created_at: None,
     };
-    if let Err(err) = db_log::enqueue(record) {
-        tracing::warn!(
-            error = ?err,
-            "[printdog] dropped filter log frame because db log sink is unavailable"
-        );
+    match db_log::enqueue(record) {
+        Ok(()) | Err(db_log::EnqueueLogError::Full { .. }) => {}
+        Err(err) => {
+            tracing::warn!(
+                error = ?err,
+                "[printdog] dropped filter log frame because db log sink is unavailable"
+            );
+        }
     }
     Ok(())
 }

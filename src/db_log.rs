@@ -5,20 +5,24 @@ use serde_json::{Map, Value};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 
-static SINK: OnceLock<Mutex<Option<mpsc::Sender<CreateLogRecord>>>> = OnceLock::new();
+const LOG_QUEUE_CAPACITY: usize = 8_192;
+
+static SINK: OnceLock<Mutex<Option<mpsc::SyncSender<CreateLogRecord>>>> = OnceLock::new();
+static DROPPED_LOG_RECORDS: AtomicU64 = AtomicU64::new(0);
 
 pub fn layer() -> DbLogLayer {
     DbLogLayer
 }
 
 pub fn install(db: Db) {
-    let (tx, rx) = mpsc::channel::<CreateLogRecord>();
+    let (tx, rx) = mpsc::sync_channel::<CreateLogRecord>(LOG_QUEUE_CAPACITY);
     let slot = SINK.get_or_init(|| Mutex::new(None));
     if let Ok(mut slot) = slot.lock() {
         *slot = Some(tx);
@@ -41,6 +45,7 @@ pub fn install(db: Db) {
 pub enum EnqueueLogError {
     NotInstalled,
     Closed,
+    Full { dropped: u64 },
 }
 
 pub fn enqueue(record: CreateLogRecord) -> Result<(), EnqueueLogError> {
@@ -51,10 +56,22 @@ pub fn enqueue(record: CreateLogRecord) -> Result<(), EnqueueLogError> {
 }
 
 fn send_record(
-    sender: mpsc::Sender<CreateLogRecord>,
+    sender: mpsc::SyncSender<CreateLogRecord>,
     record: CreateLogRecord,
 ) -> Result<(), EnqueueLogError> {
-    sender.send(record).map_err(|_| EnqueueLogError::Closed)
+    match sender.try_send(record) {
+        Ok(()) => Ok(()),
+        Err(mpsc::TrySendError::Full(_)) => {
+            let dropped = DROPPED_LOG_RECORDS.fetch_add(1, Ordering::Relaxed) + 1;
+            Err(EnqueueLogError::Full { dropped })
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => Err(EnqueueLogError::Closed),
+    }
+}
+
+#[cfg(test)]
+fn dropped_log_records() -> u64 {
+    DROPPED_LOG_RECORDS.load(Ordering::Relaxed)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -97,17 +114,20 @@ where
             connection_id: visitor.lookup_string("connection_id"),
             created_at: Some(created_at),
         };
-        if send_record(sender, record).is_err() {
-            write_fallback_log(&format!(
-                "{} db_log_channel_closed message={}\n",
-                Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                meta.name()
-            ));
+        match send_record(sender, record) {
+            Ok(()) | Err(EnqueueLogError::Full { .. }) => {}
+            Err(EnqueueLogError::NotInstalled | EnqueueLogError::Closed) => {
+                write_fallback_log(&format!(
+                    "{} db_log_channel_closed message={}\n",
+                    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    meta.name()
+                ));
+            }
         }
     }
 }
 
-fn current_sender() -> Option<mpsc::Sender<CreateLogRecord>> {
+fn current_sender() -> Option<mpsc::SyncSender<CreateLogRecord>> {
     SINK.get()
         .and_then(|slot| slot.lock().ok().and_then(|slot| slot.clone()))
 }
@@ -221,4 +241,44 @@ fn trim_debug_string(value: String) -> String {
         .and_then(|v| v.strip_suffix('"'))
         .unwrap_or(&value)
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn log_record() -> CreateLogRecord {
+        CreateLogRecord {
+            source: "filter".to_string(),
+            level: "INFO".to_string(),
+            target: Some("printdog_filter".to_string()),
+            message: "filter print job timing".to_string(),
+            fields_json: None,
+            text: "filter print job timing total_ms=1".to_string(),
+            job_id: None,
+            connection_id: None,
+            created_at: None,
+        }
+    }
+
+    #[test]
+    fn send_record_reports_full_without_blocking() {
+        let (tx, _rx) = mpsc::sync_channel(0);
+        let before = dropped_log_records();
+
+        let err = send_record(tx, log_record()).unwrap_err();
+
+        assert!(matches!(err, EnqueueLogError::Full { .. }));
+        assert_eq!(dropped_log_records(), before + 1);
+    }
+
+    #[test]
+    fn send_record_reports_closed_receiver() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(rx);
+
+        let err = send_record(tx, log_record()).unwrap_err();
+
+        assert_eq!(err, EnqueueLogError::Closed);
+    }
 }
