@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use tokio::sync::watch;
-use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use windows_service::service::{
     Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
     ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
@@ -79,6 +80,7 @@ define_windows_service!(ffi_service_main, service_main);
 /// console here, so all output goes to the rolling log file.
 fn service_main(_arguments: Vec<OsString>) {
     if let Err(err) = run_service() {
+        write_service_exception_log(&err);
         tracing::error!(error = %err, "printdog service exited with error");
     }
 }
@@ -102,8 +104,7 @@ impl Default for ServiceShared {
 }
 
 fn run_service() -> Result<()> {
-    // Keep the appender guard alive for the whole service lifetime.
-    let _log_guard = init_file_logging();
+    init_service_logging();
 
     // The service is launched with `... service run --config <abs path>`.
     // Pin the working directory to the config's parent so relative paths in
@@ -232,27 +233,33 @@ fn config_path_from_args() -> Option<PathBuf> {
     None
 }
 
-/// Set up a daily-rolling file logger next to printdog.exe. The service has no
-/// console, so this is the only place its output lands.
-fn init_file_logging() -> Option<WorkerGuard> {
+/// The service has no console. Normal logs are captured by the DB layer after
+/// the database opens; startup failures are written by `write_service_exception_log`.
+fn init_service_logging() {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("printdog=info,tower_http=info"));
+    let _ = tracing_subscriber::registry()
+        .with(crate::db_log::layer())
+        .with(filter)
+        .try_init();
+}
+
+fn write_service_exception_log(err: &anyhow::Error) {
     let log_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("logs")))
         .unwrap_or_else(|| PathBuf::from("logs"));
-    if std::fs::create_dir_all(&log_dir).is_err() {
-        return None;
-    }
-    let appender = tracing_appender::rolling::daily(&log_dir, "printdog.log");
-    let (writer, guard) = tracing_appender::non_blocking(appender);
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("printdog=info,tower_http=info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .with_ansi(false)
-        .with_writer(writer)
-        .try_init();
-    Some(guard)
+    let _ = std::fs::create_dir_all(&log_dir);
+    let path = log_dir.join("printdog-service-exception.log");
+    let line = format!(
+        "{} printdog service exited with error: {err:#}\n",
+        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    );
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()));
 }
 
 fn make_status(

@@ -25,10 +25,12 @@ use crate::core::resource_guard::ResourceLimits;
 use crate::ipc::FrameFlags;
 use crate::ipc::pipe_client::{DEFAULT_PIPE_NAME, PipeClient};
 use crate::job_context::JobContext;
-use crate::pdf::{PdfBackend, PdfWriter, resolve_writer};
+use crate::pdf::{PdfBackend, PdfRenderTiming, PdfWriter, resolve_writer};
 use crate::ticket::ParsedPrintTicket;
+use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::io::Read;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Default connect timeout. If the daemon is up, the pipe should accept
 /// almost immediately; 5s gives a small grace for daemon-side acceptor
@@ -106,20 +108,25 @@ impl PrintDogFilter {
         ctx: &mut JobContext,
         xps_len: &mut usize,
     ) -> FilterResult<JobOutcome> {
-        let started = std::time::Instant::now();
+        let started = Instant::now();
 
         // Step 1: buffer XPS, accounting pages + RSS. Buffering is required
         // because the wire frame header carries `pdf_len` upfront and named
         // pipes cannot be seeked.
         tracing::info!("[printdog_filter] reading XPS input stream");
+        let xps_read_started = Instant::now();
         let xps_bytes = read_to_vec(input, &ctx.guard)?;
+        let xps_read_ms = elapsed_ms(xps_read_started);
+        let xps_sha256 = sha256_hex(&xps_bytes);
         *xps_len = xps_bytes.len();
         tracing::info!(
             xps_bytes = xps_bytes.len(),
             backend = ?self.backend,
+            elapsed_ms = xps_read_ms,
             "[printdog_filter] XPS input buffered"
         );
 
+        let ticket_started = Instant::now();
         if ctx
             .document_name
             .as_deref()
@@ -136,20 +143,37 @@ impl PrintDogFilter {
 
         let ticket_json = build_ticket_json(ctx);
         let ticket_bytes = ticket_json.as_bytes();
+        let ticket_ms = elapsed_ms(ticket_started);
         tracing::info!(
             ticket_bytes = ticket_bytes.len(),
             copies = ?ctx.ticket.copies,
             orientation = ?ctx.ticket.orientation,
             paper_w_mm = ?ctx.ticket.paper_width_mm,
             paper_h_mm = ?ctx.ticket.paper_height_mm,
+            elapsed_ms = ticket_ms,
             "[printdog_filter] ticket prepared"
         );
 
-        // Step 2 + 3: resolve backend, render PDF to Vec<u8>.
-        let mut writer = resolve_writer(self.backend)?;
-        let pdf_bytes = render_pdf(writer.as_mut(), &xps_bytes, &ctx.ticket)?;
+        // Step 2 + 3: render PDF to Vec<u8>. When the Windows pipeline has
+        // already run PDFRenderFilter.dll, our input stream is PDF and should
+        // bypass all legacy XPS backends, including MuPDF.
+        let render_started = Instant::now();
+        let (rendered, backend_resolve_ms) =
+            if let Some(rendered) = render_pdf_passthrough(&xps_bytes) {
+                (rendered, 0)
+            } else {
+                let backend_resolve_started = Instant::now();
+                let mut writer = resolve_writer(self.backend)?;
+                let backend_resolve_ms = elapsed_ms(backend_resolve_started);
+                let rendered = render_pdf(writer.as_mut(), &xps_bytes, &ctx.ticket)?;
+                (rendered, backend_resolve_ms)
+            };
+        let pdf_render_ms = elapsed_ms(render_started);
+        let pdf_sha256 = sha256_hex(&rendered.bytes);
         tracing::info!(
-            pdf_bytes = pdf_bytes.len(),
+            pdf_bytes = rendered.bytes.len(),
+            backend_resolve_ms,
+            elapsed_ms = pdf_render_ms,
             "[printdog_filter] PDF body rendered"
         );
 
@@ -162,11 +186,12 @@ impl PrintDogFilter {
             capture::write_diagnostics(&ctx.job_uuid, &xps_bytes, &ticket_json);
         }
         let pruned = capture::prune_log_dir();
+        let capture_ms = elapsed_ms(capture_started);
         tracing::info!(
             target: "printdog::perf",
             diagnostics_enabled,
             pruned,
-            capture_ms = capture_started.elapsed().as_millis() as u64,
+            capture_ms,
             "[printdog_filter] capture maintenance completed"
         );
 
@@ -176,28 +201,87 @@ impl PrintDogFilter {
             connect_timeout_ms = self.connect_timeout.as_millis() as u64,
             "[printdog_filter] connecting daemon pipe"
         );
+        let pipe_connect_started = Instant::now();
         let mut pipe = PipeClient::connect(&self.pipe_name, self.connect_timeout)?;
-        tracing::info!("[printdog_filter] daemon pipe connected");
+        let pipe_connect_ms = elapsed_ms(pipe_connect_started);
+        tracing::info!(
+            elapsed_ms = pipe_connect_ms,
+            "[printdog_filter] daemon pipe connected"
+        );
 
+        let pipe_write_started = Instant::now();
         pipe.write_header(
             FrameFlags::empty(),
             ticket_bytes.len() as u32,
-            pdf_bytes.len() as u64,
+            rendered.bytes.len() as u64,
         )?;
         pipe.write_ticket(ticket_bytes)?;
-        for chunk in pdf_bytes.chunks(PIPE_CHUNK_BYTES) {
+        for chunk in rendered.bytes.chunks(PIPE_CHUNK_BYTES) {
             pipe.write_pdf_chunk(chunk)?;
         }
         pipe.write_trailer()?;
+        let pipe_write_ms = elapsed_ms(pipe_write_started);
+        let total_ms = elapsed_ms(started);
+        let pipe_bytes_written = pipe.bytes_written();
         tracing::info!(
-            body_bytes = pdf_bytes.len() as u64,
-            pipe_bytes_written = pipe.bytes_written(),
+            body_bytes = rendered.bytes.len() as u64,
+            pipe_bytes_written,
+            elapsed_ms = pipe_write_ms,
             "[printdog_filter] frame written"
         );
+        tracing::info!(
+            target: "printdog::perf",
+            job_uuid = %ctx.job_uuid,
+            document_name = ?ctx.document_name,
+            backend = ?self.backend,
+            xps_bytes = xps_bytes.len() as u64,
+            ticket_bytes = ticket_bytes.len() as u64,
+            pdf_bytes = rendered.bytes.len() as u64,
+            pipe_bytes_written,
+            xps_read_ms,
+            ticket_ms,
+            backend_resolve_ms,
+            pdf_render_ms,
+            capture_ms,
+            pipe_connect_ms,
+            pipe_write_ms,
+            total_ms,
+            "[printdog_filter] print job timing"
+        );
+        drop(pipe);
+
+        let timing = FilterTimingLog {
+            job_uuid: ctx.job_uuid.clone(),
+            document_name: ctx.document_name.clone(),
+            captured_at_local: capture::local_timestamp(),
+            backend: format!("{:?}", self.backend),
+            xps_bytes: xps_bytes.len() as u64,
+            xps_sha256,
+            page_count: rendered.page_count,
+            ticket_bytes: ticket_bytes.len() as u64,
+            pdf_bytes: rendered.bytes.len() as u64,
+            pdf_sha256,
+            pipe_bytes_written,
+            xps_read_ms,
+            ticket_ms,
+            backend_resolve_ms,
+            pdf_render_ms,
+            capture_ms,
+            pipe_connect_ms,
+            pipe_write_ms,
+            total_ms,
+            backend_timing: rendered.backend_timing,
+        };
+        if let Err(err) = self.send_timing_log(&timing) {
+            tracing::warn!(
+                error = %err,
+                "[printdog_filter] failed to send timing log frame"
+            );
+        }
 
         Ok(JobOutcome {
             job_uuid: ctx.job_uuid.clone(),
-            body_bytes: pdf_bytes.len() as u64,
+            body_bytes: rendered.bytes.len() as u64,
             elapsed: started.elapsed(),
         })
     }
@@ -213,6 +297,16 @@ impl PrintDogFilter {
         );
         let bytes = ticket.as_bytes();
         pipe.write_header(FrameFlags::ABORT, bytes.len() as u32, 0)?;
+        pipe.write_ticket(bytes)?;
+        pipe.write_trailer()?;
+        Ok(())
+    }
+
+    fn send_timing_log(&self, timing: &FilterTimingLog) -> FilterResult<()> {
+        let log_json = build_timing_log_json(timing);
+        let bytes = log_json.as_bytes();
+        let mut pipe = PipeClient::connect(&self.pipe_name, self.connect_timeout)?;
+        pipe.write_header(FrameFlags::LOG, bytes.len() as u32, 0)?;
         pipe.write_ticket(bytes)?;
         pipe.write_trailer()?;
         Ok(())
@@ -235,11 +329,21 @@ pub struct JobOutcome {
 /// only pdfium uses them (page count drives the per-FixedPage emit loop;
 /// ticket provides a paper-size fallback when a FixedPage has no
 /// Width/Height).
+struct RenderedPdf {
+    bytes: Vec<u8>,
+    page_count: u32,
+    backend_timing: Option<PdfRenderTiming>,
+}
+
 fn render_pdf(
     writer: &mut dyn PdfWriter,
     xps_bytes: &[u8],
     ticket: &ParsedPrintTicket,
-) -> FilterResult<Vec<u8>> {
+) -> FilterResult<RenderedPdf> {
+    if let Some(rendered) = render_pdf_passthrough(xps_bytes) {
+        return Ok(rendered);
+    }
+
     let page_count = crate::xps::count_pages(xps_bytes).unwrap_or(1).max(1);
     tracing::info!(
         page_count,
@@ -248,7 +352,209 @@ fn render_pdf(
     );
     let mut buf: Vec<u8> = Vec::new();
     writer.render_pages(&mut buf, xps_bytes, page_count, ticket)?;
-    Ok(buf)
+    Ok(RenderedPdf {
+        bytes: buf,
+        page_count,
+        backend_timing: writer.render_timing(),
+    })
+}
+
+fn render_pdf_passthrough(pdf_bytes: &[u8]) -> Option<RenderedPdf> {
+    if !pdf_bytes.starts_with(b"%PDF-") {
+        return None;
+    }
+
+    let page_count = count_pdf_pages(pdf_bytes).unwrap_or(1).max(1);
+    tracing::info!(
+        page_count,
+        pdf_bytes = pdf_bytes.len(),
+        "[printdog_filter] input stream is already PDF; bypassing PDF backend"
+    );
+    Some(RenderedPdf {
+        bytes: pdf_bytes.to_vec(),
+        page_count,
+        backend_timing: Some(PdfRenderTiming {
+            backend_name: "pdf-passthrough".to_string(),
+            pages: page_count,
+            total_ms: 0,
+            ..Default::default()
+        }),
+    })
+}
+
+fn count_pdf_pages(pdf_bytes: &[u8]) -> Option<u32> {
+    if !pdf_bytes.starts_with(b"%PDF-") {
+        return None;
+    }
+
+    let mut count = 0u32;
+    let mut offset = 0usize;
+    while let Some(pos) = find_bytes(&pdf_bytes[offset..], b"/Type") {
+        let mut idx = offset + pos + b"/Type".len();
+        while idx < pdf_bytes.len() && pdf_bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if !pdf_bytes[idx..].starts_with(b"/Page") {
+            offset = idx.saturating_add(1);
+            continue;
+        }
+        let after = idx + b"/Page".len();
+        if after < pdf_bytes.len() && is_pdf_name_byte(pdf_bytes[after]) {
+            offset = after;
+            continue;
+        }
+        count = count.saturating_add(1);
+        offset = after;
+    }
+
+    if count > 0 { Some(count) } else { None }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn is_pdf_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'!' | b'#'..=b'&' | b'*'..=b'+' | b'-'..=b'.')
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[derive(Debug)]
+struct FilterTimingLog {
+    job_uuid: String,
+    document_name: Option<String>,
+    captured_at_local: String,
+    backend: String,
+    xps_bytes: u64,
+    xps_sha256: String,
+    page_count: u32,
+    ticket_bytes: u64,
+    pdf_bytes: u64,
+    pdf_sha256: String,
+    pipe_bytes_written: u64,
+    xps_read_ms: u64,
+    ticket_ms: u64,
+    backend_resolve_ms: u64,
+    pdf_render_ms: u64,
+    capture_ms: u64,
+    pipe_connect_ms: u64,
+    pipe_write_ms: u64,
+    total_ms: u64,
+    backend_timing: Option<PdfRenderTiming>,
+}
+
+fn build_timing_log_json(timing: &FilterTimingLog) -> String {
+    let mut fields = json!({
+        "job_uuid": &timing.job_uuid,
+        "document_name": &timing.document_name,
+        "captured_at_local": &timing.captured_at_local,
+        "backend": &timing.backend,
+        "xps_bytes": timing.xps_bytes,
+        "xps_sha256": &timing.xps_sha256,
+        "page_count": timing.page_count,
+        "ticket_bytes": timing.ticket_bytes,
+        "pdf_bytes": timing.pdf_bytes,
+        "pdf_sha256": &timing.pdf_sha256,
+        "pipe_bytes_written": timing.pipe_bytes_written,
+        "xps_read_ms": timing.xps_read_ms,
+        "ticket_ms": timing.ticket_ms,
+        "backend_resolve_ms": timing.backend_resolve_ms,
+        "pdf_render_ms": timing.pdf_render_ms,
+        "capture_ms": timing.capture_ms,
+        "pipe_connect_ms": timing.pipe_connect_ms,
+        "pipe_write_ms": timing.pipe_write_ms,
+        "total_ms": timing.total_ms
+    });
+    if let (Some(object), Some(backend)) = (fields.as_object_mut(), timing.backend_timing.as_ref())
+    {
+        object.insert(
+            "pdf_backend".to_string(),
+            json!({
+                "backend_name": &backend.backend_name,
+                "external_tool": &backend.external_tool,
+                "external_exit_code": backend.external_exit_code,
+                "external_stdout_bytes": backend.external_stdout_bytes,
+                "external_stderr_bytes": backend.external_stderr_bytes,
+                "external_input_write_ms": backend.external_input_write_ms,
+                "external_process_ms": backend.external_process_ms,
+                "external_output_read_ms": backend.external_output_read_ms,
+                "external_cleanup_ms": backend.external_cleanup_ms,
+                "xps_normalized": backend.xps_normalized,
+                "xps_openxps_compat": backend.xps_openxps_compat,
+                "xps_clip_removed": backend.xps_clip_removed,
+                "xps_page_scaled": backend.xps_page_scaled,
+                "xps_normalize_ms": backend.xps_normalize_ms,
+                "xps_normalized_bytes": backend.xps_normalized_bytes,
+                "content_check_source_cjk": backend.content_check_source_cjk,
+                "content_check_pdf_cjk": backend.content_check_pdf_cjk,
+                "pages": backend.pages,
+                "fonts_loaded": backend.fonts_loaded,
+                "parse_ms": backend.parse_ms,
+                "pdfium_acquire_ms": backend.pdfium_acquire_ms,
+                "document_ms": backend.document_ms,
+                "font_ms": backend.font_ms,
+                "page_create_ms": backend.page_create_ms,
+                "content_ms": backend.content_ms,
+                "glyph_ms": backend.glyph_ms,
+                "image_ms": backend.image_ms,
+                "stroke_ms": backend.stroke_ms,
+                "glyph_runs": backend.glyph_runs,
+                "merged_glyph_runs": backend.merged_glyph_runs,
+                "text_objects": backend.text_objects,
+                "image_refs": backend.image_refs,
+                "stroke_paths": backend.stroke_paths,
+                "stroke_groups": backend.stroke_groups,
+                "save_ms": backend.save_ms,
+                "sink_ms": backend.sink_ms,
+                "total_ms": backend.total_ms
+            }),
+        );
+    }
+    json!({
+        "version": 1,
+        "level": "INFO",
+        "message": "filter print job timing",
+        "fields": fields,
+        "text": format!(
+            "filter print job timing job_uuid={} document_name={} captured_at_local={} backend={} xps_bytes={} xps_sha256={} page_count={} ticket_bytes={} pdf_bytes={} pdf_sha256={} pipe_bytes_written={} xps_read_ms={} ticket_ms={} backend_resolve_ms={} pdf_render_ms={} capture_ms={} pipe_connect_ms={} pipe_write_ms={} total_ms={}",
+            timing.job_uuid,
+            timing.document_name.as_deref().unwrap_or("-"),
+            timing.captured_at_local,
+            timing.backend,
+            timing.xps_bytes,
+            timing.xps_sha256,
+            timing.page_count,
+            timing.ticket_bytes,
+            timing.pdf_bytes,
+            timing.pdf_sha256,
+            timing.pipe_bytes_written,
+            timing.xps_read_ms,
+            timing.ticket_ms,
+            timing.backend_resolve_ms,
+            timing.pdf_render_ms,
+            timing.capture_ms,
+            timing.pipe_connect_ms,
+            timing.pipe_write_ms,
+            timing.total_ms
+        )
+    })
+    .to_string()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
 }
 
 /// Pull the job-level PrintTicket out of the buffered XPS package and
@@ -427,7 +733,48 @@ mod tests {
         let ticket = ParsedPrintTicket::default();
         let out = render_pdf(&mut writer, xps, &ticket).unwrap();
         // Stub passthrough emits the exact XPS bytes — wire body equals input.
-        assert_eq!(out.as_slice(), xps);
+        assert_eq!(out.bytes.as_slice(), xps);
+    }
+
+    #[test]
+    fn render_pdf_passthrough_skips_backend_when_input_is_already_pdf() {
+        struct FailingWriter;
+        impl PdfWriter for FailingWriter {
+            fn begin(&mut self, _sink: &mut dyn std::io::Write) -> FilterResult<()> {
+                panic!("PDF passthrough should not call backend begin");
+            }
+
+            fn write_page(
+                &mut self,
+                _sink: &mut dyn std::io::Write,
+                _xps_page_bytes: &[u8],
+            ) -> FilterResult<()> {
+                panic!("PDF passthrough should not call backend write_page");
+            }
+
+            fn end(&mut self, _sink: &mut dyn std::io::Write) -> FilterResult<()> {
+                panic!("PDF passthrough should not call backend end");
+            }
+
+            fn bytes_written(&self) -> u64 {
+                0
+            }
+        }
+
+        let pdf = br#"%PDF-1.7
+1 0 obj
+<< /Type /Pages /Kids [2 0 R] /Count 1 >>
+endobj
+2 0 obj
+<< /Type /Page /Parent 1 0 R >>
+endobj
+"#;
+        let mut writer = FailingWriter;
+        let out = render_pdf(&mut writer, pdf, &ParsedPrintTicket::default()).unwrap();
+
+        assert_eq!(out.bytes.as_slice(), pdf);
+        assert_eq!(out.page_count, 1);
+        assert_eq!(out.backend_timing.unwrap().backend_name, "pdf-passthrough");
     }
 
     /// XPS that carries a job-level PrintTicket fills in fields the input

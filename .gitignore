@@ -5,3 +5,5 @@
 /data/
 /printdog.toml
 /.codegraph/
+**/bin/
+**/obj/

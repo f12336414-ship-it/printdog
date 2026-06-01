@@ -44,6 +44,7 @@
 #![cfg(windows)]
 
 use crate::core::error::{FilterError, FilterResult};
+use crate::pdf::PdfRenderTiming;
 use crate::pdf::PdfWriter;
 use crate::ticket::ParsedPrintTicket;
 use crate::xps::{
@@ -52,12 +53,14 @@ use crate::xps::{
     px_to_pt, resolve_font, resolve_image,
 };
 use pdfium_render::prelude::*;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{Cursor, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -68,6 +71,13 @@ use windows::core::PCWSTR;
 /// A4 in points (1 pt = 1/72 inch). 595.276 x 841.89.
 pub const A4_WIDTH_PTS: f32 = 595.276;
 pub const A4_HEIGHT_PTS: f32 = 841.89;
+const MAX_TEXT_CHUNK_CHARS: usize = 512;
+
+#[derive(Debug, PartialEq)]
+struct TextChunk {
+    start_x_px: f32,
+    text: String,
+}
 
 fn current_module_directory() -> Option<PathBuf> {
     let mut module = HMODULE::default();
@@ -164,6 +174,7 @@ pub struct PdfiumWriter {
     /// Last rendered page count, exposed via [`page_count`] for tests.
     last_page_count: u32,
     bytes_written: u64,
+    last_timing: Option<PdfRenderTiming>,
 }
 
 impl PdfiumWriter {
@@ -174,6 +185,7 @@ impl PdfiumWriter {
         Ok(Self {
             last_page_count: 0,
             bytes_written: 0,
+            last_timing: None,
         })
     }
 
@@ -191,30 +203,39 @@ impl PdfWriter for PdfiumWriter {
         page_count: u32,
         ticket: &ParsedPrintTicket,
     ) -> FilterResult<()> {
+        let total_started = Instant::now();
         let n = page_count.max(1);
 
         // Pass 1: parse all FixedPage XML.
+        let parse_started = Instant::now();
         let parsed_pages: Vec<Option<FixedPage>> = (0..n)
             .map(|i| {
                 extract_fixed_page_xml(xps_bytes, i).and_then(|xml| parse_fixed_page(&xml).ok())
             })
             .collect();
+        let parse_ms = elapsed_ms(parse_started);
 
         // pdfium's FPDF_* API is single-threaded; hold the process-wide lock
         // for the whole render — the PdfDocument borrows the Pdfium handle.
+        let pdfium_acquire_started = Instant::now();
         let pdfium = shared_pdfium()?;
         let guard = pdfium.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium_acquire_ms = elapsed_ms(pdfium_acquire_started);
 
+        let document_started = Instant::now();
         let mut doc = guard
             .0
             .create_new_pdf()
             .map_err(|e| FilterError::Other(anyhow::anyhow!("pdfium create_new_pdf: {e}")))?;
+        let document_ms = elapsed_ms(document_started);
 
         // Pass 2: pre-load all unique font URIs. Failures fall back to
         // Helvetica per-run later, so they're recorded as warnings here, not
         // errors that abort the job.
+        let font_started = Instant::now();
         let helvetica = doc.fonts_mut().helvetica();
         let (font_cache, font_metrics) = preload_fonts(&mut doc, xps_bytes, &parsed_pages);
+        let font_ms = elapsed_ms(font_started);
 
         // Resolve a ticket-derived paper size (in PDF points) to use when a
         // FixedPage doesn't carry usable Width/Height. Real producers almost
@@ -225,6 +246,7 @@ impl PdfWriter for PdfiumWriter {
         // Pass 3: create one pdfium page per FixedPage, sized from the
         // FixedPage (or the ticket / A4 fallback). Content is filled in
         // Pass 4, where the shared `&doc` borrow it needs is available.
+        let page_create_started = Instant::now();
         for parsed in &parsed_pages {
             let size = match parsed {
                 Some(fp) if fp.width_px > 0.0 && fp.height_px > 0.0 => PdfPagePaperSize::Custom(
@@ -243,35 +265,119 @@ impl PdfWriter for PdfiumWriter {
                 .create_page_at_end(size)
                 .map_err(|e| FilterError::Other(anyhow::anyhow!("pdfium create_page: {e}")))?;
         }
+        let page_create_ms = elapsed_ms(page_create_started);
 
         // Pass 4: fill page content — glyph runs, images, stroked paths.
         // Split from Pass 3 because all three need a shared `&doc` borrow
         // (font-metric queries for per-glyph advances, image/path object
         // constructors) that can't coexist with Pass 3's per-page mutable
         // borrow. Pdfium pages are accessed by index here.
+        let content_started = Instant::now();
+        let mut glyph_ms = 0;
+        let mut image_ms = 0;
+        let mut stroke_ms = 0;
+        let mut glyph_runs = 0;
+        let mut merged_glyph_runs = 0;
+        let mut text_objects = 0;
+        let mut image_refs = 0;
+        let mut stroke_paths = 0;
+        let mut stroke_groups = 0;
         for (idx, parsed) in parsed_pages.iter().enumerate() {
             if let Some(fp) = parsed {
-                render_glyphs_on_page(&doc, idx as u16, helvetica, &font_cache, &font_metrics, fp);
+                glyph_runs += fp.glyph_runs.len();
+                image_refs += fp.images.len();
+                stroke_paths += fp.strokes.len();
+                let glyph_started = Instant::now();
+                let glyph_result = render_glyphs_on_page(
+                    &doc,
+                    idx as u16,
+                    helvetica,
+                    &font_cache,
+                    &font_metrics,
+                    fp,
+                );
+                merged_glyph_runs += glyph_result.runs;
+                text_objects += glyph_result.text_objects;
+                glyph_ms += elapsed_ms(glyph_started);
                 if !fp.images.is_empty() {
+                    let image_started = Instant::now();
                     place_images_on_page(&doc, idx as u16, xps_bytes, fp);
+                    image_ms += elapsed_ms(image_started);
                 }
                 if !fp.strokes.is_empty() {
-                    place_strokes_on_page(&doc, idx as u16, fp);
+                    let stroke_started = Instant::now();
+                    stroke_groups += place_strokes_on_page(&doc, idx as u16, fp);
+                    stroke_ms += elapsed_ms(stroke_started);
                 }
             }
         }
+        let content_ms = elapsed_ms(content_started);
 
+        let save_started = Instant::now();
         let bytes = doc
             .save_to_bytes()
             .map_err(|e| FilterError::Other(anyhow::anyhow!("pdfium save_to_bytes: {e}")))?;
+        let save_ms = elapsed_ms(save_started);
 
         const CHUNK: usize = 64 * 1024;
+        let sink_started = Instant::now();
         for chunk in bytes.chunks(CHUNK) {
             sink.write_all(chunk)
                 .map_err(|e| FilterError::PipeUnavailable(format!("pdf sink write: {e}")))?;
         }
+        let sink_ms = elapsed_ms(sink_started);
         self.bytes_written = bytes.len() as u64;
         self.last_page_count = n;
+        let timing = PdfRenderTiming {
+            backend_name: "pdfium".to_string(),
+            pages: n,
+            fonts_loaded: font_cache.len(),
+            parse_ms,
+            pdfium_acquire_ms,
+            document_ms,
+            font_ms,
+            page_create_ms,
+            content_ms,
+            glyph_ms,
+            image_ms,
+            stroke_ms,
+            glyph_runs,
+            merged_glyph_runs,
+            text_objects,
+            image_refs,
+            stroke_paths,
+            stroke_groups,
+            save_ms,
+            sink_ms,
+            total_ms: elapsed_ms(total_started),
+            ..Default::default()
+        };
+        self.last_timing = Some(timing.clone());
+        tracing::info!(
+            target: "printdog::perf",
+            pages = n,
+            fonts_loaded = font_cache.len(),
+            pdf_bytes = bytes.len() as u64,
+            parse_ms,
+            pdfium_acquire_ms,
+            document_ms,
+            font_ms,
+            page_create_ms,
+            content_ms,
+            glyph_ms,
+            image_ms,
+            stroke_ms,
+            glyph_runs,
+            merged_glyph_runs,
+            text_objects,
+            image_refs,
+            stroke_paths,
+            stroke_groups,
+            save_ms,
+            sink_ms,
+            total_ms = timing.total_ms,
+            "[printdog_filter] pdfium render timing"
+        );
         Ok(())
     }
 
@@ -290,6 +396,10 @@ impl PdfWriter for PdfiumWriter {
 
     fn bytes_written(&self) -> u64 {
         self.bytes_written
+    }
+
+    fn render_timing(&self) -> Option<PdfRenderTiming> {
+        self.last_timing.clone()
     }
 }
 
@@ -384,25 +494,114 @@ fn render_glyphs_on_page(
     font_cache: &HashMap<String, PdfFontToken>,
     font_metrics: &HashMap<String, FontMetrics>,
     fp: &FixedPage,
-) {
+) -> GlyphRenderStats {
     let pages = doc.pages();
     let mut page = match pages.get(page_idx) {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(page_idx, error = %e, "[printdog_filter] page lookup failed; skipping glyphs");
-            return;
+            return GlyphRenderStats::default();
         }
     };
-    for run in &fp.glyph_runs {
+    let runs = merge_glyph_runs(&fp.glyph_runs, font_metrics);
+    let mut text_objects = 0;
+    for run in &runs {
         let uri = run.font_uri.as_deref();
         let chosen = uri
             .and_then(|u| font_cache.get(u).copied())
             .unwrap_or(fallback_font);
         let metrics = uri.and_then(|u| font_metrics.get(u));
-        if let Err(e) = place_text_run(&mut page, chosen, metrics, fp.height_px, run) {
-            tracing::warn!(error = %e, "[printdog_filter] glyph run placement failed; skipping");
+        match place_text_run(&mut page, chosen, fallback_font, metrics, fp.height_px, run) {
+            Ok(count) => {
+                text_objects += count;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "[printdog_filter] glyph run placement failed; skipping");
+            }
         }
     }
+    GlyphRenderStats {
+        runs: runs.len(),
+        text_objects,
+    }
+}
+
+#[derive(Default)]
+struct GlyphRenderStats {
+    runs: usize,
+    text_objects: usize,
+}
+
+fn merge_glyph_runs(
+    runs: &[GlyphRun],
+    font_metrics: &HashMap<String, FontMetrics>,
+) -> Vec<GlyphRun> {
+    let mut merged: Vec<GlyphRun> = Vec::with_capacity(runs.len());
+    for run in runs {
+        if let Some(current) = merged.last_mut() {
+            if can_merge_glyph_runs(current, run, font_metrics) {
+                append_glyph_run(current, run);
+                continue;
+            }
+        }
+        merged.push(run.clone());
+    }
+    merged
+}
+
+fn can_merge_glyph_runs(
+    current: &GlyphRun,
+    next: &GlyphRun,
+    font_metrics: &HashMap<String, FontMetrics>,
+) -> bool {
+    if current.font_uri != next.font_uri
+        || current.fill != next.fill
+        || current.indices.is_none()
+        || next.indices.is_none()
+        || !nearly_eq(scaled_em_px(current), scaled_em_px(next), 0.01)
+        || !nearly_eq(current.origin_y_px, next.origin_y_px, 0.75)
+    {
+        return false;
+    }
+    let Some(width_px) = glyph_run_width_px(current, font_metrics) else {
+        return false;
+    };
+    let expected_next_x = current.origin_x_px + width_px;
+    next.origin_x_px >= current.origin_x_px && nearly_eq(expected_next_x, next.origin_x_px, 1.5)
+}
+
+fn append_glyph_run(current: &mut GlyphRun, next: &GlyphRun) {
+    current.unicode_string.push_str(&next.unicode_string);
+    match (current.indices.as_mut(), next.indices.as_deref()) {
+        (Some(current_indices), Some(next_indices)) => {
+            if !current_indices.ends_with(';') {
+                current_indices.push(';');
+            }
+            current_indices.push_str(next_indices.trim_start_matches(';'));
+        }
+        _ => {
+            current.indices = None;
+        }
+    }
+}
+
+fn glyph_run_width_px(run: &GlyphRun, font_metrics: &HashMap<String, FontMetrics>) -> Option<f32> {
+    let chars = run.unicode_string.chars().count();
+    let specs = run.indices.as_deref().and_then(parse_indices)?;
+    if specs.len() != chars || chars == 0 {
+        return None;
+    }
+    let metrics = run.font_uri.as_deref().and_then(|u| font_metrics.get(u));
+    let advances = resolve_glyph_advances(&specs, scaled_em_px(run), metrics)?;
+    Some(advances.iter().sum())
+}
+
+fn scaled_em_px(run: &GlyphRun) -> f32 {
+    (run.font_em_size_px * run.ctm_scale).max(1.0)
+}
+
+fn nearly_eq(left: f32, right: f32, tolerance: f32) -> bool {
+    (left - right).abs() <= tolerance
 }
 
 /// Place one `<Glyphs>` run.
@@ -418,10 +617,11 @@ fn render_glyphs_on_page(
 fn place_text_run<'a>(
     page: &mut PdfPage<'a>,
     font: PdfFontToken,
+    builtin_latin_font: PdfFontToken,
     metrics: Option<&FontMetrics>,
     page_height_px: f32,
     run: &GlyphRun,
-) -> Result<(), PdfiumError> {
+) -> Result<usize, PdfiumError> {
     let pdf_y = PdfPoints::new(px_to_pt((page_height_px - run.origin_y_px).max(0.0)));
     // Apply the picked-up uniform scale from the Canvas chain so transformed
     // text looks the right size; clamp to a sane minimum so a degenerate
@@ -440,30 +640,65 @@ fn place_text_run<'a>(
         .and_then(|specs| resolve_glyph_advances(&specs, scaled_em, metrics));
 
     if let Some(advances) = advances {
-        let mut x_px = run.origin_x_px;
-        for (i, ch) in chars.iter().enumerate() {
-            let mut buf = [0u8; 4];
-            let s: &str = ch.encode_utf8(&mut buf);
-            let mut obj = page.objects_mut().create_text_object(
-                PdfPoints::new(px_to_pt(x_px)),
+        let chunks = collect_text_chunks(run.origin_x_px, &chars, &advances);
+        let chunk_count = chunks.len();
+        for chunk in chunks {
+            add_text_object(
+                page,
+                chunk.start_x_px,
                 pdf_y,
-                s,
-                font,
+                chunk.text.as_str(),
+                font_for_text(chunk.text.as_str(), font, builtin_latin_font),
                 font_size,
+                color,
             )?;
-            if let Some(c) = color {
-                obj.set_fill_color(c)?;
-            }
-            x_px += advances[i];
         }
-        return Ok(());
+        return Ok(chunk_count);
     }
 
     // Fallback: one text object for the whole run.
-    let mut obj = page.objects_mut().create_text_object(
-        PdfPoints::new(px_to_pt(run.origin_x_px)),
+    let text = sanitize_text_run(run.unicode_string.as_str());
+    add_text_object(
+        page,
+        run.origin_x_px,
         pdf_y,
-        run.unicode_string.as_str(),
+        text.as_ref(),
+        font_for_text(text.as_ref(), font, builtin_latin_font),
+        font_size,
+        color,
+    )?;
+    Ok(1)
+}
+
+fn font_for_text(
+    text: &str,
+    source_font: PdfFontToken,
+    builtin_latin_font: PdfFontToken,
+) -> PdfFontToken {
+    if can_use_builtin_latin_font(text) {
+        builtin_latin_font
+    } else {
+        source_font
+    }
+}
+
+fn can_use_builtin_latin_font(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| matches!(b, 0x20..=0x7e))
+}
+
+fn add_text_object<'a>(
+    page: &mut PdfPage<'a>,
+    x_px: f32,
+    pdf_y: PdfPoints,
+    text: &str,
+    font: PdfFontToken,
+    font_size: PdfPoints,
+    color: Option<PdfColor>,
+) -> Result<(), PdfiumError> {
+    let mut obj = page.objects_mut().create_text_object(
+        PdfPoints::new(px_to_pt(x_px)),
+        pdf_y,
+        text,
         font,
         font_size,
     )?;
@@ -471,6 +706,67 @@ fn place_text_run<'a>(
         obj.set_fill_color(c)?;
     }
     Ok(())
+}
+
+fn collect_text_chunks(origin_x_px: f32, chars: &[char], advances: &[f32]) -> Vec<TextChunk> {
+    debug_assert_eq!(chars.len(), advances.len());
+    let mut chunks = Vec::new();
+    let mut x_px = origin_x_px;
+    let mut chunk_start_px = origin_x_px;
+    let mut chunk = String::new();
+    let mut chunk_len = 0usize;
+
+    for (ch, advance) in chars.iter().zip(advances.iter().copied()) {
+        if should_draw_glyph_char(*ch) {
+            if chunk.is_empty() {
+                chunk_start_px = x_px;
+            }
+            chunk.push(*ch);
+            chunk_len += 1;
+            if chunk_len >= MAX_TEXT_CHUNK_CHARS {
+                chunks.push(TextChunk {
+                    start_x_px: chunk_start_px,
+                    text: std::mem::take(&mut chunk),
+                });
+                chunk_len = 0;
+            }
+        } else if !chunk.is_empty() {
+            chunks.push(TextChunk {
+                start_x_px: chunk_start_px,
+                text: std::mem::take(&mut chunk),
+            });
+            chunk_len = 0;
+        }
+        x_px += advance;
+    }
+
+    if !chunk.is_empty() {
+        chunks.push(TextChunk {
+            start_x_px: chunk_start_px,
+            text: chunk,
+        });
+    }
+    chunks
+}
+
+fn should_draw_glyph_char(ch: char) -> bool {
+    !ch.is_control()
+}
+
+fn sanitize_text_run(value: &str) -> Cow<'_, str> {
+    if !value.chars().any(char::is_control) {
+        return Cow::Borrowed(value);
+    }
+    Cow::Owned(
+        value
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect(),
+    )
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Per-glyph advance widths, in XPS px, for a run being placed glyph-by-glyph.
@@ -574,48 +870,112 @@ fn place_image<'a>(
 /// `page_idx` as a path object — horizontal rules, signature underlines,
 /// table borders. XPS px → PDF pt and the top-left → bottom-left Y flip are
 /// applied per vertex.
-fn place_strokes_on_page(doc: &PdfDocument<'_>, page_idx: u16, fp: &FixedPage) {
+fn place_strokes_on_page(doc: &PdfDocument<'_>, page_idx: u16, fp: &FixedPage) -> usize {
     let pages = doc.pages();
     let mut page = match pages.get(page_idx) {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(page_idx, error = %e, "[printdog_filter] page lookup failed; skipping strokes");
-            return;
+            return 0;
         }
     };
-    for stroke in &fp.strokes {
-        if let Err(e) = place_stroke(doc, &mut page, fp.height_px, stroke) {
-            tracing::warn!(error = %e, "[printdog_filter] stroke placement failed; skipping");
+    let groups = group_strokes(fp);
+    let mut added = 0;
+    for group in groups {
+        match add_stroke_group(doc, &mut page, &group) {
+            Ok(()) => {
+                added += 1;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "[printdog_filter] stroke group placement failed; skipping");
+            }
         }
     }
+    added
 }
 
-fn place_stroke<'a>(
+fn group_strokes(fp: &FixedPage) -> Vec<StrokeGroup> {
+    let mut groups: Vec<StrokeGroup> = Vec::new();
+    for stroke in &fp.strokes {
+        if stroke.points.len() < 2 {
+            continue;
+        }
+        let style = StrokeStyle::from_stroke(stroke);
+        let polyline = stroke
+            .points
+            .iter()
+            .map(|&(x, y)| (px_to_pt(x), px_to_pt((fp.height_px - y).max(0.0))))
+            .collect::<Vec<_>>();
+        if let Some(group) = groups.iter_mut().find(|group| group.style == style) {
+            group.polylines.push(polyline);
+        } else {
+            groups.push(StrokeGroup {
+                style,
+                polylines: vec![polyline],
+            });
+        }
+    }
+    groups
+}
+
+fn add_stroke_group<'a>(
     doc: &PdfDocument<'a>,
     page: &mut PdfPage<'a>,
-    page_height_px: f32,
-    stroke: &StrokePath,
+    group: &StrokeGroup,
 ) -> Result<(), PdfiumError> {
-    if stroke.points.len() < 2 {
-        return Ok(());
-    }
-    let color = parse_xps_fill(stroke.stroke.as_deref()).unwrap_or(PdfColor::new(0, 0, 0, 255));
-    // Clamp to a visible hairline so a near-zero StrokeThickness still prints.
-    let width = PdfPoints::new(px_to_pt(stroke.thickness_px).max(0.1));
-    let to_pt = |(x, y): (f32, f32)| {
-        (
-            PdfPoints::new(px_to_pt(x)),
-            PdfPoints::new(px_to_pt((page_height_px - y).max(0.0))),
-        )
+    let first = match group.polylines.first().and_then(|line| line.first()) {
+        Some(point) => *point,
+        None => return Ok(()),
     };
-    let (x0, y0) = to_pt(stroke.points[0]);
-    let mut obj = PdfPagePathObject::new(doc, x0, y0, Some(color), Some(width), None)?;
-    for &p in &stroke.points[1..] {
-        let (x, y) = to_pt(p);
-        obj.line_to(x, y)?;
+    let mut obj = PdfPagePathObject::new(
+        doc,
+        PdfPoints::new(first.0),
+        PdfPoints::new(first.1),
+        Some(group.style.color()),
+        Some(group.style.width()),
+        None,
+    )?;
+    for polyline in &group.polylines {
+        let Some(&(x0, y0)) = polyline.first() else {
+            continue;
+        };
+        obj.move_to(PdfPoints::new(x0), PdfPoints::new(y0))?;
+        for &(x, y) in &polyline[1..] {
+            obj.line_to(PdfPoints::new(x), PdfPoints::new(y))?;
+        }
     }
     page.objects_mut().add_path_object(obj)?;
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StrokeStyle {
+    rgba: (u8, u8, u8, u8),
+    width_milli_pt: u32,
+}
+
+impl StrokeStyle {
+    fn from_stroke(stroke: &StrokePath) -> Self {
+        let color = parse_xps_fill(stroke.stroke.as_deref()).unwrap_or(PdfColor::new(0, 0, 0, 255));
+        Self {
+            rgba: (color.red(), color.green(), color.blue(), color.alpha()),
+            width_milli_pt: ((px_to_pt(stroke.thickness_px).max(0.1) * 1000.0).round() as u32)
+                .max(1),
+        }
+    }
+
+    fn color(self) -> PdfColor {
+        PdfColor::new(self.rgba.0, self.rgba.1, self.rgba.2, self.rgba.3)
+    }
+
+    fn width(self) -> PdfPoints {
+        PdfPoints::new(self.width_milli_pt as f32 / 1000.0)
+    }
+}
+
+struct StrokeGroup {
+    style: StrokeStyle,
+    polylines: Vec<Vec<(f32, f32)>>,
 }
 
 /// Parse an XPS Fill attribute (`#AARRGGBB` or `#RRGGBB`) to PdfColor.
@@ -667,6 +1027,122 @@ mod tests {
     }
 
     #[test]
+    fn glyph_char_filter_keeps_printable_spaces() {
+        assert!(should_draw_glyph_char('A'));
+        assert!(should_draw_glyph_char('字'));
+        assert!(should_draw_glyph_char(' '));
+        assert!(!should_draw_glyph_char('\t'));
+        assert!(!should_draw_glyph_char('\0'));
+    }
+
+    #[test]
+    fn sanitize_text_run_replaces_controls_only() {
+        assert!(matches!(sanitize_text_run("A B"), Cow::Borrowed("A B")));
+        assert_eq!(sanitize_text_run("A\0B\tC").as_ref(), "A B C");
+    }
+
+    #[test]
+    fn builtin_latin_font_is_used_for_printable_ascii_only() {
+        assert!(can_use_builtin_latin_font("abc XYZ 123 []:/\\"));
+        assert!(!can_use_builtin_latin_font(""));
+        assert!(!can_use_builtin_latin_font("tab\t"));
+        assert!(!can_use_builtin_latin_font("记事本"));
+    }
+
+    #[test]
+    fn collect_text_chunks_keeps_printable_spaces() {
+        let chars: Vec<char> = "AB CD\tEF\0G".chars().collect();
+        let advances = vec![10.0; chars.len()];
+        let chunks = collect_text_chunks(100.0, &chars, &advances);
+        assert_eq!(
+            chunks,
+            vec![
+                TextChunk {
+                    start_x_px: 100.0,
+                    text: "AB CD".to_string()
+                },
+                TextChunk {
+                    start_x_px: 160.0,
+                    text: "EF".to_string()
+                },
+                TextChunk {
+                    start_x_px: 190.0,
+                    text: "G".to_string()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_text_chunks_caps_long_visible_runs() {
+        let chars = vec!['x'; MAX_TEXT_CHUNK_CHARS + 1];
+        let advances = vec![1.0; chars.len()];
+        let chunks = collect_text_chunks(0.0, &chars, &advances);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].text.len(), MAX_TEXT_CHUNK_CHARS);
+        assert_eq!(chunks[1].start_x_px, MAX_TEXT_CHUNK_CHARS as f32);
+        assert_eq!(chunks[1].text, "x");
+    }
+
+    #[test]
+    fn merge_glyph_runs_combines_adjacent_same_style_runs() {
+        let run = |origin_x_px, unicode_string: &str, indices: &str| GlyphRun {
+            origin_x_px,
+            origin_y_px: 20.0,
+            font_em_size_px: 10.0,
+            unicode_string: unicode_string.to_string(),
+            fill: Some("#FF000000".to_string()),
+            font_uri: Some("/Resources/Fonts/a.odttf".to_string()),
+            indices: Some(indices.to_string()),
+            ctm_scale: 1.0,
+        };
+
+        let runs = vec![
+            run(0.0, "ab", "1,100;2,100"),
+            run(20.0, "cd", "3,100;4,100"),
+        ];
+        let merged = merge_glyph_runs(&runs, &HashMap::new());
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].unicode_string, "abcd");
+        assert_eq!(
+            merged[0].indices.as_deref(),
+            Some("1,100;2,100;3,100;4,100")
+        );
+    }
+
+    #[test]
+    fn group_strokes_batches_same_style_paths() {
+        let fp = FixedPage {
+            width_px: 100.0,
+            height_px: 100.0,
+            glyph_runs: Vec::new(),
+            images: Vec::new(),
+            strokes: vec![
+                StrokePath {
+                    points: vec![(0.0, 10.0), (50.0, 10.0)],
+                    stroke: Some("#FF000000".to_string()),
+                    thickness_px: 1.0,
+                },
+                StrokePath {
+                    points: vec![(0.0, 20.0), (50.0, 20.0)],
+                    stroke: Some("#FF000000".to_string()),
+                    thickness_px: 1.0,
+                },
+                StrokePath {
+                    points: vec![(0.0, 30.0), (50.0, 30.0)],
+                    stroke: Some("#FF000000".to_string()),
+                    thickness_px: 2.0,
+                },
+            ],
+        };
+
+        let groups = group_strokes(&fp);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].polylines.len(), 2);
+        assert_eq!(groups[1].polylines.len(), 1);
+    }
+
+    #[test]
     fn current_module_directory_resolves() {
         let dir = current_module_directory().expect("module directory");
         assert!(
@@ -706,6 +1182,63 @@ mod tests {
         let guard = pdfium.lock().unwrap_or_else(|e| e.into_inner());
         let doc = guard.0.load_pdf_from_byte_vec(sink, None).unwrap();
         assert_eq!(doc.pages().len() as u32, 1);
+    }
+
+    #[test]
+    fn integration_pdfium_renders_xps_fixture_from_env() {
+        let Some(path) = std::env::var_os("PRINTDOG_PDFIUM_XPS_FIXTURE") else {
+            return;
+        };
+        let writer_or_err = PdfiumWriter::try_new();
+        if writer_or_err.is_err() {
+            eprintln!(
+                "SKIP integration_pdfium_renders_xps_fixture_from_env: pdfium.dll not on DLL search path."
+            );
+            return;
+        }
+        let mut writer = writer_or_err.unwrap();
+
+        let path = std::path::PathBuf::from(path);
+        let xps = std::fs::read(&path).expect("read PRINTDOG_PDFIUM_XPS_FIXTURE");
+        let page_count = crate::xps::count_pages(&xps).unwrap_or(1).max(1);
+        let mut sink: Vec<u8> = Vec::new();
+        let started = Instant::now();
+        writer
+            .render_pages(&mut sink, &xps, page_count, &ParsedPrintTicket::default())
+            .expect("pdfium should convert fixture XPS");
+
+        assert!(sink.starts_with(b"%PDF-"), "valid PDF header");
+        if let Some(out) = std::env::var_os("PRINTDOG_PDFIUM_OUT") {
+            std::fs::write(out, &sink).expect("write PRINTDOG_PDFIUM_OUT");
+        }
+        let timing = writer.render_timing().expect("render timing");
+        eprintln!(
+            "pdfium fixture rendered path={} xps_bytes={} pdf_bytes={} page_count={} fonts_loaded={} parse_ms={} acquire_ms={} document_ms={} font_ms={} page_create_ms={} content_ms={} glyph_ms={} image_ms={} stroke_ms={} glyph_runs={} merged_glyph_runs={} text_objects={} image_refs={} stroke_paths={} stroke_groups={} save_ms={} sink_ms={} total_ms={} wall_ms={}",
+            path.display(),
+            xps.len(),
+            sink.len(),
+            page_count,
+            timing.fonts_loaded,
+            timing.parse_ms,
+            timing.pdfium_acquire_ms,
+            timing.document_ms,
+            timing.font_ms,
+            timing.page_create_ms,
+            timing.content_ms,
+            timing.glyph_ms,
+            timing.image_ms,
+            timing.stroke_ms,
+            timing.glyph_runs,
+            timing.merged_glyph_runs,
+            timing.text_objects,
+            timing.image_refs,
+            timing.stroke_paths,
+            timing.stroke_groups,
+            timing.save_ms,
+            timing.sink_ms,
+            timing.total_ms,
+            elapsed_ms(started)
+        );
     }
 
     #[test]

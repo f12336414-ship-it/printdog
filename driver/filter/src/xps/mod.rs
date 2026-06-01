@@ -31,6 +31,7 @@ pub use glyphs::{
     px_to_pt,
 };
 pub use images::{ImageFormat, ResolvedImage, resolve_image};
+pub use opc::normalize_piecewise_package;
 pub use page_count::count_pages;
 pub use page_extract::extract_fixed_page_xml;
 pub use print_ticket::extract_print_ticket_xml;

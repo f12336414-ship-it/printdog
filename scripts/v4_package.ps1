@@ -36,12 +36,18 @@ cargo build profile，默认 release。
 .PARAMETER SkipZip
 不生成 zip，只留下 printdog-v4-deploy\ 文件夹。
 
+.PARAMETER IncludeMupdf
+默认不再把 MuPDF mutool.exe 放进部署包。当前生产测试链路使用
+Windows PDFRenderFilter.dll 输出 PDF，printdog_filter.dll 只捕获 PDF。
+需要回归旧 XPS 后端时再显式开启。
+
 .EXAMPLE
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v4_package.ps1
 #>
 param(
     [switch]$SkipBuild,
     [string]$Configuration = "release",
+    [switch]$IncludeMupdf,
     [switch]$SkipZip
 )
 
@@ -97,6 +103,28 @@ function Find-Tool([string]$name) {
         if ($hit) { return $hit.FullName }
     }
     throw "找不到打包必需的 WDK 工具：$name。请装 Windows SDK / WDK，或确认 signtool / inf2cat 在 PATH 上。"
+}
+
+function Find-OptionalMupdfExe([string]$RepoRoot, [string]$Configuration) {
+    $candidates = @()
+    if ($env:PRINTDOG_MUPDF_EXE) {
+        $candidates += $env:PRINTDOG_MUPDF_EXE.Trim('"')
+    }
+    $candidates += @(
+        (Join-Path $RepoRoot "tools\mupdf\mutool.exe"),
+        (Join-Path $RepoRoot "target\tools\mupdf\mutool.exe"),
+        (Join-Path $RepoRoot "target\$Configuration\mutool.exe"),
+        "D:\github\mupdf-master\platform\win32\x64\Release\mutool.exe",
+        "D:\github\mupdf-master\platform\win32\Release\mutool.exe"
+    )
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+            return (Resolve-Path -LiteralPath $candidate).Path
+        }
+    }
+    $cmd = Get-Command "mutool.exe" -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $null
 }
 
 function Update-DriverVer([string]$InfPath) {
@@ -236,6 +264,18 @@ v4 驱动的 INF 引用 pdfium.dll，没有它打不出可用的包。先获取�
 "@
 }
 
+$MupdfExe = $null
+if ($IncludeMupdf) {
+    $MupdfExe = Find-OptionalMupdfExe $Repo $Configuration
+}
+if ($MupdfExe) {
+    Write-Host "==> [C2] MuPDF mutool.exe: $MupdfExe" -ForegroundColor Cyan
+} elseif ($IncludeMupdf) {
+    Write-Host "==> [C2] MuPDF mutool.exe 未找到；部署包仍可用，filter 会自动回退 pdfium" -ForegroundColor Yellow
+} else {
+    Write-Host "==> [C2] MuPDF 未打入部署包；默认链路使用 Windows PDFRenderFilter.dll" -ForegroundColor Cyan
+}
+
 # =======================================================================
 # D. 暂存驱动文件（给 inf2cat 用的扁平目录）
 # =======================================================================
@@ -354,6 +394,7 @@ $DeployDriver  = Join-Path $DeployDir "driver"
 $DeployInf     = Join-Path $DeployDriver "inf"
 $DeployScripts = Join-Path $DeployDir "scripts"
 $DeployDocs    = Join-Path $DeployDir "docs"
+$DeployTools   = Join-Path $DeployDir "tools"
 foreach ($d in @($DeployDir, $DeployDriver, $DeployInf, $DeployScripts, $DeployDocs)) {
     New-Item -ItemType Directory -Force -Path $d | Out-Null
 }
@@ -365,6 +406,12 @@ function Copy-Into([string]$Source, [string]$Destination) {
 
 # daemon 可执行文件 -> 部署根（v4_dev_install.ps1 dist 布局在此找它）。
 Copy-Into $DaemonExe (Join-Path $DeployDir "printdog.exe")
+
+if ($MupdfExe) {
+    $DeployMupdf = Join-Path $DeployTools "mupdf"
+    New-Item -ItemType Directory -Force -Path $DeployMupdf | Out-Null
+    Copy-Into $MupdfExe (Join-Path $DeployMupdf "mutool.exe")
+}
 
 # 驱动文件：已签名的 DLL + cat、pdfium、公钥证书 -> driver\
 Copy-Into $StagedDll (Join-Path $DeployDriver "printdog_filter.dll")
@@ -468,6 +515,12 @@ SHA256；安装脚本会先校验它，避免误用旧的 PrintDog.cat。
   在任意应用的打印对话框里选 “PrintDog V4”。
   如果使用 INSTALL-PDFCreator01.cmd，则在应用里选 “PDFCreator01”。
 
+  PDF 转换后端：
+    当前 v4 包默认走 Windows 内置 PDFRenderFilter.dll：
+      XPS/OpenXPS -> PDFRenderFilter.dll -> printdog_filter.dll 捕获 PDF。
+    因此正常打印不会调用 MuPDF。只有回归旧 XPS 后端时，才需要重新
+    打包时加 -IncludeMupdf，或手动配置 PRINTDOG_FILTER_PDF_BACKEND。
+
   本机管理页：
     http://127.0.0.1:631/admin/
   INSTALL.cmd 默认会自动打开它；静默部署可改用 scripts\v4_deploy.ps1 -NoOpenAdmin。
@@ -475,12 +528,21 @@ SHA256；安装脚本会先校验它，避免误用旧的 PrintDog.cat。
   业务输出路径由 C:\printdog\printdog.toml 的 [capture].pdf_dir 决定：
     [capture]
     pdf_dir = "D:/JHCAServices/JHEmrPadOperaTool/PrintPdfTempFiles"
+    log_dir = "C:/printdog/logs/filter"
+    retention_days = 7
 
   配了 pdf_dir 后，daemon 进入 capture-only 模式：PDF 直接平铺写到这个
   业务目录，文件名来自源文件名（例如 1111.txt -> 1111.pdf），job 只记录
   hash/目标路径等属性并标记 completed，不再额外保存一份内部 jobs/<id> PDF。
   如果没有配置 pdf_dir，才会使用 C:\printdog\files\jobs\<job_id>\ 作为
   daemon 的内部任务存储。
+
+  当前诊断包会临时打开 XPS 采样：每次打印会写
+    C:\printdog\logs\filter\diagnostics\<job_uuid>\input.pdf  # PDFRenderFilter 链路
+    C:\printdog\logs\filter\diagnostics\<job_uuid>\input.xps  # 旧 XPS 后端链路
+    C:\printdog\logs\filter\diagnostics\<job_uuid>\ticket.json
+  redb 日志只记录 hash、大小、日期和各阶段耗时，不把 XPS 正文落库。拷贝
+  input.pdf/input.xps 给开发排查后，可以把 retention_days 改回 0 并重启 Print Spooler。
 
 【升级 / 卸载注意】
   不要手动删除 C:\printdog 当作卸载。Windows 打印机队列、驱动对象、

@@ -17,7 +17,7 @@
 
 use super::acl::{PipeSecurity, build_v4_pipe_security};
 use crate::config::Config;
-use crate::models::Job;
+use crate::models::{CreateLogRecord, Job};
 use crate::runtime::LimitGuards;
 use crate::services::{CaptureJobInput, JobService, JobServiceError, PendingJobUpload};
 use crate::worker::QueueSignal;
@@ -227,6 +227,14 @@ async fn run(
                         "pipe job aborted by filter"
                     );
                 }
+                Ok(ConnectionOutcome::Logged) => {
+                    tracing::info!(
+                        target: "printdog::perf",
+                        connection_id = %connection_id,
+                        duration_ms = perf::elapsed_ms(started),
+                        "perf pipe.log"
+                    );
+                }
                 Err(err) => {
                     tracing::warn!(
                         connection_id = %connection_id,
@@ -274,6 +282,7 @@ fn create_pipe_instance(
 enum ConnectionOutcome {
     Job { job: Job, idempotent: bool },
     Aborted { reason: String },
+    Logged,
 }
 
 #[derive(Debug)]
@@ -343,6 +352,17 @@ where
         return Ok(ConnectionOutcome::Aborted {
             reason: extract_abort_reason(&ticket_json),
         });
+    }
+
+    if header.flags.contains(FrameFlags::LOG) {
+        let log_json = with_idle_timeout(
+            idle_timeout,
+            read_ticket(&mut reader, &header, &frame_limits),
+        )
+        .await?;
+        with_idle_timeout(idle_timeout, read_trailer(&mut reader)).await?;
+        record_filter_log(&jobs, &log_json)?;
+        return Ok(ConnectionOutcome::Logged);
     }
 
     let ticket_json = with_idle_timeout(
@@ -912,6 +932,54 @@ fn extract_abort_reason(ticket_json: &str) -> String {
                 })
         })
         .unwrap_or_else(|| "unspecified".to_string())
+}
+
+fn record_filter_log(jobs: &JobService, log_json: &str) -> Result<(), AcceptorError> {
+    let value = serde_json::from_str::<serde_json::Value>(log_json).map_err(|err| {
+        AcceptorError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("filter log json invalid: {err}"),
+        ))
+    })?;
+    let fields = value
+        .get("fields")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let message = value
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("filter log")
+        .to_string();
+    let level = value
+        .get("level")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("INFO")
+        .to_string();
+    let job_id = value
+        .get("job_id")
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned);
+    let connection_id = value
+        .get("connection_id")
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned);
+    let text = value
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("{message} fields={fields}"));
+    jobs.record_log(CreateLogRecord {
+        source: "filter".to_string(),
+        level,
+        target: Some("printdog_filter".to_string()),
+        message,
+        fields_json: Some(fields.to_string()),
+        text,
+        job_id,
+        connection_id,
+        created_at: None,
+    })?;
+    Ok(())
 }
 
 async fn pdf_starts_with_header(path: &std::path::Path) -> bool {

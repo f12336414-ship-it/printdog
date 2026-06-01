@@ -136,6 +136,33 @@ pub struct JobEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogRecord {
+    pub id: i64,
+    pub source: String,
+    pub level: String,
+    pub target: Option<String>,
+    pub message: String,
+    pub fields_json: Option<String>,
+    pub text: String,
+    pub job_id: Option<String>,
+    pub connection_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateLogRecord {
+    pub source: String,
+    pub level: String,
+    pub target: Option<String>,
+    pub message: String,
+    pub fields_json: Option<String>,
+    pub text: String,
+    pub job_id: Option<String>,
+    pub connection_id: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Printer {
     pub name: String,
     pub driver: String,

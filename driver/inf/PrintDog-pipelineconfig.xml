@@ -1,6 +1,11 @@
 <Filters>
-  <Filter dll="printdog_filter.dll" clsid="{B9B9C5D3-7E2A-4F1D-8C6B-2A1D8E3F4C5B}" name="PrintDog v4 Render Filter">
+  <Filter dll="PDFRenderFilter.dll" clsid="{CD087E95-A362-4A50-B233-20DC89DED268}" name="Microsoft XPS to PDF">
+    <Input guid="{b8cf8530-5562-47c4-ab67-b1f69ecf961e}" comment="IID_IXpsDocumentProvider" />
+    <Output guid="{65bb7f1b-371e-4571-8ac7-912f510c1a38}" comment="IID_IPrintWriteStream" />
+  </Filter>
+  <Filter dll="printdog_filter.dll" clsid="{B9B9C5D3-7E2A-4F1D-8C6B-2A1D8E3F4C5B}" name="PrintDog PDF Capture Filter">
     <Input guid="{4d47a67c-66cc-4430-850e-daf466fe5bc4}" comment="IID_IPrintReadStream" />
     <Output guid="{65bb7f1b-371e-4571-8ac7-912f510c1a38}" comment="IID_IPrintWriteStream" />
   </Filter>
+  <FilterServiceProvider dll="XpsRasterService.dll" />
 </Filters>

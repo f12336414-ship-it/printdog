@@ -42,6 +42,8 @@ bitflags::bitflags! {
         const PARTIAL    = 0b0000_0010;
         /// Reserved for future per-frame compression. Currently rejected.
         const COMPRESSED = 0b0000_0100;
+        /// Structured log metadata frame. `pdf_len` must be 0; `ticket_json` carries the log JSON.
+        const LOG        = 0b0000_1000;
     }
 }
 
@@ -70,6 +72,7 @@ pub enum FrameError {
     TicketTooLarge { len: u32, limit: u32 },
     PdfTooLarge { len: u64, limit: u64 },
     AbortWithBody { pdf_len: u64 },
+    LogWithBody { pdf_len: u64 },
     BadTrailer { got: u32 },
     TruncatedTicket { expected: u32, got: u64 },
     TruncatedPdf { expected: u64, got: u64 },
@@ -93,6 +96,9 @@ impl std::fmt::Display for FrameError {
             }
             Self::AbortWithBody { pdf_len } => {
                 write!(f, "abort frame must have empty pdf, got {pdf_len} bytes")
+            }
+            Self::LogWithBody { pdf_len } => {
+                write!(f, "log frame must have empty pdf, got {pdf_len} bytes")
             }
             Self::BadTrailer { got } => write!(f, "bad trailer magic: got 0x{got:08X}"),
             Self::TruncatedTicket { expected, got } => {
@@ -150,6 +156,9 @@ where
     ]);
     if flags.contains(FrameFlags::ABORT) && pdf_len != 0 {
         return Err(FrameError::AbortWithBody { pdf_len });
+    }
+    if flags.contains(FrameFlags::LOG) && pdf_len != 0 {
+        return Err(FrameError::LogWithBody { pdf_len });
     }
     Ok(FrameHeader {
         version,

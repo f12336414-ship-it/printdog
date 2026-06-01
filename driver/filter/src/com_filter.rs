@@ -85,19 +85,20 @@ impl IPrintPipelineFilter_Impl for PrintDogFilterCom_Impl {
         pipropertybag: Option<&IPrintPipelinePropertyBag>,
         _pipipeline_manager: Option<&IPrintPipelineManagerControl>,
     ) -> Result<()> {
-        tracing_init::ensure_tracing_initialized();
-        tracing::info!(
-            has_communicator = piinter_filter_communicator.is_some(),
-            has_property_bag = pipropertybag.is_some(),
-            "[printdog_filter] InitializeFilter received pipeline interfaces"
-        );
-        panic_guard::guard_result(|| {
-            let mut state = self.state.lock().map_err(|_| {
-                windows::core::Error::from(windows::Win32::Foundation::E_UNEXPECTED)
-            })?;
-            state.communicator = piinter_filter_communicator.cloned();
-            state.property_bag = pipropertybag.cloned();
-            Ok(())
+        tracing_init::with_tracing_initialized(|| {
+            tracing::info!(
+                has_communicator = piinter_filter_communicator.is_some(),
+                has_property_bag = pipropertybag.is_some(),
+                "[printdog_filter] InitializeFilter received pipeline interfaces"
+            );
+            panic_guard::guard_result(|| {
+                let mut state = self.state.lock().map_err(|_| {
+                    windows::core::Error::from(windows::Win32::Foundation::E_UNEXPECTED)
+                })?;
+                state.communicator = piinter_filter_communicator.cloned();
+                state.property_bag = pipropertybag.cloned();
+                Ok(())
+            })
         })
     }
 
@@ -114,10 +115,11 @@ impl IPrintPipelineFilter_Impl for PrintDogFilterCom_Impl {
         // Spooler calls this on a worker thread. Filter is responsible for
         // pulling its own input/output handles from the property bag set up
         // in InitializeFilter; spooler does NOT pass them as arguments.
-        tracing_init::ensure_tracing_initialized();
-        tracing::info!("[printdog_filter] StartOperation begin");
-        panic_guard::guard_result(|| run_filter_pipeline(&self.state)).inspect_err(|err| {
-            tracing::error!(error = %err, "[printdog_filter] StartOperation failed");
+        tracing_init::with_tracing_initialized(|| {
+            tracing::info!("[printdog_filter] StartOperation begin");
+            panic_guard::guard_result(|| run_filter_pipeline(&self.state)).inspect_err(|err| {
+                tracing::error!(error = %err, "[printdog_filter] StartOperation failed");
+            })
         })
     }
 }
@@ -154,14 +156,19 @@ fn run_filter_pipeline(state_mutex: &Mutex<FilterState>) -> Result<()> {
     // (key = "PrintTicketXmlStream" or similar) and parse with
     // ticket::parser.
     let filter = PrintDogFilter::default();
-    filter
+    let outcome = filter
         .run_with_document_name(reader, ParsedPrintTicket::default(), document_name)
         .map_err(|err| {
             let hr: HRESULT = err.to_hresult();
             tracing::error!(error = %err, hresult = ?hr, "[printdog_filter] filter run failed");
             windows::core::Error::from(hr)
         })?;
-    tracing::info!("[printdog_filter] filter run completed");
+    tracing::info!(
+        job_uuid = %outcome.job_uuid,
+        body_bytes = outcome.body_bytes,
+        elapsed_ms = u64::try_from(outcome.elapsed.as_millis()).unwrap_or(u64::MAX),
+        "[printdog_filter] filter run completed"
+    );
 
     // The pipeline declares an `IPrintWriteStream` Output port
     // (PrintDog-pipelineconfig.xml). PrintDog consumes the document on the
@@ -418,24 +425,25 @@ impl IClassFactory_Impl for PrintDogClassFactory_Impl {
         riid: *const GUID,
         ppvobject: *mut *mut c_void,
     ) -> Result<()> {
-        tracing_init::ensure_tracing_initialized();
-        tracing::info!("[printdog_filter] ClassFactory::CreateInstance");
-        if punkouter.is_some() {
-            return Err(CLASS_E_NOAGGREGATION.into());
-        }
-        if ppvobject.is_null() || riid.is_null() {
-            return Err(E_POINTER.into());
-        }
-        // SAFETY: ppvobject is COM-required to be non-null; just checked.
-        unsafe { *ppvobject = std::ptr::null_mut() };
+        tracing_init::with_tracing_initialized(|| {
+            tracing::info!("[printdog_filter] ClassFactory::CreateInstance");
+            if punkouter.is_some() {
+                return Err(CLASS_E_NOAGGREGATION.into());
+            }
+            if ppvobject.is_null() || riid.is_null() {
+                return Err(E_POINTER.into());
+            }
+            // SAFETY: ppvobject is COM-required to be non-null; just checked.
+            unsafe { *ppvobject = std::ptr::null_mut() };
 
-        let filter = PrintDogFilterCom::new();
-        let filter_iface: IPrintPipelineFilter = filter.into();
-        // SAFETY: riid is COM-required to be a valid GUID pointer.
-        let riid_ref = unsafe { &*riid };
-        let unknown: IUnknown = filter_iface.cast()?;
-        // SAFETY: ppvobject just zeroed; query writes a refcounted pointer.
-        unsafe { unknown.query(riid_ref, ppvobject).ok() }
+            let filter = PrintDogFilterCom::new();
+            let filter_iface: IPrintPipelineFilter = filter.into();
+            // SAFETY: riid is COM-required to be a valid GUID pointer.
+            let riid_ref = unsafe { &*riid };
+            let unknown: IUnknown = filter_iface.cast()?;
+            // SAFETY: ppvobject just zeroed; query writes a refcounted pointer.
+            unsafe { unknown.query(riid_ref, ppvobject).ok() }
+        })
     }
 
     fn LockServer(&self, flock: BOOL) -> Result<()> {
@@ -451,28 +459,29 @@ impl IClassFactory_Impl for PrintDogClassFactory_Impl {
 // Returns S_OK + ClassFactory in *ppv. Wraps panics so a bad init doesn't
 // crash the spooler.
 pub fn dll_get_class_object(rclsid: &GUID, riid: &GUID, ppv: *mut *mut c_void) -> HRESULT {
-    panic_guard::guard_hresult(|| {
-        tracing_init::ensure_tracing_initialized();
-        tracing::info!("[printdog_filter] DllGetClassObject");
-        if ppv.is_null() {
-            return E_POINTER;
-        }
-        // SAFETY: COM contract — caller guarantees valid out pointer.
-        unsafe { *ppv = std::ptr::null_mut() };
+    tracing_init::with_tracing_initialized(|| {
+        panic_guard::guard_hresult(|| {
+            tracing::info!("[printdog_filter] DllGetClassObject");
+            if ppv.is_null() {
+                return E_POINTER;
+            }
+            // SAFETY: COM contract — caller guarantees valid out pointer.
+            unsafe { *ppv = std::ptr::null_mut() };
 
-        if rclsid != &crate::CLSID_PRINTDOG_FILTER {
-            return windows::Win32::Foundation::CLASS_E_CLASSNOTAVAILABLE;
-        }
-        let factory = PrintDogClassFactory;
-        let factory_iface: IClassFactory = factory.into();
-        let unknown: IUnknown = match factory_iface.cast() {
-            Ok(u) => u,
-            Err(e) => return e.code(),
-        };
-        // SAFETY: ppv just zeroed; query writes a valid refcounted pointer.
-        match unsafe { unknown.query(riid, ppv).ok() } {
-            Ok(()) => S_OK,
-            Err(e) => e.code(),
-        }
+            if rclsid != &crate::CLSID_PRINTDOG_FILTER {
+                return windows::Win32::Foundation::CLASS_E_CLASSNOTAVAILABLE;
+            }
+            let factory = PrintDogClassFactory;
+            let factory_iface: IClassFactory = factory.into();
+            let unknown: IUnknown = match factory_iface.cast() {
+                Ok(u) => u,
+                Err(e) => return e.code(),
+            };
+            // SAFETY: ppv just zeroed; query writes a valid refcounted pointer.
+            match unsafe { unknown.query(riid, ppv).ok() } {
+                Ok(()) => S_OK,
+                Err(e) => e.code(),
+            }
+        })
     })
 }

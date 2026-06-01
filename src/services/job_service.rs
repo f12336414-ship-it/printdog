@@ -1,6 +1,8 @@
 use crate::config::Config;
 use crate::db::Db;
-use crate::models::{CreateCaptureJobRecord, CreateJobRecord, Job, JobStatus, now};
+use crate::models::{
+    CreateCaptureJobRecord, CreateJobRecord, CreateLogRecord, Job, JobStatus, LogRecord, now,
+};
 use crate::runtime::LimitGuards;
 use crate::{perf, storage, webhook};
 use anyhow::anyhow;
@@ -21,6 +23,10 @@ pub struct JobService {
 impl JobService {
     pub fn new(db: Db, config: Arc<Config>, limits: LimitGuards) -> Self {
         Self { db, config, limits }
+    }
+
+    pub fn record_log(&self, record: CreateLogRecord) -> Result<LogRecord, JobServiceError> {
+        self.db.insert_log(record).map_err(JobServiceError::from)
     }
 
     pub fn new_upload(&self, idempotency_key: Option<String>) -> PendingJobUpload {

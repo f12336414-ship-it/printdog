@@ -18,10 +18,12 @@ name = "printdog_filter"
 [dependencies]
 printdog-wire = { path = "../../crates/printdog-wire" }
 anyhow = "1"
+sha2 = "0.10"
 
 # Filter-side capture config: parse the `[capture]` section out of the shared
 # `printdog.toml`. Only this section is read; all other sections are ignored.
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "0.8"
 
 # XPS is an OPC ZIP container. We only need to peek at the central
@@ -50,7 +52,6 @@ pdfium-render = { version = "0.8" }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [dev-dependencies]
-serde_json = "1"
 tokio = { version = "1", features = ["rt", "macros", "io-util"] }
 
 # Windows-only deps. Gated so non-Windows hosts can at least `cargo metadata`
@@ -59,6 +60,7 @@ tokio = { version = "1", features = ["rt", "macros", "io-util"] }
 windows = { version = "0.58", features = [
     "implement",
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
@@ -68,6 +70,7 @@ windows = { version = "0.58", features = [
     # VARIANT type used by IPrintPipelinePropertyBag::GetProperty.
     "Win32_System_Variant",
     "Win32_Storage_Xps",
+    "Win32_Storage_Xps_Printing",
     # OpenPrinterW for resolving the spooler JOB_INFO_1W document name.
     "Win32_Graphics_Gdi",
     # NOTE (P1-C): IPrintPipelineFilter etc. live in Win32_Graphics_Printing.

@@ -99,6 +99,7 @@ async fn query_logs(
     require_admin_access(&state, &headers, false)?;
     Ok(Json(
         log_store::query_logs(
+            state.db.clone(),
             &state.config_path,
             state.config.as_ref(),
             &query.source.unwrap_or_else(|| "daemon".to_string()),

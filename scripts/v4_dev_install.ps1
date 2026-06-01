@@ -51,6 +51,11 @@ still installed; the user manages `printdog serve` by hand.
 Overwrite an existing $InstallDir\printdog.toml. Default off so a
 re-run of v4_dev_install.ps1 doesn't wipe a hand-edited config.
 
+.PARAMETER StageMupdf
+Stage mutool.exe and set PRINTDOG_MUPDF_EXE for legacy XPS-backend testing.
+Default off because the v4 production test path uses Windows PDFRenderFilter.dll
+before printdog_filter.dll, so normal jobs arrive as PDF and bypass XPS backends.
+
 .PARAMETER PreSigned
 Install from a pre-signed package: skip inf2cat + signtool and import the
 public cert shipped at driver\PrintDog-cert.cer instead. Auto-enabled when
@@ -77,6 +82,7 @@ param(
     [switch]$SkipTestSigning,
     [switch]$SkipDaemonAutoStart,
     [switch]$ForceConfig,
+    [switch]$StageMupdf,
     [switch]$PreSigned,
     [switch]$NoOpenAdmin
 )
@@ -126,6 +132,28 @@ function Find-Tool([string]$name) {
         if ($hit) { return $hit.FullName }
     }
     throw "Required tool not found: $name. Install Windows SDK / WDK and ensure signtool / inf2cat are on PATH."
+}
+
+function Find-OptionalMupdfExe([string]$RepoRoot, [string]$Configuration) {
+    $candidates = @()
+    if ($env:PRINTDOG_MUPDF_EXE) {
+        $candidates += $env:PRINTDOG_MUPDF_EXE.Trim('"')
+    }
+    $candidates += @(
+        (Join-Path $RepoRoot "tools\mupdf\mutool.exe"),
+        (Join-Path $RepoRoot "target\tools\mupdf\mutool.exe"),
+        (Join-Path $RepoRoot "target\$Configuration\mutool.exe"),
+        "D:\github\mupdf-master\platform\win32\x64\Release\mutool.exe",
+        "D:\github\mupdf-master\platform\win32\Release\mutool.exe"
+    )
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+            return (Resolve-Path -LiteralPath $candidate).Path
+        }
+    }
+    $cmd = Get-Command "mutool.exe" -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $null
 }
 
 function Open-AdminPage {
@@ -321,6 +349,8 @@ foreach ($candidate in @(
 )) {
     if (Test-Path $candidate) { $PdfiumSource = $candidate; break }
 }
+
+$MupdfSource = if ($StageMupdf) { Find-OptionalMupdfExe $Repo $Configuration } else { $null }
 
 foreach ($file in $DriverFiles) {
     $path = Join-Path $Repo "driver\inf\$file"
@@ -830,6 +860,118 @@ function Escape-TomlString([string]$Value) {
     return $Value.Replace("\", "\\").Replace('"', '\"')
 }
 
+function Get-DefaultFilterLogDir([string]$Root) {
+    return Join-Path (Join-Path $Root "logs") "filter"
+}
+
+function Repair-DuplicateTomlKeysInSection([string]$Section) {
+    if ([string]::IsNullOrWhiteSpace($Section)) {
+        return [pscustomobject]@{
+            Section = $Section
+            Changed = $false
+        }
+    }
+
+    $seen = @{}
+    $changed = $false
+    $lines = @($Section -split '\r?\n')
+    $kept = New-Object System.Collections.Generic.List[string]
+    foreach ($line in $lines) {
+        if ($line -match '^\s*([A-Za-z0-9_-]+)\s*=') {
+            $key = $Matches[1].ToLowerInvariant()
+            if ($seen.ContainsKey($key)) {
+                $changed = $true
+                continue
+            }
+            $seen[$key] = $true
+        }
+        $kept.Add($line) | Out-Null
+    }
+
+    return [pscustomobject]@{
+        Section = ($kept -join "`r`n")
+        Changed = $changed
+    }
+}
+
+function Ensure-CaptureDiagnosticsConfig(
+    [string]$ConfigPath,
+    [string]$Root,
+    [int]$RetentionDays = 7
+) {
+    $logDir = Get-DefaultFilterLogDir $Root
+    if (-not (Test-Path $ConfigPath)) {
+        return [pscustomobject]@{
+            Changed = $false
+            LogDir = $logDir
+            RetentionDays = $RetentionDays
+        }
+    }
+
+    $content = Get-Content $ConfigPath -Raw -ErrorAction SilentlyContinue
+    if ($null -eq $content) { $content = "" }
+
+    $safeLogDir = Escape-TomlString (To-TomlPath $logDir)
+    $changed = $false
+    $sectionMatch = [regex]::Match($content, '(?ms)^\s*\[capture\]\s*.*?(?=^\s*\[|\z)')
+
+    if (-not $sectionMatch.Success) {
+        $section = @"
+
+[capture]
+# Temporary diagnostics for slow-print investigation. Remove or set
+# retention_days = 0 after the XPS sample has been collected.
+log_dir = "$safeLogDir"
+retention_days = $RetentionDays
+"@
+        $content = $content.TrimEnd() + "`r`n" + $section.TrimStart() + "`r`n"
+        $changed = $true
+    } else {
+        $section = $sectionMatch.Value
+        $addLines = @()
+        $repair = Repair-DuplicateTomlKeysInSection $section
+        if ($repair.Changed) {
+            $section = $repair.Section
+            $changed = $true
+        }
+
+        if ($section -notmatch '(?m)^\s*log_dir\s*=') {
+            $addLines += "log_dir = `"$safeLogDir`""
+        }
+
+        $retentionMatch = [regex]::Match($section, '(?m)^([ \t]*retention_days[ \t]*=[ \t]*)(\d+)([ \t]*(?:#.*?)?\r?$)')
+        if ($retentionMatch.Success) {
+            $currentRetention = [int]$retentionMatch.Groups[2].Value
+            if ($currentRetention -le 0) {
+                $replacement = $retentionMatch.Groups[1].Value + $RetentionDays + $retentionMatch.Groups[3].Value
+                $section = $section.Substring(0, $retentionMatch.Index) + $replacement + $section.Substring($retentionMatch.Index + $retentionMatch.Length)
+                $changed = $true
+            }
+        } else {
+            $addLines += "retention_days = $RetentionDays"
+        }
+
+        if ($addLines.Count -gt 0) {
+            $section = $section.TrimEnd() + "`r`n" + ($addLines -join "`r`n") + "`r`n"
+            $changed = $true
+        }
+
+        if ($changed) {
+            $content = $content.Substring(0, $sectionMatch.Index) + $section + $content.Substring($sectionMatch.Index + $sectionMatch.Length)
+        }
+    }
+
+    if ($changed) {
+        Write-Utf8NoBomFile $ConfigPath $content
+    }
+
+    return [pscustomobject]@{
+        Changed = $changed
+        LogDir = $logDir
+        RetentionDays = $RetentionDays
+    }
+}
+
 function Test-HealthEndpoint([string]$Url) {
     try {
         $request = [System.Net.WebRequest]::Create($Url)
@@ -969,7 +1111,8 @@ enabled = true
 "@
 
     if (-not [string]::IsNullOrWhiteSpace($ExistingCaptureSection)) {
-        $config = $config.TrimEnd() + "`r`n`r`n# Preserved from the previous config; read by printdog_filter.dll only.`r`n" + $ExistingCaptureSection.Trim() + "`r`n"
+        $repair = Repair-DuplicateTomlKeysInSection $ExistingCaptureSection.Trim()
+        $config = $config.TrimEnd() + "`r`n`r`n# Preserved from the previous config; read by printdog_filter.dll only.`r`n" + $repair.Section.Trim() + "`r`n"
     }
 
     Write-Utf8NoBomFile $ConfigPath $config
@@ -1077,6 +1220,28 @@ re-run with -SkipDaemonAutoStart.
 
     Copy-Item -LiteralPath $DaemonSource -Destination $installExe -Force
 
+    $mupdfInstallDir = Join-Path $InstallDir "tools\mupdf"
+    $mupdfInstallExe = Join-Path $mupdfInstallDir "mutool.exe"
+    if ($StageMupdf -and $MupdfSource) {
+        New-Item -ItemType Directory -Force -Path $mupdfInstallDir | Out-Null
+        Copy-Item -LiteralPath $MupdfSource -Destination $mupdfInstallExe -Force
+        [Environment]::SetEnvironmentVariable("PRINTDOG_MUPDF_EXE", $mupdfInstallExe, "Machine")
+        Write-Host "    Staged MuPDF mutool.exe -> $mupdfInstallExe"
+    } elseif ($StageMupdf -and (Test-Path $mupdfInstallExe)) {
+        [Environment]::SetEnvironmentVariable("PRINTDOG_MUPDF_EXE", $mupdfInstallExe, "Machine")
+        Write-Host "    Existing MuPDF mutool.exe found -> $mupdfInstallExe"
+    } else {
+        [Environment]::SetEnvironmentVariable("PRINTDOG_MUPDF_EXE", $null, "Machine")
+        if (Test-Path $mupdfInstallDir) {
+            $fullMupdfInstallDir = [System.IO.Path]::GetFullPath($mupdfInstallDir)
+            $fullInstallDir = [System.IO.Path]::GetFullPath($InstallDir)
+            if ($fullMupdfInstallDir.StartsWith($fullInstallDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                Remove-Item -LiteralPath $mupdfInstallDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        Write-Host "    MuPDF staging disabled; PDFRenderFilter.dll path bypasses XPS backends"
+    }
+
     $configPath = Join-Path $InstallDir "printdog.toml"
     if ((Test-Path $configPath) -and -not $ForceConfig) {
         Write-Host "    Keeping existing $configPath (use -ForceConfig to overwrite)"
@@ -1096,6 +1261,13 @@ re-run with -SkipDaemonAutoStart.
         if ($preservedCapture) {
             Write-Host "    Preserved existing [capture] section"
         }
+    }
+
+    $captureDiagnostics = Ensure-CaptureDiagnosticsConfig $configPath $InstallDir 7
+    if ($captureDiagnostics.Changed) {
+        Write-Host "    Enabled temporary input diagnostics: $($captureDiagnostics.LogDir)\diagnostics\<job_uuid>\input.pdf|input.xps"
+    } else {
+        Write-Host "    Input diagnostics config present: $($captureDiagnostics.LogDir)\diagnostics\<job_uuid>\input.pdf|input.xps"
     }
 
     Write-DaemonInstallStep "Installing the PrintDog Windows service (autostart, no Spooler dependency)"
@@ -1137,6 +1309,20 @@ Write-Host ""
 Write-Host "==> Configuring filter capture (PRINTDOG_CONFIG + [capture] dirs)"
 $FilterConfigPath = Join-Path $InstallDir "printdog.toml"
 $HasCaptureSection = $false
+try {
+    # S-1-5-19 = NT AUTHORITY\LOCAL SERVICE (the print filter account).
+    # The daemon service normally runs as LocalSystem, but the v4 filter does
+    # not. Grant the filter explicit read/traverse access to the install dir
+    # and config file so it can honor [capture] without relying on inherited
+    # Users/Authenticated Users ACLs.
+    & icacls $InstallDir /grant "*S-1-5-19:(OI)(CI)RX" | Out-Null
+    if (Test-Path $FilterConfigPath) {
+        & icacls $FilterConfigPath /grant "*S-1-5-19:R" | Out-Null
+    }
+    Write-Host "    LocalService granted read access to $FilterConfigPath"
+} catch {
+    Write-Warning "    Could not grant LocalService read access to $FilterConfigPath`: $($_.Exception.Message)"
+}
 try {
     [Environment]::SetEnvironmentVariable("PRINTDOG_CONFIG", $FilterConfigPath, "Machine")
     Write-Host "    PRINTDOG_CONFIG (machine) = $FilterConfigPath"
@@ -1184,7 +1370,13 @@ Write-Host "Port:      $PortName"
 Write-Host "Pipe:      \\.\pipe\printdog\spool\v1"
 if ($DaemonStaged) {
     Write-Host "Daemon:    $InstallDir\printdog.exe  (Windows service '$ServiceName', autostart)"
-    Write-Host "Config:    $InstallDir\printdog.toml  (add a [capture] section to capture PDF/logs)"
+    Write-Host "Config:    $InstallDir\printdog.toml"
+    if ($StageMupdf -and (Test-Path (Join-Path $InstallDir "tools\mupdf\mutool.exe"))) {
+        Write-Host "MuPDF:     $InstallDir\tools\mupdf\mutool.exe  (auto backend fast path)"
+    } else {
+        Write-Host "MuPDF:     not staged; normal jobs use Windows PDFRenderFilter.dll -> PDF passthrough"
+    }
+    Write-Host "Input diag: $InstallDir\logs\filter\diagnostics\<job_uuid>\input.pdf|input.xps"
     Write-Host "Health:    http://127.0.0.1:$Port/health"
     Write-Host "Admin:     http://127.0.0.1:$Port/admin/"
     Write-Host ""

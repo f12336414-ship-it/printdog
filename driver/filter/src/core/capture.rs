@@ -1,5 +1,5 @@
-//! Filter-side capture configuration: where per-job diagnostics (input XPS +
-//! ticket JSON), the rolling log, and exception logs are written.
+//! Filter-side capture configuration: where per-job diagnostics (input
+//! document + ticket JSON), the rolling log, and exception logs are written.
 //!
 //! The filter is loaded by `PrintFilterPipelineSvc.exe` under LocalService
 //! and has historically been configured by environment variables only. This
@@ -13,7 +13,7 @@
 //! retention_days = 7              # opt in to per-job diagnostics + prune
 //!                                 # them older than N days. DEFAULT IS 0
 //!                                 # (diagnostics off, errors only) so a
-//!                                 # fresh install never writes per-job XPS.
+//!                                 # fresh install never writes per-job input.
 //! log_level = "info"              # error|warn|info|debug|trace
 //! ```
 //!
@@ -52,7 +52,7 @@ pub struct CaptureConfig {
     /// exception logs are still written.
     pub retention_days: u32,
     /// Tracing level override (`error|warn|info|debug|trace`). `None` =
-    /// `info`. `RUST_LOG` still wins over this.
+    /// `info`. `PRINTDOG_FILTER_RUST_LOG` still wins over this.
     pub log_level: Option<String>,
 }
 
@@ -197,10 +197,10 @@ pub fn diagnostics_dir(job_uuid: &str) -> PathBuf {
     effective_log_dir().join("diagnostics").join(job_uuid)
 }
 
-/// Write the per-job input XPS + ticket JSON into
+/// Write the per-job input document + ticket JSON into
 /// `<log_dir>\diagnostics\<job_uuid>\`. Caller gates this on
 /// `retention_days > 0`. Best-effort.
-pub fn write_diagnostics(job_uuid: &str, xps_bytes: &[u8], ticket_json: &str) {
+pub fn write_diagnostics(job_uuid: &str, input_bytes: &[u8], ticket_json: &str) {
     let dir = diagnostics_dir(job_uuid);
     if let Err(e) = std::fs::create_dir_all(&dir) {
         tracing::warn!(
@@ -210,11 +210,17 @@ pub fn write_diagnostics(job_uuid: &str, xps_bytes: &[u8], ticket_json: &str) {
         );
         return;
     }
-    write_best_effort(&dir.join("input.xps"), xps_bytes);
+    let input_name = if input_bytes.starts_with(b"%PDF-") {
+        "input.pdf"
+    } else {
+        "input.xps"
+    };
+    write_best_effort(&dir.join(input_name), input_bytes);
     write_best_effort(&dir.join("ticket.json"), ticket_json.as_bytes());
     tracing::info!(
         dir = %dir.display(),
-        xps_bytes = xps_bytes.len(),
+        input_file = input_name,
+        input_bytes = input_bytes.len(),
         "[printdog_filter] job diagnostics captured"
     );
 }

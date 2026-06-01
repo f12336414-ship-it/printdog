@@ -121,7 +121,7 @@ retention_days = 7             # 日志保留天数；0 = 关诊断、只留 PDF
 ```
 
 `Restart-Service Spooler` 让 filter 重读配置。之后每个打印任务：
-- 整包 XPS 落 `log_dir\diagnostics\<job_uuid>\input.xps`；
+- 输入文档落 `log_dir\diagnostics\<job_uuid>\input.pdf` 或 `input.xps`；
 - ticket JSON 落同目录 `ticket.json`；
 - 渲染失败再落一份详细 `error.log`（含错误链 + HRESULT + ticket 摘要）；
 - 干净 PDF 副本落 `pdf_dir\printdog-<时间戳>-<id>.pdf`。
@@ -223,7 +223,7 @@ strict ACL 默认不放普通用户读，doctor #4 在这条路径上把 5 当�
 
 ## 9. PDF 内容不对（CJK 乱码 / 图片缺失 / 版面错位）
 
-先用 §5 的 `[capture]` 段抓原始 XPS 包（落 `log_dir\diagnostics\<job_uuid>\input.xps`），
+先用 §5 的 `[capture]` 段抓输入包（PDFRenderFilter 链路落 `input.pdf`，旧 XPS 后端链路落 `input.xps`），
 再用 `PRINTDOG_FILTER_PDF_BACKEND=stub` 让 filter 把 XPS 直接当 payload 投递，对比：
 
 - stub 也错 → spooler 给的 XPS 本身就错（应用层问题）

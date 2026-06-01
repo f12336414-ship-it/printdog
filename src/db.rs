@@ -1,7 +1,7 @@
 use crate::config::PrinterConfig;
 use crate::models::{
-    CreateCaptureJobRecord, CreateJobRecord, Job, JobEvent, JobStatus, Printer,
-    WebhookDeliveryRecord, WebhookOutboxItem, format_time, now,
+    CreateCaptureJobRecord, CreateJobRecord, CreateLogRecord, Job, JobEvent, JobStatus, LogRecord,
+    Printer, WebhookDeliveryRecord, WebhookOutboxItem, format_time, now,
 };
 use anyhow::{Context, Result, anyhow};
 use chrono::{Duration as ChronoDuration, Utc};
@@ -26,6 +26,9 @@ const JOBS_BY_IN_FLIGHT_UPDATED: TableDefinition<&str, &str> =
 const IDEMPOTENCY_KEYS: TableDefinition<&str, &str> = TableDefinition::new("idempotency_keys");
 const EVENTS: TableDefinition<u64, &[u8]> = TableDefinition::new("events");
 const EVENTS_BY_JOB: TableDefinition<&str, u64> = TableDefinition::new("events_by_job");
+const LOGS: TableDefinition<u64, &[u8]> = TableDefinition::new("logs");
+const LOGS_BY_SOURCE_CREATED: TableDefinition<&str, u64> =
+    TableDefinition::new("logs_by_source_created");
 const PRINTERS: TableDefinition<&str, &[u8]> = TableDefinition::new("printers");
 const WEBHOOK_OUTBOX: TableDefinition<u64, &[u8]> = TableDefinition::new("webhook_outbox");
 const WEBHOOK_OUTBOX_BY_JOB: TableDefinition<&str, u64> =
@@ -37,7 +40,7 @@ const WEBHOOK_DELIVERIES_BY_JOB: TableDefinition<&str, u64> =
 const ATTEMPTS: TableDefinition<u64, &[u8]> = TableDefinition::new("job_attempts");
 const ATTEMPTS_BY_JOB: TableDefinition<&str, u64> = TableDefinition::new("attempts_by_job");
 const SCHEMA_VERSION: &str = "2";
-const DERIVED_INDEXES_VERSION: &str = "3";
+const DERIVED_INDEXES_VERSION: &str = "4";
 
 #[derive(Clone)]
 pub struct Db {
@@ -66,6 +69,8 @@ trait DbBackend: Send + Sync {
     fn get_job(&self, id: &str) -> Result<Job>;
     fn list_jobs(&self, status: Option<JobStatus>, limit: usize) -> Result<Vec<Job>>;
     fn list_events(&self, job_id: &str) -> Result<Vec<JobEvent>>;
+    fn insert_log(&self, record: CreateLogRecord) -> Result<LogRecord>;
+    fn list_logs(&self, source: &str, limit: usize, query: Option<&str>) -> Result<Vec<LogRecord>>;
     fn list_printers(&self) -> Result<Vec<Printer>>;
     fn terminal_jobs_older_than(
         &self,
@@ -180,6 +185,19 @@ impl Db {
 
     pub fn list_events(&self, job_id: &str) -> Result<Vec<JobEvent>> {
         self.backend.list_events(job_id)
+    }
+
+    pub fn insert_log(&self, record: CreateLogRecord) -> Result<LogRecord> {
+        self.backend.insert_log(record)
+    }
+
+    pub fn list_logs(
+        &self,
+        source: &str,
+        limit: usize,
+        query: Option<&str>,
+    ) -> Result<Vec<LogRecord>> {
+        self.backend.list_logs(source, limit, query)
     }
 
     pub fn list_printers(&self) -> Result<Vec<Printer>> {
@@ -351,6 +369,8 @@ impl RedbBackend {
             tx.open_table(IDEMPOTENCY_KEYS)?;
             tx.open_table(EVENTS)?;
             tx.open_table(EVENTS_BY_JOB)?;
+            tx.open_table(LOGS)?;
+            tx.open_table(LOGS_BY_SOURCE_CREATED)?;
             tx.open_table(PRINTERS)?;
             tx.open_table(WEBHOOK_OUTBOX)?;
             tx.open_table(WEBHOOK_OUTBOX_BY_JOB)?;
@@ -457,6 +477,20 @@ impl RedbBackend {
         Ok(())
     }
 
+    fn put_log(tx: &redb::WriteTransaction, log: &LogRecord) -> Result<()> {
+        let bytes = encode(log)?;
+        let mut table = tx.open_table(LOGS)?;
+        table.insert(log.id as u64, bytes.as_slice())?;
+        Ok(())
+    }
+
+    fn insert_log_indexes(tx: &redb::WriteTransaction, log: &LogRecord) -> Result<()> {
+        let mut table = tx.open_table(LOGS_BY_SOURCE_CREATED)?;
+        let key = log_source_created_key(log);
+        table.insert(key.as_str(), log.id as u64)?;
+        Ok(())
+    }
+
     fn refresh_derived_indexes(tx: &redb::WriteTransaction) -> Result<()> {
         clear_str_key_table(tx, JOBS_BY_CREATED)?;
         clear_str_key_table(tx, JOBS_BY_STATUS_CREATED)?;
@@ -464,6 +498,7 @@ impl RedbBackend {
         clear_str_key_table(tx, JOBS_BY_TERMINAL_UPDATED)?;
         clear_str_key_table(tx, JOBS_BY_IN_FLIGHT_UPDATED)?;
         clear_str_key_table(tx, IDEMPOTENCY_KEYS)?;
+        clear_str_key_table(tx, LOGS_BY_SOURCE_CREATED)?;
         clear_str_key_table(tx, WEBHOOK_OUTBOX_BY_JOB)?;
         clear_str_key_table(tx, WEBHOOK_DUE)?;
         clear_str_key_table(tx, WEBHOOK_DELIVERIES_BY_JOB)?;
@@ -479,6 +514,18 @@ impl RedbBackend {
         };
         for job in jobs {
             Self::insert_job_indexes(tx, &job)?;
+        }
+
+        let logs = {
+            let table = tx.open_table(LOGS)?;
+            let mut logs = Vec::new();
+            for row in table.iter()? {
+                logs.push(decode::<LogRecord>(row?.1.value())?);
+            }
+            logs
+        };
+        for log in logs {
+            Self::insert_log_indexes(tx, &log)?;
         }
 
         let outbox = {
@@ -993,6 +1040,71 @@ impl DbBackend for RedbBackend {
             }
         }
         Ok(events)
+    }
+
+    fn insert_log(&self, record: CreateLogRecord) -> Result<LogRecord> {
+        let _guard = self.write_guard()?;
+        let tx = self.db.begin_write()?;
+        let id = next_sequence(&tx, "logs")?;
+        let created_at = record.created_at.unwrap_or_else(now);
+        let log = LogRecord {
+            id: id as i64,
+            source: normalize_log_source(&record.source),
+            level: record.level,
+            target: record.target,
+            message: record.message,
+            fields_json: record.fields_json,
+            text: record.text,
+            job_id: record.job_id,
+            connection_id: record.connection_id,
+            created_at,
+        };
+        Self::put_log(&tx, &log)?;
+        Self::insert_log_indexes(&tx, &log)?;
+        tx.commit()?;
+        Ok(log)
+    }
+
+    fn list_logs(&self, source: &str, limit: usize, query: Option<&str>) -> Result<Vec<LogRecord>> {
+        let limit = limit.clamp(1, 2_000);
+        let source = normalize_log_source(source);
+        let needle = query
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_ascii_lowercase());
+        let tx = self.db.begin_read()?;
+        let prefix = format!("{source}\0");
+        let end = prefix_end(&prefix);
+        let ids = {
+            let table = tx.open_table(LOGS_BY_SOURCE_CREATED)?;
+            let mut ids = Vec::new();
+            for row in table.range(prefix.as_str()..end.as_str())?.rev() {
+                ids.push(row?.1.value());
+                if ids.len() >= limit.saturating_mul(4).max(limit) {
+                    break;
+                }
+            }
+            ids
+        };
+        let table = tx.open_table(LOGS)?;
+        let mut logs = Vec::new();
+        for id in ids {
+            let Some(value) = table.get(id)? else {
+                continue;
+            };
+            let log = decode::<LogRecord>(value.value())?;
+            if let Some(needle) = &needle
+                && !log_matches(&log, needle)
+            {
+                continue;
+            }
+            logs.push(log);
+            if logs.len() >= limit {
+                break;
+            }
+        }
+        logs.reverse();
+        Ok(logs)
     }
 
     fn list_printers(&self) -> Result<Vec<Printer>> {
@@ -1732,6 +1844,46 @@ fn job_queue_key(job: &Job) -> String {
 
 fn job_terminal_updated_key(job: &Job) -> String {
     format!("terminal\0{}\0{}", format_time(job.updated_at), job.id)
+}
+
+fn log_source_created_key(log: &LogRecord) -> String {
+    format!(
+        "{}\0{}\0{:020}",
+        normalize_log_source(&log.source),
+        format_time(log.created_at),
+        log.id
+    )
+}
+
+fn normalize_log_source(source: &str) -> String {
+    match source.trim().to_ascii_lowercase().as_str() {
+        "filter" => "filter".to_string(),
+        "diagnostics" => "diagnostics".to_string(),
+        _ => "daemon".to_string(),
+    }
+}
+
+fn log_matches(log: &LogRecord, needle: &str) -> bool {
+    log.text.to_ascii_lowercase().contains(needle)
+        || log.message.to_ascii_lowercase().contains(needle)
+        || log
+            .fields_json
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains(needle)
+        || log
+            .job_id
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains(needle)
+        || log
+            .connection_id
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains(needle)
 }
 
 fn is_in_flight_status(status: JobStatus) -> bool {

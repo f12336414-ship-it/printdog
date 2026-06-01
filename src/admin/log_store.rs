@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::db::Db;
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 use std::fs::File;
@@ -25,6 +26,7 @@ pub struct LogLine {
 }
 
 pub async fn query_logs(
+    db: Db,
     config_path: &Path,
     config: &Config,
     source: &str,
@@ -33,6 +35,26 @@ pub async fn query_logs(
 ) -> Result<LogQueryResult> {
     let source = LogSource::resolve(config_path, config, source)?;
     let limit = lines.clamp(1, MAX_LINES);
+    if source.kind == LogSourceKind::Database {
+        let source_name = source.name.clone();
+        let query_owned = query.map(ToOwned::to_owned);
+        let db_path = config.database_path();
+        let rows = db
+            .blocking(move |db| db.list_logs(&source_name, limit, query_owned.as_deref()))
+            .await?;
+        return Ok(LogQueryResult {
+            source: source.name,
+            directory: db_path.display().to_string(),
+            files: vec!["redb:logs".to_string()],
+            lines: rows
+                .into_iter()
+                .map(|row| LogLine {
+                    file: "redb".to_string(),
+                    text: row.text,
+                })
+                .collect(),
+        });
+    }
     let needle = query
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -87,6 +109,13 @@ struct LogSource {
     dir: PathBuf,
     prefix: Option<&'static str>,
     recursive: bool,
+    kind: LogSourceKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogSourceKind {
+    Database,
+    Files,
 }
 
 impl LogSource {
@@ -98,18 +127,21 @@ impl LogSource {
                 dir: install_dir.join("logs"),
                 prefix: Some("printdog.log"),
                 recursive: false,
+                kind: LogSourceKind::Database,
             }),
             "filter" => Ok(Self {
                 name: "filter".to_string(),
                 dir: filter_log_dir(config),
                 prefix: Some("filter-"),
                 recursive: false,
+                kind: LogSourceKind::Database,
             }),
             "diagnostics" => Ok(Self {
                 name: "diagnostics".to_string(),
                 dir: filter_log_dir(config),
                 prefix: None,
                 recursive: true,
+                kind: LogSourceKind::Files,
             }),
             other => Err(anyhow!(
                 "unknown log source '{other}', expected daemon, filter, or diagnostics"
@@ -222,23 +254,55 @@ fn tail_lines(path: &Path, limit: usize) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::CreateLogRecord;
     use std::fs;
     use uuid::Uuid;
 
     #[tokio::test]
     async fn query_daemon_logs_returns_tail_and_filter() {
         let root = std::env::temp_dir().join(format!("printdog-logs-{}", Uuid::new_v4()));
-        let logs = root.join("logs");
-        fs::create_dir_all(&logs).unwrap();
-        fs::write(
-            logs.join("printdog.log.2026-05-30"),
-            "one\nneedle two\nthree\nneedle four\n",
-        )
-        .unwrap();
         let config_path = root.join("printdog.toml");
-        let config = Config::default();
+        let mut config = Config::default();
+        config.database.path = root.join("printdog.redb").display().to_string();
+        let db = Db::open(&config.database_path()).unwrap();
+        db.insert_log(CreateLogRecord {
+            source: "daemon".to_string(),
+            level: "INFO".to_string(),
+            target: None,
+            message: "one".to_string(),
+            fields_json: None,
+            text: "one".to_string(),
+            job_id: None,
+            connection_id: None,
+            created_at: None,
+        })
+        .unwrap();
+        db.insert_log(CreateLogRecord {
+            source: "daemon".to_string(),
+            level: "INFO".to_string(),
+            target: None,
+            message: "needle two".to_string(),
+            fields_json: None,
+            text: "needle two".to_string(),
+            job_id: None,
+            connection_id: None,
+            created_at: None,
+        })
+        .unwrap();
+        db.insert_log(CreateLogRecord {
+            source: "daemon".to_string(),
+            level: "INFO".to_string(),
+            target: None,
+            message: "needle four".to_string(),
+            fields_json: None,
+            text: "needle four".to_string(),
+            job_id: None,
+            connection_id: None,
+            created_at: None,
+        })
+        .unwrap();
 
-        let result = query_logs(&config_path, &config, "daemon", 10, Some("needle"))
+        let result = query_logs(db, &config_path, &config, "daemon", 10, Some("needle"))
             .await
             .unwrap();
 

@@ -3,6 +3,7 @@ mod api;
 mod cli;
 mod config;
 mod db;
+mod db_log;
 mod maintenance;
 mod models;
 mod perf;
@@ -31,6 +32,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -87,6 +90,7 @@ where
     storage::ensure_layout(&config.storage_path()).await?;
 
     let db = Db::open(&config.database_path())?;
+    db_log::install(db.clone());
     db.seed_printers(&config.printers)?;
     let recovery = db.recover_stale_jobs(config.worker.processing_timeout_secs)?;
 
@@ -277,9 +281,11 @@ fn is_loopback_bind_host(host: &str) -> bool {
 fn init_logging() {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("printdog=info,tower_http=info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
+    let fmt_layer = tracing_subscriber::fmt::layer().with_target(false);
+    tracing_subscriber::registry()
+        .with(fmt_layer)
+        .with(db_log::layer())
+        .with(filter)
         .init();
 }
 

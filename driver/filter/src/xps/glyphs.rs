@@ -661,7 +661,14 @@ fn local_name(qname: &[u8]) -> String {
 
 fn attr_string(elem: &quick_xml::events::BytesStart, key: &[u8]) -> Option<String> {
     elem.attributes().with_checks(false).find_map(|a| match a {
-        Ok(attr) if attr.key.0 == key => Some(String::from_utf8_lossy(&attr.value).to_string()),
+        Ok(attr) if attr.key.0 == key => {
+            let raw = String::from_utf8_lossy(&attr.value);
+            Some(
+                quick_xml::escape::unescape(&raw)
+                    .map(|v| v.into_owned())
+                    .unwrap_or_else(|_| raw.into_owned()),
+            )
+        }
         _ => None,
     })
 }
@@ -988,5 +995,18 @@ mod tests {
         assert_eq!(page.glyph_runs[0].unicode_string, "{2024}");
         // A string without the escape is untouched.
         assert_eq!(page.glyph_runs[1].unicode_string, "plain");
+    }
+
+    #[test]
+    fn unicode_string_unescapes_xml_entities() {
+        let xml = r##"<FixedPage Width="100" Height="100">
+            <Glyphs OriginX="0" OriginY="0" FontRenderingEmSize="12"
+                    UnicodeString="Some(&quot;portrait&quot;) &amp; &lt;ok&gt;" />
+          </FixedPage>"##;
+        let page = parse_fixed_page(xml).unwrap();
+        assert_eq!(
+            page.glyph_runs[0].unicode_string,
+            "Some(\"portrait\") & <ok>"
+        );
     }
 }

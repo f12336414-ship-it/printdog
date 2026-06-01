@@ -259,7 +259,7 @@ log_level = "info"            # error|warn|info|debug|trace
 
 - **PDF 与日志目录分开配**:`pdf_dir` 只放干净 PDF(`printdog-<时间戳>-<id>.pdf`);
   `log_dir` 放滚动日志(`filter-<pid>.<日期>.log`)和每个任务的诊断
-  (`diagnostics\<job_uuid>\` 下的 `input.xps` + `ticket.json`,渲染失败时再加
+  (`diagnostics\<job_uuid>\` 下的 `input.pdf`/`input.xps` + `ticket.json`,渲染失败时再加
   一份 `error.log`)。两者各自可单独留空。
 - 改配置后要让 filter 重新读取:重跑阶段 A——`v4_deploy.ps1` / `v4_dev_install.ps1`
   会顺带对配的目录授权 LocalService 写权限,并设好 `PRINTDOG_CONFIG`。

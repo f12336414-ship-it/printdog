@@ -17,21 +17,28 @@
 //!      must NEVER take the spooler down. Skipped entirely when
 //!      `[capture] retention_days = 0` ("diagnostics off").
 //!
-//! Init is gated behind `std::sync::Once`. `DllMain` MUST stay minimal
-//! (Windows loader-lock); callers invoke `ensure_tracing_initialized()` from
-//! the first non-`DllMain` entrypoint instead.
+//! `DllMain` MUST stay minimal (Windows loader-lock); callers invoke
+//! `ensure_tracing_initialized()` or `with_tracing_initialized()` from the
+//! first non-`DllMain` entrypoint instead.
 
 #[cfg(not(windows))]
 pub fn ensure_tracing_initialized() {}
 
+#[cfg(not(windows))]
+pub fn with_tracing_initialized<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
+
 #[cfg(windows)]
-pub use windows_impl::ensure_tracing_initialized;
+pub use windows_impl::{ensure_tracing_initialized, with_tracing_initialized};
 
 #[cfg(windows)]
 mod windows_impl {
     use crate::core::capture;
+    use std::fs::OpenOptions;
     use std::io::{self, Write};
-    use std::sync::{Mutex, Once};
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
     use tracing_subscriber::EnvFilter;
     use tracing_subscriber::Layer;
     use tracing_subscriber::Registry;
@@ -40,29 +47,31 @@ mod windows_impl {
     use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
     use windows::core::PCWSTR;
 
-    static INIT: Once = Once::new();
-    /// Held for the process lifetime so the appender's background thread
-    /// keeps flushing. Dropping it would close the file mid-job. The `Mutex`
-    /// makes the static `Sync`; it is touched once during init.
-    static FILE_GUARD: Mutex<Option<tracing_appender::non_blocking::WorkerGuard>> =
-        Mutex::new(None);
-
-    /// Initialize the global tracing subscriber on first call. Subsequent
-    /// calls are no-ops (per `Once` semantics) so it is safe to invoke from
-    /// every COM entrypoint.
+    static DISPATCH: OnceLock<tracing::Dispatch> = OnceLock::new();
+    /// Build this DLL's dispatcher on first use. Installing it globally is
+    /// best effort; callers that need reliable logs should use
+    /// [`with_tracing_initialized`] so the dispatcher is active for the current
+    /// COM callback thread even if a previous DLL version already set a global
+    /// subscriber.
     pub fn ensure_tracing_initialized() {
-        INIT.call_once(install_subscriber);
+        let _ = dispatch();
+    }
+
+    pub fn with_tracing_initialized<T>(f: impl FnOnce() -> T) -> T {
+        tracing::dispatcher::with_default(dispatch(), f)
     }
 
     type BoxedLayer = Box<dyn Layer<Registry> + Send + Sync + 'static>;
 
-    fn install_subscriber() {
-        // `RUST_LOG` wins; otherwise fall back to `[capture] log_level`, then
-        // `info`. This keeps an explicit env override available for debugging.
-        let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-            let level = capture::config().log_level.as_deref().unwrap_or("info");
-            EnvFilter::new(format!("printdog_filter={level},{level}"))
-        });
+    fn dispatch() -> &'static tracing::Dispatch {
+        DISPATCH.get_or_init(build_dispatch)
+    }
+
+    fn build_dispatch() -> tracing::Dispatch {
+        // Do not let a machine-wide or parent-process `RUST_LOG=warn` silence
+        // filter timing logs. The DLL has its own config path, with a
+        // filter-specific env override for one-off debugging.
+        let env_filter = build_env_filter();
 
         let odbg_layer: BoxedLayer = tracing_subscriber::fmt::layer()
             .with_ansi(false)
@@ -70,29 +79,29 @@ mod windows_impl {
             .with_writer(OutputDebugStringWriter)
             .boxed();
 
-        let mut layers: Vec<BoxedLayer> = vec![odbg_layer];
+        let layers: Vec<BoxedLayer> = vec![odbg_layer];
 
-        // `retention_days = 0` means "diagnostics off" — skip the file sink
-        // entirely and keep only the OutputDebugString sink. Otherwise the
-        // file sink is best-effort: if the directory is unwritable (locked-down
-        // host, AV interference) we keep the OutputDebugString sink alive.
-        if capture::config().retention_days != 0 {
-            if let Some((file_layer, guard)) = try_build_file_layer() {
-                if let Ok(mut slot) = FILE_GUARD.lock() {
-                    *slot = Some(guard);
-                }
-                layers.push(file_layer);
-            }
-        }
-
-        // EnvFilter is added last so it short-circuits both layers. Compose
+        // EnvFilter is added last so it short-circuits the debugger layer. Compose
         // the subscriber, then box it as a `Dispatch` to dodge the deeply
         // nested generic type that breaks `try_init`'s trait resolution.
         let subscriber = tracing_subscriber::registry().with(layers).with(env_filter);
-        let _ = tracing::dispatcher::set_global_default(tracing::Dispatch::new(subscriber));
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let _ = tracing::dispatcher::set_global_default(dispatch.clone());
+        dispatch
     }
 
-    fn try_build_file_layer() -> Option<(BoxedLayer, tracing_appender::non_blocking::WorkerGuard)> {
+    fn build_env_filter() -> EnvFilter {
+        if let Ok(spec) = std::env::var("PRINTDOG_FILTER_RUST_LOG") {
+            if let Ok(filter) = EnvFilter::try_new(spec) {
+                return filter;
+            }
+        }
+        let level = capture::config().log_level.as_deref().unwrap_or("info");
+        EnvFilter::new(format!("printdog_filter={level},{level}"))
+    }
+
+    #[allow(dead_code)]
+    fn try_build_file_layer() -> Option<BoxedLayer> {
         // `effective_log_dir` already probed writability and may have fallen
         // back to `%ProgramData%`; create_dir_all here is a cheap re-assert.
         let dir = capture::effective_log_dir();
@@ -106,13 +115,93 @@ mod windows_impl {
             .filename_suffix("log")
             .build(dir)
             .ok()?;
-        let (nb, guard) = tracing_appender::non_blocking(appender);
         let layer: BoxedLayer = tracing_subscriber::fmt::layer()
             .with_ansi(false)
             .with_target(false)
-            .with_writer(nb)
+            .with_writer(appender)
             .boxed();
-        Some((layer, guard))
+        Some(layer)
+    }
+
+    #[allow(dead_code)]
+    fn write_init_probe(stage: &str) {
+        let cfg = capture::config();
+        let rust_log = std::env::var("RUST_LOG").unwrap_or_default();
+        let filter_rust_log = std::env::var("PRINTDOG_FILTER_RUST_LOG").unwrap_or_default();
+        let printdog_config = std::env::var("PRINTDOG_CONFIG").unwrap_or_default();
+        let installed_config = Path::new(r"C:\printdog\printdog.toml");
+        let installed_config_read = match std::fs::read_to_string(installed_config) {
+            Ok(_) => "ok".to_string(),
+            Err(err) => err.to_string(),
+        };
+        let env_config_read = if printdog_config.is_empty() {
+            "<unset>".to_string()
+        } else {
+            match std::fs::read_to_string(&printdog_config) {
+                Ok(_) => "ok".to_string(),
+                Err(err) => err.to_string(),
+            }
+        };
+        let configured_log_dir = cfg
+            .log_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<unset>".to_string());
+        let line = format!(
+            "{} [printdog_filter] tracing_init_probe stage={} pid={} effective_log_dir={} configured_log_dir={} retention_days={} log_level={} printdog_config={} printdog_config_read={} installed_config_read={} rust_log={} filter_rust_log={}\n",
+            capture::local_timestamp(),
+            stage,
+            std::process::id(),
+            capture::effective_log_dir().display(),
+            configured_log_dir,
+            cfg.retention_days,
+            cfg.log_level.as_deref().unwrap_or("<unset>"),
+            empty_as_unset(&printdog_config),
+            env_config_read,
+            installed_config_read,
+            empty_as_unset(&rust_log),
+            empty_as_unset(&filter_rust_log),
+        );
+
+        for dir in probe_dirs() {
+            if append_probe_line(&dir, &line).is_ok() {
+                return;
+            }
+        }
+    }
+
+    fn probe_dirs() -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        dirs.push(capture::effective_log_dir().to_path_buf());
+        if let Some(program_data) = std::env::var_os("ProgramData") {
+            dirs.push(PathBuf::from(program_data).join("PrintDog").join("filter"));
+        }
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            dirs.push(PathBuf::from(system_root).join("Temp").join("PrintDog"));
+        }
+        dirs
+    }
+
+    fn append_probe_line(dir: &Path, line: &str) -> io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join(filter_log_file_name());
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        file.write_all(line.as_bytes())?;
+        file.flush()
+    }
+
+    fn filter_log_file_name() -> String {
+        let ts = capture::local_timestamp();
+        let date = if ts.len() >= 8 {
+            format!("{}-{}-{}", &ts[0..4], &ts[4..6], &ts[6..8])
+        } else {
+            "unknown-date".to_string()
+        };
+        format!("filter-{}.{}.log", std::process::id(), date)
+    }
+
+    fn empty_as_unset(value: &str) -> &str {
+        if value.is_empty() { "<unset>" } else { value }
     }
 
     /// `MakeWriter` that forwards each formatted record to `OutputDebugStringW`.
@@ -174,6 +263,22 @@ mod windows_impl {
             }
             // After init, a log call must not panic.
             tracing::info!("tracing_init smoke");
+        }
+
+        #[test]
+        fn with_tracing_initialized_runs_closure() {
+            let value = with_tracing_initialized(|| {
+                tracing::info!("tracing_init local dispatch smoke");
+                42
+            });
+            assert_eq!(value, 42);
+        }
+
+        #[test]
+        fn filter_log_file_name_uses_filter_prefix_and_log_suffix() {
+            let name = filter_log_file_name();
+            assert!(name.starts_with(&format!("filter-{}.", std::process::id())));
+            assert!(name.ends_with(".log"));
         }
     }
 }

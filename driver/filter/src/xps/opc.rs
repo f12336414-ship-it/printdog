@@ -11,7 +11,8 @@
 //! reassembles them transparently so callers above this layer never need
 //! to know whether a part is a single ZIP entry or many.
 
-use std::io::{Cursor, Read};
+use std::collections::BTreeSet;
+use std::io::{Cursor, Read, Write};
 
 /// Strip braces, percent-encode (`%XX`) decode, and lowercase a path
 /// fragment so two slightly different spellings of the same OPC part
@@ -171,6 +172,167 @@ pub(crate) fn logical_part_name(entry_name: &str) -> &str {
         &entry_name[..slash]
     } else {
         entry_name
+    }
+}
+
+/// Return true when the OPC package contains at least one interleaved piece
+/// entry. Used by external-tool adapters to distinguish "plain package" from
+/// "package needed normalization but failed validation".
+pub(crate) fn has_piecewise_parts(xps_bytes: &[u8]) -> bool {
+    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(xps_bytes)) else {
+        return false;
+    };
+    for i in 0..archive.len() {
+        let Ok(entry) = archive.by_index(i) else {
+            continue;
+        };
+        if logical_part_name(entry.name()) != entry.name() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Rewrite an XPS package so every OPC piecewise part is materialized as a
+/// normal single ZIP entry. Returns `None` when the package has no pieces, is
+/// not a readable ZIP, contains a malformed piece run, or the normalized
+/// package fails basic self-validation against the source package.
+///
+/// This is mainly for external tools that do not implement OPC interleaved
+/// part reassembly themselves. Internal readers should prefer
+/// [`read_archive_entry`] so they can avoid rewriting the whole package.
+pub fn normalize_piecewise_package(xps_bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(xps_bytes)).ok()?;
+    let mut piece_logical_names = BTreeSet::new();
+    let mut literal_names_lower = BTreeSet::new();
+    let mut passthrough_indices = Vec::new();
+
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).ok()?;
+        let name = entry.name().to_string();
+        let logical = logical_part_name(&name);
+        if logical == name {
+            literal_names_lower.insert(name.to_ascii_lowercase());
+            passthrough_indices.push((i, name, entry.is_dir()));
+        } else {
+            piece_logical_names.insert(logical.to_string());
+        }
+    }
+
+    if piece_logical_names.is_empty() {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    {
+        let mut writer = zip::ZipWriter::new(Cursor::new(&mut out));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+
+        for (idx, name, is_dir) in passthrough_indices {
+            if is_dir {
+                writer.add_directory(name, opts).ok()?;
+                continue;
+            }
+            let mut entry = archive.by_index(idx).ok()?;
+            let mut bytes = Vec::with_capacity(entry.size() as usize);
+            entry.read_to_end(&mut bytes).ok()?;
+            writer.start_file(name, opts).ok()?;
+            writer.write_all(&bytes).ok()?;
+        }
+
+        for logical_name in &piece_logical_names {
+            if literal_names_lower.contains(&logical_name.to_ascii_lowercase()) {
+                continue;
+            }
+            let bytes = read_archive_entry(&mut archive, logical_name)?;
+            writer.start_file(logical_name.as_str(), opts).ok()?;
+            writer.write_all(&bytes).ok()?;
+        }
+
+        writer.finish().ok()?;
+    }
+
+    if !validate_normalized_piecewise_package(xps_bytes, &out, &piece_logical_names) {
+        return None;
+    }
+    Some(out)
+}
+
+fn validate_normalized_piecewise_package(
+    source: &[u8],
+    normalized: &[u8],
+    piece_logical_names: &BTreeSet<String>,
+) -> bool {
+    if let (Some(source_pages), Some(normalized_pages)) = (
+        crate::xps::page_count::count_pages(source),
+        crate::xps::page_count::count_pages(normalized),
+    ) {
+        if source_pages != normalized_pages {
+            return false;
+        }
+    }
+
+    let mut normalized_archive = match zip::ZipArchive::new(Cursor::new(normalized)) {
+        Ok(archive) => archive,
+        Err(_) => return false,
+    };
+    for i in 0..normalized_archive.len() {
+        let Ok(entry) = normalized_archive.by_index(i) else {
+            return false;
+        };
+        if logical_part_name(entry.name()) != entry.name() {
+            return false;
+        }
+    }
+
+    let mut source_archive = match zip::ZipArchive::new(Cursor::new(source)) {
+        Ok(archive) => archive,
+        Err(_) => return false,
+    };
+    for logical_name in piece_logical_names {
+        let Some(source_bytes) = read_archive_entry(&mut source_archive, logical_name) else {
+            return false;
+        };
+        let Some(normalized_bytes) = read_archive_entry(&mut normalized_archive, logical_name)
+        else {
+            return false;
+        };
+        if source_bytes != normalized_bytes {
+            return false;
+        }
+        if is_xmlish_part_name(logical_name) && !is_well_formed_utf8_xml(&normalized_bytes) {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn is_xmlish_part_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".xml")
+        || lower.ends_with(".rels")
+        || lower.ends_with(".fdseq")
+        || lower.ends_with(".fdoc")
+        || lower.ends_with(".fpage")
+}
+
+fn is_well_formed_utf8_xml(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        // XPS XML is normally UTF-8, but XML can legally be encoded
+        // differently. Avoid rejecting a package only because this cheap
+        // validator cannot decode its declaration.
+        return true;
+    };
+    let mut reader = quick_xml::Reader::from_str(text);
+    reader.config_mut().trim_text(false);
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Eof) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
     }
 }
 
@@ -399,6 +561,85 @@ mod tests {
         let mut archive = zip::ZipArchive::new(Cursor::new(xps.as_slice())).unwrap();
         let got = read_archive_entry(&mut archive, "Documents/1/Pages/1.fpage").unwrap();
         assert_eq!(got, b"<FixedPage></FixedPage>");
+    }
+
+    #[test]
+    fn normalize_piecewise_package_returns_none_for_plain_package() {
+        let xps = build_zip(&[
+            ("[Content_Types].xml", b"types"),
+            ("Documents/1/Pages/1.fpage", b"<FixedPage/>"),
+        ]);
+
+        assert!(normalize_piecewise_package(&xps).is_none());
+    }
+
+    #[test]
+    fn normalize_piecewise_package_materializes_logical_parts() {
+        let xps = build_zip(&[
+            ("_rels/.rels", b"rels"),
+            ("[Content_Types].xml/[0].last.piece", b"<Types/>"),
+            (
+                "Documents/1/Pages/1.fpage/[1].last.piece",
+                b"tail</FixedPage>",
+            ),
+            ("Documents/1/Pages/1.fpage/[0].piece", b"<FixedPage>head-"),
+        ]);
+
+        let normalized = normalize_piecewise_package(&xps).expect("normalized package");
+        let mut archive = zip::ZipArchive::new(Cursor::new(normalized.as_slice())).unwrap();
+        assert!(archive.by_name("_rels/.rels").is_ok());
+        assert!(archive.by_name("[Content_Types].xml").is_ok());
+        assert!(archive.by_name("Documents/1/Pages/1.fpage").is_ok());
+        assert!(
+            archive
+                .by_name("[Content_Types].xml/[0].last.piece")
+                .is_err()
+        );
+        assert!(
+            archive
+                .by_name("Documents/1/Pages/1.fpage/[0].piece")
+                .is_err()
+        );
+
+        let got = read_archive_entry(&mut archive, "Documents/1/Pages/1.fpage").unwrap();
+        assert_eq!(got, b"<FixedPage>head-tail</FixedPage>");
+    }
+
+    #[test]
+    fn normalize_piecewise_package_keeps_literal_entry_when_pieces_coexist() {
+        let xps = build_zip(&[
+            ("[Content_Types].xml", b"types"),
+            ("Documents/1/Pages/1.fpage", b"<FixedPage/>"),
+            ("Documents/1/Pages/1.fpage/[0].piece", b"piece-"),
+            ("Documents/1/Pages/1.fpage/[1].last.piece", b"bytes"),
+        ]);
+
+        let normalized = normalize_piecewise_package(&xps).expect("normalized package");
+        let mut archive = zip::ZipArchive::new(Cursor::new(normalized.as_slice())).unwrap();
+        let got = read_archive_entry(&mut archive, "Documents/1/Pages/1.fpage").unwrap();
+        assert_eq!(got, b"<FixedPage/>");
+        assert_eq!(archive.len(), 2);
+    }
+
+    #[test]
+    fn has_piecewise_parts_detects_interleaved_entries() {
+        let plain = build_zip(&[("Documents/1/Pages/1.fpage", b"<FixedPage/>")]);
+        assert!(!has_piecewise_parts(&plain));
+
+        let piecewise = build_zip(&[("Documents/1/Pages/1.fpage/[0].last.piece", b"<FixedPage/>")]);
+        assert!(has_piecewise_parts(&piecewise));
+    }
+
+    #[test]
+    fn normalize_piecewise_package_rejects_invalid_merged_xml() {
+        let xps = build_zip(&[
+            ("[Content_Types].xml", b"<Types/>"),
+            ("Documents/1/Pages/1.fpage/[0].piece", b"<FixedPage>"),
+            ("Documents/1/Pages/1.fpage/[1].last.piece", b"</WrongRoot>"),
+        ]);
+
+        assert!(has_piecewise_parts(&xps));
+        assert!(normalize_piecewise_package(&xps).is_none());
     }
 
     #[test]
