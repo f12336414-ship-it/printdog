@@ -389,7 +389,17 @@ Write-SigningManifest $ManifestFile $ManifestItems $cert (Join-Path $PkgStage "P
 # =======================================================================
 Write-Host "==> [I] 布局 $DeployDir" -ForegroundColor Cyan
 $DeployDir = Assert-UnderRepoTarget $DeployDir
-if (Test-Path $DeployDir) { Remove-Item -LiteralPath $DeployDir -Recurse -Force }
+if (Test-Path $DeployDir) {
+    try {
+        Remove-Item -LiteralPath $DeployDir -Recurse -Force -ErrorAction Stop
+    } catch {
+        $remaining = @(Get-ChildItem -LiteralPath $DeployDir -Force -Recurse -ErrorAction SilentlyContinue)
+        if ($remaining.Count -gt 0) {
+            throw
+        }
+        Write-Warning "    Could not remove empty deploy root '$DeployDir' (likely another shell is using it); reusing it."
+    }
+}
 $DeployDriver  = Join-Path $DeployDir "driver"
 $DeployInf     = Join-Path $DeployDriver "inf"
 $DeployScripts = Join-Path $DeployDir "scripts"
@@ -529,20 +539,23 @@ SHA256；安装脚本会先校验它，避免误用旧的 PrintDog.cat。
     [capture]
     pdf_dir = "D:/JHCAServices/JHEmrPadOperaTool/PrintPdfTempFiles"
     log_dir = "C:/printdog/logs/filter"
-    retention_days = 7
+    retention_days = 0
+    log_level = "error"
 
   配了 pdf_dir 后，daemon 进入 capture-only 模式：PDF 直接平铺写到这个
   业务目录，文件名来自源文件名（例如 1111.txt -> 1111.pdf），job 只记录
   hash/目标路径等属性并标记 completed，不再额外保存一份内部 jobs/<id> PDF。
   如果没有配置 pdf_dir，才会使用 C:\printdog\files\jobs\<job_id>\ 作为
-  daemon 的内部任务存储。
+  daemon 的内部任务存储。不要把 pdf_dir 指到 log_dir；否则业务 PDF 会和日志
+  混在同一个目录里。
 
-  当前诊断包会临时打开 XPS 采样：每次打印会写
+  默认不采样每次打印的输入包。需要临时排查转换问题时，把 retention_days 改成
+  7 并重启 Print Spooler，之后每次打印会写：
     C:\printdog\logs\filter\diagnostics\<job_uuid>\input.pdf  # PDFRenderFilter 链路
     C:\printdog\logs\filter\diagnostics\<job_uuid>\input.xps  # 旧 XPS 后端链路
     C:\printdog\logs\filter\diagnostics\<job_uuid>\ticket.json
   redb 日志只记录 hash、大小、日期和各阶段耗时，不把 XPS 正文落库。拷贝
-  input.pdf/input.xps 给开发排查后，可以把 retention_days 改回 0 并重启 Print Spooler。
+  input.pdf/input.xps 给开发排查后，把 retention_days 改回 0 并重启 Print Spooler。
 
 【升级 / 卸载注意】
   不要手动删除 C:\printdog 当作卸载。Windows 打印机队列、驱动对象、

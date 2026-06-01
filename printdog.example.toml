@@ -111,11 +111,12 @@ pdf_dir = ""
 # never collide); each job's input XPS, ticket JSON, and any exception log go
 # under diagnostics\<job_uuid>\. Empty = %ProgramData%\PrintDog\filter.
 log_dir = ""
-# Diagnostics retention in days. N > 0 prunes diagnostics + rolling logs in
-# log_dir older than N days. 0 = diagnostics OFF: only the clean PDF copy and
-# exception logs are written (no XPS, no ticket JSON, no rolling log). The
-# pdf_dir is never auto-pruned — manage it yourself. Default 7.
-retention_days = 7
+# Diagnostics retention in days. N > 0 enables per-job diagnostics and prunes
+# diagnostics + rolling logs in log_dir older than N days. 0 = diagnostics OFF:
+# only the clean PDF copy and exception logs are written (no XPS, no ticket
+# JSON, no rolling log). The pdf_dir is never auto-pruned — manage it yourself.
+# Default 0.
+retention_days = 0
 # Filter log level: error | warn | info | debug | trace. Empty = info. The
 # RUST_LOG environment variable still overrides this when set.
 log_level = "info"

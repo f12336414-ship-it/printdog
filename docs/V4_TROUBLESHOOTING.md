@@ -117,7 +117,7 @@ shutdown /r /t 0
 [capture]
 pdf_dir = "D:/PrintDogOut"     # 渲染出的干净 PDF 副本（平铺）
 log_dir = "D:/PrintDogLogs"    # 滚动日志 + 每任务诊断
-retention_days = 7             # 日志保留天数；0 = 关诊断、只留 PDF + 异常日志
+retention_days = 0             # 默认关诊断；排查时临时改成 7
 ```
 
 `Restart-Service Spooler` 让 filter 重读配置。之后每个打印任务：
@@ -126,7 +126,8 @@ retention_days = 7             # 日志保留天数；0 = 关诊断、只留 PDF
 - 渲染失败再落一份详细 `error.log`（含错误链 + HRESULT + ticket 摘要）；
 - 干净 PDF 副本落 `pdf_dir\printdog-<时间戳>-<id>.pdf`。
 
-`retention_days` 自动按天清理 `log_dir`，不会无限涨；异常日志不受其影响、恒保留。
+`retention_days > 0` 才会采样每任务输入包并按天清理 `log_dir`；默认 `0` 不写
+`input.pdf`/`input.xps`/`ticket.json`。异常日志不受其影响、恒保留。
 
 **PDF backend 切换**（pdfium 出问题时回退到 stub 透传 XPS 排除渲染问题）：
 

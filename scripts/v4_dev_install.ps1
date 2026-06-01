@@ -67,6 +67,13 @@ WDK install the driver.
 
 .PARAMETER NoOpenAdmin
 Do not open the local admin web page after a successful daemon install.
+
+.PARAMETER EnableInputDiagnostics
+Enable per-job input/ticket diagnostics under [capture].log_dir\diagnostics.
+Default off for production-style installs; exception logs are still written.
+
+.PARAMETER InputDiagnosticsRetentionDays
+Retention days used when -EnableInputDiagnostics is set. Defaults to 7.
 #>
 param(
     [string]$Configuration = "release",
@@ -84,7 +91,10 @@ param(
     [switch]$ForceConfig,
     [switch]$StageMupdf,
     [switch]$PreSigned,
-    [switch]$NoOpenAdmin
+    [switch]$NoOpenAdmin,
+    [switch]$EnableInputDiagnostics,
+    [ValidateRange(1, 3650)]
+    [int]$InputDiagnosticsRetentionDays = 7
 )
 
 $ErrorActionPreference = "Stop"
@@ -96,6 +106,7 @@ Set-StrictMode -Version Latest
 # the daemon at boot.
 $ServiceName    = "PrintDog"
 $LegacyTaskName = "PrintDog"
+$DesiredInputDiagnosticsRetentionDays = if ($EnableInputDiagnostics) { $InputDiagnosticsRetentionDays } else { 0 }
 
 # -----------------------------------------------------------------------
 # Pre-flight
@@ -894,10 +905,39 @@ function Repair-DuplicateTomlKeysInSection([string]$Section) {
     }
 }
 
-function Ensure-CaptureDiagnosticsConfig(
+function Get-TomlStringValueInSection(
+    [string]$Section,
+    [string]$Key
+) {
+    $keyPattern = [regex]::Escape($Key)
+    $match = [regex]::Match($Section, "(?m)^\s*$keyPattern\s*=\s*[`"']([^`"']*)[`"']")
+    if (-not $match.Success) { return $null }
+    return $match.Groups[1].Value.Trim()
+}
+
+function Normalize-CapturePathForCompare(
+    [string]$Path,
+    [string]$Base
+) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return "" }
+    $expanded = [Environment]::ExpandEnvironmentVariables($Path.Trim())
+    if (-not [System.IO.Path]::IsPathRooted($expanded)) {
+        $expanded = Join-Path $Base $expanded
+    }
+    try {
+        $expanded = [System.IO.Path]::GetFullPath($expanded)
+    } catch {
+        # Keep the raw expanded path; comparison still catches the common
+        # absolute-path cases that caused output PDFs to land in the log dir.
+    }
+    return (($expanded -replace '[\\/]+$', '').ToLowerInvariant())
+}
+
+function Ensure-CaptureConfig(
     [string]$ConfigPath,
     [string]$Root,
-    [int]$RetentionDays = 7
+    [int]$RetentionDays = 0,
+    [switch]$ClearPdfDirWhenItUsesLogDir
 ) {
     $logDir = Get-DefaultFilterLogDir $Root
     if (-not (Test-Path $ConfigPath)) {
@@ -905,6 +945,7 @@ function Ensure-CaptureDiagnosticsConfig(
             Changed = $false
             LogDir = $logDir
             RetentionDays = $RetentionDays
+            ClearedPdfDir = $false
         }
     }
 
@@ -913,14 +954,15 @@ function Ensure-CaptureDiagnosticsConfig(
 
     $safeLogDir = Escape-TomlString (To-TomlPath $logDir)
     $changed = $false
+    $clearedPdfDir = $false
     $sectionMatch = [regex]::Match($content, '(?ms)^\s*\[capture\]\s*.*?(?=^\s*\[|\z)')
 
     if (-not $sectionMatch.Success) {
         $section = @"
 
 [capture]
-# Temporary diagnostics for slow-print investigation. Remove or set
-# retention_days = 0 after the XPS sample has been collected.
+# Filter error logs and optional per-job input diagnostics.
+# Keep retention_days = 0 unless input.pdf/input.xps samples are needed.
 log_dir = "$safeLogDir"
 retention_days = $RetentionDays
 "@
@@ -942,13 +984,35 @@ retention_days = $RetentionDays
         $retentionMatch = [regex]::Match($section, '(?m)^([ \t]*retention_days[ \t]*=[ \t]*)(\d+)([ \t]*(?:#.*?)?\r?$)')
         if ($retentionMatch.Success) {
             $currentRetention = [int]$retentionMatch.Groups[2].Value
-            if ($currentRetention -le 0) {
+            if ($currentRetention -ne $RetentionDays) {
                 $replacement = $retentionMatch.Groups[1].Value + $RetentionDays + $retentionMatch.Groups[3].Value
                 $section = $section.Substring(0, $retentionMatch.Index) + $replacement + $section.Substring($retentionMatch.Index + $retentionMatch.Length)
                 $changed = $true
             }
         } else {
             $addLines += "retention_days = $RetentionDays"
+        }
+
+        if ($ClearPdfDirWhenItUsesLogDir) {
+            $pdfDir = Get-TomlStringValueInSection $section "pdf_dir"
+            if (-not [string]::IsNullOrWhiteSpace($pdfDir)) {
+                $configuredLogDir = Get-TomlStringValueInSection $section "log_dir"
+                if ([string]::IsNullOrWhiteSpace($configuredLogDir)) {
+                    $configuredLogDir = $logDir
+                }
+                $normalizedPdfDir = Normalize-CapturePathForCompare $pdfDir $Root
+                $normalizedLogDir = Normalize-CapturePathForCompare $configuredLogDir $Root
+                if (($normalizedPdfDir.Length -gt 0) -and ($normalizedPdfDir -eq $normalizedLogDir)) {
+                    $section = [regex]::Replace(
+                        $section,
+                        '(?m)^[ \t]*pdf_dir[ \t]*=[ \t]*["''][^"'']*["''][ \t]*(?:#.*?)?\r?$',
+                        'pdf_dir = ""',
+                        1
+                    )
+                    $changed = $true
+                    $clearedPdfDir = $true
+                }
+            }
         }
 
         if ($addLines.Count -gt 0) {
@@ -969,6 +1033,7 @@ retention_days = $RetentionDays
         Changed = $changed
         LogDir = $logDir
         RetentionDays = $RetentionDays
+        ClearedPdfDir = $clearedPdfDir
     }
 }
 
@@ -1263,11 +1328,18 @@ re-run with -SkipDaemonAutoStart.
         }
     }
 
-    $captureDiagnostics = Ensure-CaptureDiagnosticsConfig $configPath $InstallDir 7
-    if ($captureDiagnostics.Changed) {
-        Write-Host "    Enabled temporary input diagnostics: $($captureDiagnostics.LogDir)\diagnostics\<job_uuid>\input.pdf|input.xps"
+    $captureConfig = Ensure-CaptureConfig $configPath $InstallDir $DesiredInputDiagnosticsRetentionDays -ClearPdfDirWhenItUsesLogDir
+    if ($captureConfig.ClearedPdfDir) {
+        Write-Host "    Cleared [capture].pdf_dir because it pointed at the log directory; set pdf_dir to a separate business output directory if needed."
+    }
+    if ($DesiredInputDiagnosticsRetentionDays -gt 0) {
+        if ($captureConfig.Changed) {
+            Write-Host "    Enabled input diagnostics: $($captureConfig.LogDir)\diagnostics\<job_uuid>\input.pdf|input.xps"
+        } else {
+            Write-Host "    Input diagnostics config present: $($captureConfig.LogDir)\diagnostics\<job_uuid>\input.pdf|input.xps"
+        }
     } else {
-        Write-Host "    Input diagnostics config present: $($captureDiagnostics.LogDir)\diagnostics\<job_uuid>\input.pdf|input.xps"
+        Write-Host "    Input diagnostics disabled (retention_days=0). Use -EnableInputDiagnostics when collecting input.pdf/input.xps samples."
     }
 
     Write-DaemonInstallStep "Installing the PrintDog Windows service (autostart, no Spooler dependency)"
@@ -1376,7 +1448,11 @@ if ($DaemonStaged) {
     } else {
         Write-Host "MuPDF:     not staged; normal jobs use Windows PDFRenderFilter.dll -> PDF passthrough"
     }
-    Write-Host "Input diag: $InstallDir\logs\filter\diagnostics\<job_uuid>\input.pdf|input.xps"
+    if ($DesiredInputDiagnosticsRetentionDays -gt 0) {
+        Write-Host "Input diag: $InstallDir\logs\filter\diagnostics\<job_uuid>\input.pdf|input.xps"
+    } else {
+        Write-Host "Input diag: disabled (retention_days=0; use -EnableInputDiagnostics to collect input.pdf/input.xps)"
+    }
     Write-Host "Health:    http://127.0.0.1:$Port/health"
     Write-Host "Admin:     http://127.0.0.1:$Port/admin/"
     Write-Host ""

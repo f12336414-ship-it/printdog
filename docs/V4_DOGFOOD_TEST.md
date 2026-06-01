@@ -253,11 +253,12 @@ test signing 没被 Windows 更新冲掉（重启后 `bcdedit` 仍是 `Yes`）�
 [capture]
 pdf_dir = "D:/PrintDogOut"    # 渲染出的 PDF 副本(平铺、干净)。留空 = 不导出
 log_dir = "D:/PrintDogLogs"   # 日志 + 诊断。留空 = %ProgramData%\PrintDog\filter
-retention_days = 7            # 日志保留天数;0 = 只留干净 PDF + 异常日志
+retention_days = 0            # 默认关闭每任务输入诊断;排查时临时改成 7
 log_level = "info"            # error|warn|info|debug|trace
 ```
 
-- **PDF 与日志目录分开配**:`pdf_dir` 只放干净 PDF(`printdog-<时间戳>-<id>.pdf`);
+- **PDF 与日志目录分开配**:`pdf_dir` 只放干净 PDF(`printdog-<时间戳>-<id>.pdf`)，不要和
+  `log_dir` 指到同一个目录；
   `log_dir` 放滚动日志(`filter-<pid>.<日期>.log`)和每个任务的诊断
   (`diagnostics\<job_uuid>\` 下的 `input.pdf`/`input.xps` + `ticket.json`,渲染失败时再加
   一份 `error.log`)。两者各自可单独留空。
