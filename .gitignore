@@ -5,5 +5,7 @@
 /data/
 /printdog.toml
 /.codegraph/
+/packaging/windows/logs/
+**/.vs/
 **/bin/
 **/obj/

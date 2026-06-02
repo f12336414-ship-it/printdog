@@ -3,9 +3,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::time::Instant;
-use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
-};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR};
 use windows::Win32::Storage::Xps::Printing::{
     IXpsPrintJob, IXpsPrintJobStream, StartXpsPrintJob, XPS_JOB_COMPLETED, XPS_JOB_STATUS,
 };

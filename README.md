@@ -36,4 +36,8 @@ The example config uses `print.mode = "dry-run"` so the server can be verified b
 
 For packaging and single-node deployment, see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
+Project guide: [中文](docs/PROJECT_GUIDE.zh-CN.md) / [English](docs/PROJECT_GUIDE.en-US.md).
+
+For the current end-to-end Windows v4 data flow, see [docs/CURRENT_PROJECT_PIPELINE.md](docs/CURRENT_PROJECT_PIPELINE.md).
+
 For a Windows production trial with the v4 virtual printer, see [docs/WINDOWS_PRODUCTION_TEST.md](docs/WINDOWS_PRODUCTION_TEST.md).

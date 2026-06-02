@@ -537,7 +537,7 @@ SHA256；安装脚本会先校验它，避免误用旧的 PrintDog.cat。
 
   业务输出路径由 C:\printdog\printdog.toml 的 [capture].pdf_dir 决定：
     [capture]
-    pdf_dir = "D:/JHCAServices/JHEmrPadOperaTool/PrintPdfTempFiles"
+    pdf_dir = "D:/PrintDogOut"
     log_dir = "C:/printdog/logs/filter"
     retention_days = 0
     log_level = "error"

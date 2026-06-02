@@ -323,7 +323,7 @@ mod tests {
     fn scans_xml_text_for_business_filename() {
         let xps = build_xps_without_core_properties(
             "Documents/1/FixedDocument.fdoc",
-            r#"<FixedDocument>source=D:\JHCAServices\JHEmrPadOperaTool\PrintPdfTempFiles\45535064-8-1-0000621107-2-5-10.pdf</FixedDocument>"#,
+            r#"<FixedDocument>source=D:\PrintDogOut\45535064-8-1-0000621107-2-5-10.pdf</FixedDocument>"#,
         );
         assert_eq!(
             extract_document_name(&xps).as_deref(),
