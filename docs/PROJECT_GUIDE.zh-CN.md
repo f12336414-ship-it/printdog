@@ -138,11 +138,3 @@ Windows 驱动/filter 包不在默认 workspace members 内，单独测试时使
 ```powershell
 cargo test -p printdog-filter
 ```
-
-## 公开仓库注意事项
-
-- 不提交 `target/`、`.codegraph/`、`.claude/`、`.vs/`、`bin/`、`obj/`。
-- 不提交本机 `printdog.toml`，公开配置请使用 `printdog.example.toml`。
-- 不提交真实 token、业务目录私密路径、生产日志或诊断输入包。
-- Windows 测试签名证书和正式 WHQL/EV 签名流程应按部署环境单独处理。
-

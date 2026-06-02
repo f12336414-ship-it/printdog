@@ -138,11 +138,3 @@ The Windows driver/filter package is not part of the default workspace members. 
 ```powershell
 cargo test -p printdog-filter
 ```
-
-## Public Repository Notes
-
-- Do not commit `target/`, `.codegraph/`, `.claude/`, `.vs/`, `bin/`, or `obj/`.
-- Do not commit local `printdog.toml`; public config should use `printdog.example.toml`.
-- Do not commit real tokens, private business paths, production logs, or diagnostic input packages.
-- Windows test-signing certificates and production WHQL/EV signing should be handled separately for each deployment environment.
-
