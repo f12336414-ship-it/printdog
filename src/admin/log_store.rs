@@ -7,7 +7,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-const MAX_LINES: usize = 2_000;
+const MAX_FILE_LINES: usize = 2_000;
 const MAX_FILES: usize = 16;
 const MAX_TAIL_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -16,6 +16,10 @@ pub struct LogQueryResult {
     pub source: String,
     pub directory: String,
     pub files: Vec<String>,
+    pub total: usize,
+    pub offset: usize,
+    pub limit: usize,
+    pub has_more: bool,
     pub lines: Vec<LogLine>,
 }
 
@@ -25,36 +29,80 @@ pub struct LogLine {
     pub text: String,
 }
 
+pub async fn query_redb_path_logs(
+    path: &Path,
+    display_name: &str,
+    offset: usize,
+    limit: usize,
+    query: Option<&str>,
+) -> Result<LogQueryResult> {
+    let path = path.to_path_buf();
+    let display_name = display_name.to_string();
+    let query_owned = query.map(ToOwned::to_owned);
+    let rows = tokio::task::spawn_blocking(move || {
+        let db = Db::open(&path)?;
+        db.list_logs_page("all", offset, limit, query_owned.as_deref())
+    })
+    .await
+    .context("redb log query task failed")??;
+
+    Ok(LogQueryResult {
+        source: "redb-file".to_string(),
+        directory: display_name,
+        files: vec!["redb:logs".to_string()],
+        total: rows.total,
+        offset: rows.offset,
+        limit: rows.limit,
+        has_more: rows.has_more,
+        lines: rows
+            .logs
+            .into_iter()
+            .map(|row| LogLine {
+                file: row.source,
+                text: row.text,
+            })
+            .collect(),
+    })
+}
+
 pub async fn query_logs(
     db: Db,
     config_path: &Path,
     config: &Config,
     source: &str,
-    lines: usize,
+    offset: usize,
+    limit: usize,
     query: Option<&str>,
 ) -> Result<LogQueryResult> {
     let source = LogSource::resolve(config_path, config, source)?;
-    let limit = lines.clamp(1, MAX_LINES);
     if source.kind == LogSourceKind::Database {
         let source_name = source.name.clone();
         let query_owned = query.map(ToOwned::to_owned);
         let db_path = config.database_path();
-        let rows = db
-            .blocking(move |db| db.list_logs(&source_name, limit, query_owned.as_deref()))
+        let page = db
+            .blocking(move |db| {
+                db.list_logs_page(&source_name, offset, limit, query_owned.as_deref())
+            })
             .await?;
         return Ok(LogQueryResult {
             source: source.name,
             directory: db_path.display().to_string(),
             files: vec!["redb:logs".to_string()],
-            lines: rows
+            total: page.total,
+            offset: page.offset,
+            limit: page.limit,
+            has_more: page.has_more,
+            lines: page
+                .logs
                 .into_iter()
                 .map(|row| LogLine {
-                    file: "redb".to_string(),
+                    file: row.source,
                     text: row.text,
                 })
                 .collect(),
         });
     }
+    let limit = limit.clamp(1, MAX_FILE_LINES);
     let needle = query
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -97,6 +145,10 @@ pub async fn query_logs(
             source: source.name,
             directory: source.dir.display().to_string(),
             files: used_files,
+            total: selected.len(),
+            offset: 0,
+            limit,
+            has_more: false,
             lines: selected,
         })
     })
@@ -126,6 +178,13 @@ impl LogSource {
                 name: "daemon".to_string(),
                 dir: install_dir.join("logs"),
                 prefix: Some("printdog.log"),
+                recursive: false,
+                kind: LogSourceKind::Database,
+            }),
+            "all" | "redb" => Ok(Self {
+                name: "all".to_string(),
+                dir: install_dir.join("logs"),
+                prefix: None,
                 recursive: false,
                 kind: LogSourceKind::Database,
             }),
@@ -302,13 +361,57 @@ mod tests {
         })
         .unwrap();
 
-        let result = query_logs(db, &config_path, &config, "daemon", 10, Some("needle"))
+        let result = query_logs(db, &config_path, &config, "daemon", 0, 10, Some("needle"))
             .await
             .unwrap();
 
         assert_eq!(result.lines.len(), 2);
         assert!(result.lines[0].text.contains("needle two"));
         assert!(result.lines[1].text.contains("needle four"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn query_all_database_logs_returns_every_redb_source() {
+        let root = std::env::temp_dir().join(format!("printdog-logs-{}", Uuid::new_v4()));
+        let config_path = root.join("printdog.toml");
+        let mut config = Config::default();
+        config.database.path = root.join("printdog.redb").display().to_string();
+        let db = Db::open(&config.database_path()).unwrap();
+        db.insert_log(CreateLogRecord {
+            source: "daemon".to_string(),
+            level: "INFO".to_string(),
+            target: None,
+            message: "daemon one".to_string(),
+            fields_json: None,
+            text: "daemon one".to_string(),
+            job_id: None,
+            connection_id: None,
+            created_at: None,
+        })
+        .unwrap();
+        db.insert_log(CreateLogRecord {
+            source: "filter".to_string(),
+            level: "INFO".to_string(),
+            target: None,
+            message: "filter two".to_string(),
+            fields_json: None,
+            text: "filter two".to_string(),
+            job_id: None,
+            connection_id: None,
+            created_at: None,
+        })
+        .unwrap();
+
+        let result = query_logs(db, &config_path, &config, "all", 0, 200, None)
+            .await
+            .unwrap();
+
+        assert_eq!(result.source, "all");
+        assert_eq!(result.files, vec!["redb:logs"]);
+        assert_eq!(result.lines.len(), 2);
+        assert_eq!(result.lines[0].text, "daemon one");
+        assert_eq!(result.lines[1].text, "filter two");
         let _ = fs::remove_dir_all(root);
     }
 

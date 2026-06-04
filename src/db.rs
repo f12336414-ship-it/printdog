@@ -53,6 +53,15 @@ pub struct StaleRecovery {
     pub needs_attention: Vec<Job>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct LogPage {
+    pub logs: Vec<LogRecord>,
+    pub total: usize,
+    pub offset: usize,
+    pub limit: usize,
+    pub has_more: bool,
+}
+
 trait DbBackend: Send + Sync {
     fn seed_printers(&self, printers: &[PrinterConfig]) -> Result<()>;
     fn upsert_printer(
@@ -70,7 +79,13 @@ trait DbBackend: Send + Sync {
     fn list_jobs(&self, status: Option<JobStatus>, limit: usize) -> Result<Vec<Job>>;
     fn list_events(&self, job_id: &str) -> Result<Vec<JobEvent>>;
     fn insert_log(&self, record: CreateLogRecord) -> Result<LogRecord>;
-    fn list_logs(&self, source: &str, limit: usize, query: Option<&str>) -> Result<Vec<LogRecord>>;
+    fn list_logs_page(
+        &self,
+        source: &str,
+        offset: usize,
+        limit: usize,
+        query: Option<&str>,
+    ) -> Result<LogPage>;
     fn list_printers(&self) -> Result<Vec<Printer>>;
     fn terminal_jobs_older_than(
         &self,
@@ -191,13 +206,14 @@ impl Db {
         self.backend.insert_log(record)
     }
 
-    pub fn list_logs(
+    pub fn list_logs_page(
         &self,
         source: &str,
+        offset: usize,
         limit: usize,
         query: Option<&str>,
-    ) -> Result<Vec<LogRecord>> {
-        self.backend.list_logs(source, limit, query)
+    ) -> Result<LogPage> {
+        self.backend.list_logs_page(source, offset, limit, query)
     }
 
     pub fn list_printers(&self) -> Result<Vec<Printer>> {
@@ -489,6 +505,90 @@ impl RedbBackend {
         let key = log_source_created_key(log);
         table.insert(key.as_str(), log.id as u64)?;
         Ok(())
+    }
+
+    fn list_logs_window(
+        &self,
+        source: &str,
+        offset: usize,
+        limit: Option<usize>,
+        query: Option<&str>,
+    ) -> Result<LogPage> {
+        let source = source.trim().to_ascii_lowercase();
+        let all_sources = matches!(source.as_str(), "all" | "redb");
+        let source = if all_sources {
+            source
+        } else {
+            normalize_log_source(&source)
+        };
+        let needle = query
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_ascii_lowercase());
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(LOGS)?;
+        let mut logs = Vec::new();
+        let mut total = 0_usize;
+
+        if all_sources {
+            for row in table.iter()?.rev() {
+                let log = decode::<LogRecord>(row?.1.value())?;
+                if let Some(needle) = &needle
+                    && !log_matches(&log, needle)
+                {
+                    continue;
+                }
+                let matched_index = total;
+                total += 1;
+                if matched_index < offset {
+                    continue;
+                }
+                if let Some(limit) = limit
+                    && logs.len() >= limit
+                {
+                    continue;
+                }
+                logs.push(log);
+            }
+        } else {
+            let prefix = format!("{source}\0");
+            let end = prefix_end(&prefix);
+            let index = tx.open_table(LOGS_BY_SOURCE_CREATED)?;
+            for row in index.range(prefix.as_str()..end.as_str())?.rev() {
+                let id = row?.1.value();
+                let Some(value) = table.get(id)? else {
+                    continue;
+                };
+                let log = decode::<LogRecord>(value.value())?;
+                if let Some(needle) = &needle
+                    && !log_matches(&log, needle)
+                {
+                    continue;
+                }
+                let matched_index = total;
+                total += 1;
+                if matched_index < offset {
+                    continue;
+                }
+                if let Some(limit) = limit
+                    && logs.len() >= limit
+                {
+                    continue;
+                }
+                logs.push(log);
+            }
+        }
+
+        logs.reverse();
+        Ok(LogPage {
+            logs,
+            total,
+            offset,
+            limit: limit.unwrap_or(0),
+            has_more: limit
+                .map(|limit| total > offset.saturating_add(limit))
+                .unwrap_or(false),
+        })
     }
 
     fn refresh_derived_indexes(tx: &redb::WriteTransaction) -> Result<()> {
@@ -1065,46 +1165,15 @@ impl DbBackend for RedbBackend {
         Ok(log)
     }
 
-    fn list_logs(&self, source: &str, limit: usize, query: Option<&str>) -> Result<Vec<LogRecord>> {
-        let limit = limit.clamp(1, 2_000);
-        let source = normalize_log_source(source);
-        let needle = query
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| value.to_ascii_lowercase());
-        let tx = self.db.begin_read()?;
-        let prefix = format!("{source}\0");
-        let end = prefix_end(&prefix);
-        let ids = {
-            let table = tx.open_table(LOGS_BY_SOURCE_CREATED)?;
-            let mut ids = Vec::new();
-            for row in table.range(prefix.as_str()..end.as_str())?.rev() {
-                ids.push(row?.1.value());
-                if ids.len() >= limit.saturating_mul(4).max(limit) {
-                    break;
-                }
-            }
-            ids
-        };
-        let table = tx.open_table(LOGS)?;
-        let mut logs = Vec::new();
-        for id in ids {
-            let Some(value) = table.get(id)? else {
-                continue;
-            };
-            let log = decode::<LogRecord>(value.value())?;
-            if let Some(needle) = &needle
-                && !log_matches(&log, needle)
-            {
-                continue;
-            }
-            logs.push(log);
-            if logs.len() >= limit {
-                break;
-            }
-        }
-        logs.reverse();
-        Ok(logs)
+    fn list_logs_page(
+        &self,
+        source: &str,
+        offset: usize,
+        limit: usize,
+        query: Option<&str>,
+    ) -> Result<LogPage> {
+        let limit = limit.clamp(1, 5_000);
+        self.list_logs_window(source, offset, Some(limit), query)
     }
 
     fn list_printers(&self) -> Result<Vec<Printer>> {
@@ -2000,6 +2069,98 @@ mod tests {
     }
 
     #[test]
+    fn list_logs_all_source_returns_all_redb_logs() {
+        let db_path = temp_db_path();
+        let db = Db::open(&db_path).unwrap();
+        let base = Utc::now();
+
+        db.insert_log(create_log_record("daemon", "daemon line", base))
+            .unwrap();
+        db.insert_log(create_log_record(
+            "filter",
+            "filter line",
+            base + ChronoDuration::seconds(1),
+        ))
+        .unwrap();
+
+        let logs = db.list_logs_page("all", 0, 5000, None).unwrap().logs;
+
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0].text, "daemon line");
+        assert_eq!(logs[1].text, "filter line");
+
+        drop(db);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn list_logs_filter_scans_past_recent_limit_window() {
+        let db_path = temp_db_path();
+        let db = Db::open(&db_path).unwrap();
+        let base = Utc::now();
+
+        db.insert_log(create_log_record("daemon", "old needle", base))
+            .unwrap();
+        for i in 0..6 {
+            db.insert_log(create_log_record(
+                "daemon",
+                &format!("new line {i}"),
+                base + ChronoDuration::seconds(i + 1),
+            ))
+            .unwrap();
+        }
+
+        let logs = db
+            .list_logs_page("daemon", 0, 1, Some("needle"))
+            .unwrap()
+            .logs;
+
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].text, "old needle");
+
+        drop(db);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn list_logs_page_returns_window_and_total() {
+        let db_path = temp_db_path();
+        let db = Db::open(&db_path).unwrap();
+        let base = Utc::now();
+
+        for i in 0..5 {
+            db.insert_log(create_log_record(
+                "daemon",
+                &format!("line {i}"),
+                base + ChronoDuration::seconds(i),
+            ))
+            .unwrap();
+        }
+
+        let first = db.list_logs_page("daemon", 0, 2, None).unwrap();
+        assert_eq!(first.total, 5);
+        assert_eq!(first.offset, 0);
+        assert_eq!(first.limit, 2);
+        assert!(first.has_more);
+        assert_eq!(log_texts(&first.logs), vec!["line 3", "line 4"]);
+
+        let second = db.list_logs_page("daemon", 2, 2, None).unwrap();
+        assert_eq!(second.total, 5);
+        assert_eq!(second.offset, 2);
+        assert_eq!(second.limit, 2);
+        assert!(second.has_more);
+        assert_eq!(log_texts(&second.logs), vec!["line 1", "line 2"]);
+
+        let third = db.list_logs_page("daemon", 4, 2, None).unwrap();
+        assert_eq!(third.total, 5);
+        assert!(!third.has_more);
+        assert_eq!(log_texts(&third.logs), vec!["line 0"]);
+
+        drop(db);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
     fn recover_stale_jobs_requeues_only_still_stale_inflight_jobs() {
         let db_path = temp_db_path();
         let backend = backend_with_default_printer(&db_path);
@@ -2383,6 +2544,28 @@ mod tests {
             webhook_url: None,
             max_attempts: 3,
         }
+    }
+
+    fn create_log_record(
+        source: &str,
+        text: &str,
+        created_at: chrono::DateTime<Utc>,
+    ) -> CreateLogRecord {
+        CreateLogRecord {
+            source: source.to_string(),
+            level: "INFO".to_string(),
+            target: None,
+            message: text.to_string(),
+            fields_json: None,
+            text: text.to_string(),
+            job_id: None,
+            connection_id: None,
+            created_at: Some(created_at),
+        }
+    }
+
+    fn log_texts(logs: &[LogRecord]) -> Vec<&str> {
+        logs.iter().map(|log| log.text.as_str()).collect()
     }
 
     fn force_job_updated_at(

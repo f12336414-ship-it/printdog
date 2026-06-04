@@ -79,7 +79,12 @@ mod windows_impl {
             .with_writer(OutputDebugStringWriter)
             .boxed();
 
-        let layers: Vec<BoxedLayer> = vec![odbg_layer];
+        let mut layers: Vec<BoxedLayer> = vec![odbg_layer];
+        if should_enable_file_layer() {
+            if let Some(file_layer) = try_build_file_layer() {
+                layers.push(file_layer);
+            }
+        }
 
         // EnvFilter is added last so it short-circuits the debugger layer. Compose
         // the subscriber, then box it as a `Dispatch` to dodge the deeply
@@ -100,7 +105,14 @@ mod windows_impl {
         EnvFilter::new(format!("printdog_filter={level},{level}"))
     }
 
-    #[allow(dead_code)]
+    fn should_enable_file_layer() -> bool {
+        should_enable_file_layer_for(capture::config())
+    }
+
+    fn should_enable_file_layer_for(cfg: &capture::CaptureConfig) -> bool {
+        cfg.retention_days > 0 || cfg.log_dir.is_some()
+    }
+
     fn try_build_file_layer() -> Option<BoxedLayer> {
         // `effective_log_dir` already probed writability and may have fallen
         // back to `%ProgramData%`; create_dir_all here is a cheap re-assert.
@@ -272,6 +284,32 @@ mod windows_impl {
                 42
             });
             assert_eq!(value, 42);
+        }
+
+        #[test]
+        fn file_layer_is_enabled_when_capture_log_dir_is_set() {
+            let cfg = capture::CaptureConfig {
+                log_dir: Some(PathBuf::from("D:/PrintDogLogs")),
+                retention_days: 0,
+                ..Default::default()
+            };
+            assert!(should_enable_file_layer_for(&cfg));
+        }
+
+        #[test]
+        fn file_layer_is_enabled_when_retention_is_positive() {
+            let cfg = capture::CaptureConfig {
+                retention_days: 7,
+                ..Default::default()
+            };
+            assert!(should_enable_file_layer_for(&cfg));
+        }
+
+        #[test]
+        fn file_layer_stays_off_for_default_capture_config() {
+            assert!(!should_enable_file_layer_for(
+                &capture::CaptureConfig::default()
+            ));
         }
 
         #[test]

@@ -302,6 +302,20 @@
       gap: 12px;
       align-items: end;
     }
+    .logbar + .logbar { margin-top: 10px; }
+    .redb-filebar { grid-template-columns: minmax(260px, 1fr) auto; }
+    .redb-querybar { grid-template-columns: 120px minmax(180px, 1fr) auto; }
+    .log-pager {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin: 10px 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .log-pager button { padding: 6px 10px; box-shadow: none; }
+    .log-pager .spacer { flex: 1; }
 
     .source-hint {
       margin: 12px 0 0;
@@ -479,6 +493,7 @@
     <nav class="nav-tabs" role="tablist" aria-label="管理页面">
       <button id="configTab" class="nav-tab active" type="button" role="tab" aria-selected="true" data-view="configView">配置</button>
       <button id="logsTab" class="nav-tab" type="button" role="tab" aria-selected="false" data-view="logsView">日志查询</button>
+      <button id="redbLogsTab" class="nav-tab" type="button" role="tab" aria-selected="false" data-view="redbLogsView">旧库日志</button>
       <button id="notifyTab" class="nav-tab" type="button" role="tab" aria-selected="false" data-view="notifyView">接入说明</button>
     </nav>
     <div class="actions">
@@ -594,13 +609,14 @@
         <div class="logbar">
           <label>日志来源
             <select id="logSource">
+              <option value="all">redb all</option>
               <option value="daemon">daemon（服务主进程）</option>
               <option value="filter">filter（打印驱动）</option>
               <option value="diagnostics">diagnostics（诊断）</option>
             </select>
           </label>
           <label>行数
-            <input id="logLines" type="number" min="1" max="2000" step="50" value="200">
+            <input id="logLines" type="number" min="1" max="5000" step="100" value="200">
           </label>
           <label>关键字
             <input id="logQuery" placeholder="job id / error / perf">
@@ -621,7 +637,56 @@
             <span><i style="background:#93a7b2"></i>debug/trace</span>
           </span>
         </div>
+        <div class="log-pager">
+          <button id="prevLogs" class="secondary" type="button" disabled>上一页</button>
+          <button id="nextLogs" class="secondary" type="button" disabled>下一页</button>
+          <span id="logPageInfo">-</span>
+          <span class="spacer"></span>
+          <label>跳页 <input id="logJumpPage" type="number" min="1" step="1" value="1"></label>
+          <button id="jumpLogs" class="secondary" type="button" disabled>跳转</button>
+        </div>
         <div id="logs" class="logview"><div class="empty">选择来源后点击「查询日志」。</div></div>
+      </article>
+    </section>
+
+    <!-- ============ 旧库日志 ============ -->
+    <section id="redbLogsView" class="page hidden" role="tabpanel" aria-labelledby="redbLogsTab">
+      <article class="panel">
+        <div class="panel-head"><h2>旧 redb 日志</h2></div>
+        <p class="panel-desc">选择历史 printdog.redb 文件，只读解析其中的 redb logs 表。文件会临时上传读取，不会替换当前服务库。</p>
+        <div class="logbar redb-filebar">
+          <label>redb 文件
+            <input id="redbFile" type="file" accept=".redb">
+          </label>
+          <button id="loadRedbFile" type="button">读取 redb 文件</button>
+        </div>
+        <div class="logbar redb-querybar">
+          <label>行数
+            <input id="redbLines" type="number" min="1" max="5000" step="100" value="200">
+          </label>
+          <label>关键字
+            <input id="redbQuery" placeholder="job id / error / perf">
+          </label>
+          <button id="reloadRedbFile" class="secondary" type="button">重新读取</button>
+        </div>
+        <div class="log-meta-row">
+          <span id="redbMeta" class="meta"></span>
+          <span class="log-legend">
+            <span><i style="background:#e7766b"></i>error</span>
+            <span><i style="background:#e0a94a"></i>warn</span>
+            <span><i style="background:#4f8fbf"></i>info</span>
+            <span><i style="background:#93a7b2"></i>debug/trace</span>
+          </span>
+        </div>
+        <div class="log-pager">
+          <button id="prevRedbLogs" class="secondary" type="button" disabled>上一页</button>
+          <button id="nextRedbLogs" class="secondary" type="button" disabled>下一页</button>
+          <span id="redbPageInfo">-</span>
+          <span class="spacer"></span>
+          <label>跳页 <input id="redbJumpPage" type="number" min="1" step="1" value="1"></label>
+          <button id="jumpRedbLogs" class="secondary" type="button" disabled>跳转</button>
+        </div>
+        <div id="redbLogs" class="logview"><div class="empty">选择 redb 文件后点击「读取 redb 文件」。</div></div>
       </article>
     </section>
 
@@ -1173,7 +1238,11 @@ async fn main() {
 
   <script>
     const $ = (id) => document.getElementById(id);
-    const state = { config: null };
+    const state = {
+      config: null,
+      logs: { result: null },
+      redbLogs: { result: null }
+    };
 
     function authHeaders(extra = {}) {
       const token = $("token").value.trim();
@@ -1305,10 +1374,10 @@ async fn main() {
       return level;
     }
 
-    function renderLogLines(lines) {
-      const view = $("logs");
+    function renderLogLines(viewId, lines, emptyText) {
+      const view = $(viewId);
       if (!lines.length) {
-        view.innerHTML = '<div class="empty">没有匹配日志。</div>';
+        view.innerHTML = `<div class="empty">${escapeHtml(emptyText)}</div>`;
         return;
       }
       const frag = document.createDocumentFragment();
@@ -1327,22 +1396,133 @@ async fn main() {
       view.replaceChildren(frag);
     }
 
-    async function loadLogs() {
+    function logLimit(inputId = "logLines") {
+      const value = Number($(inputId).value || 200);
+      if (!Number.isFinite(value) || value < 1) return 200;
+      return Math.min(Math.floor(value), 5000);
+    }
+
+    function updateLogPager(result) {
+      state.logResult = result;
+      state.logOffset = result.offset || 0;
+      const limit = result.limit || logLimit();
+      const total = result.total || 0;
+      const start = total === 0 ? 0 : result.offset + 1;
+      const end = Math.min(result.offset + result.lines.length, total);
+      const page = Math.floor((result.offset || 0) / Math.max(limit, 1)) + 1;
+      const pages = Math.max(1, Math.ceil(total / Math.max(limit, 1)));
+      $("prevLogs").disabled = (result.offset || 0) <= 0;
+      $("nextLogs").disabled = !result.has_more;
+      $("jumpLogs").disabled = total === 0;
+      $("logJumpPage").max = String(pages);
+      $("logJumpPage").value = String(page);
+      $("logPageInfo").textContent = `${start}-${end} / ${total}  第 ${page}/${pages} 页`;
+    }
+
+    function showLogResult(result) {
+      $("logMeta").textContent = `${result.source} · ${result.directory} · ${result.lines.length} 行 / 共 ${result.total} 行`;
+      updateLogPager(result);
+      renderLogLines("logs", result.lines, "没有匹配日志。");
+    }
+
+    function updateRedbPager(result) {
+      state.redbResult = result;
+      const limit = result.limit || logLimit("redbLines");
+      const total = result.total || 0;
+      const start = total === 0 ? 0 : result.offset + 1;
+      const end = Math.min(result.offset + result.lines.length, total);
+      const page = Math.floor((result.offset || 0) / Math.max(limit, 1)) + 1;
+      const pages = Math.max(1, Math.ceil(total / Math.max(limit, 1)));
+      $("prevRedbLogs").disabled = (result.offset || 0) <= 0;
+      $("nextRedbLogs").disabled = !result.has_more;
+      $("jumpRedbLogs").disabled = total === 0;
+      $("redbJumpPage").max = String(pages);
+      $("redbJumpPage").value = String(page);
+      $("redbPageInfo").textContent = `${start}-${end} / ${total}  第 ${page}/${pages} 页`;
+    }
+
+    function showRedbLogResult(result) {
+      $("redbMeta").textContent = `${result.directory} · ${result.lines.length} 行 / 共 ${result.total} 行`;
+      updateRedbPager(result);
+      renderLogLines("redbLogs", result.lines, "没有匹配日志。");
+    }
+
+    async function loadLogs(offset = 0) {
       $("logs").innerHTML = '<div class="empty">查询中...</div>';
       $("logMeta").textContent = "";
+      $("logPageInfo").textContent = "-";
       const params = new URLSearchParams({
         source: $("logSource").value,
-        lines: $("logLines").value || "200"
+        lines: String(logLimit()),
+        offset: String(offset)
       });
       const q = $("logQuery").value.trim();
       if (q) params.set("q", q);
       try {
         const result = await api(`/admin/api/logs?${params}`);
-        $("logMeta").textContent = `${result.source} · ${result.directory} · ${result.lines.length} 行 / ${result.files.length} 个文件`;
-        renderLogLines(result.lines);
+        showLogResult(result);
       } catch (err) {
         $("logs").innerHTML = `<div class="empty">${escapeHtml(err.message)}</div>`;
       }
+    }
+
+    async function loadRedbFile(offset = 0) {
+      const file = $("redbFile").files?.[0];
+      if (!file) {
+        $("redbLogs").innerHTML = '<div class="empty">请先选择 redb 文件。</div>';
+        return;
+      }
+      $("redbLogs").innerHTML = '<div class="empty">读取 redb 文件中...</div>';
+      $("redbMeta").textContent = "";
+      $("redbPageInfo").textContent = "-";
+      const form = new FormData();
+      form.set("file", file);
+      form.set("lines", String(logLimit("redbLines")));
+      form.set("offset", String(offset));
+      const q = $("redbQuery").value.trim();
+      if (q) form.set("q", q);
+      try {
+        const result = await api("/admin/api/logs/redb-file", {
+          method: "POST",
+          headers: { "x-printdog-admin": "1" },
+          body: form
+        });
+        showRedbLogResult(result);
+      } catch (err) {
+        $("redbLogs").innerHTML = `<div class="empty">${escapeHtml(err.message)}</div>`;
+      }
+    }
+
+    function turnLogPage(direction) {
+      const result = state.logResult;
+      if (!result) return;
+      const nextOffset = Math.max(0, (result.offset || 0) + direction * (result.limit || logLimit()));
+      loadLogs(nextOffset);
+    }
+
+    function jumpLogsPage() {
+      const result = state.logResult;
+      if (!result) return;
+      const limit = result.limit || logLimit();
+      const pages = Math.max(1, Math.ceil((result.total || 0) / Math.max(limit, 1)));
+      const requested = Math.min(Math.max(1, Number($("logJumpPage").value || 1)), pages);
+      loadLogs((requested - 1) * limit);
+    }
+
+    function turnRedbLogPage(direction) {
+      const result = state.redbResult;
+      if (!result) return;
+      const nextOffset = Math.max(0, (result.offset || 0) + direction * (result.limit || logLimit("redbLines")));
+      loadRedbFile(nextOffset);
+    }
+
+    function jumpRedbLogsPage() {
+      const result = state.redbResult;
+      if (!result) return;
+      const limit = result.limit || logLimit("redbLines");
+      const pages = Math.max(1, Math.ceil((result.total || 0) / Math.max(limit, 1)));
+      const requested = Math.min(Math.max(1, Number($("redbJumpPage").value || 1)), pages);
+      loadRedbFile((requested - 1) * limit);
     }
 
     function switchView(viewId) {
@@ -1436,9 +1616,26 @@ async fn main() {
     $("saveCapture").addEventListener("click", saveCapture);
     $("saveWebhook").addEventListener("click", saveWebhook);
     $("saveToml").addEventListener("click", saveToml);
-    $("loadLogs").addEventListener("click", loadLogs);
+    $("loadLogs").addEventListener("click", () => loadLogs(0));
+    $("loadRedbFile").addEventListener("click", () => loadRedbFile(0));
+    $("reloadRedbFile").addEventListener("click", () => loadRedbFile(0));
+    $("prevLogs").addEventListener("click", () => turnLogPage(-1));
+    $("nextLogs").addEventListener("click", () => turnLogPage(1));
+    $("jumpLogs").addEventListener("click", jumpLogsPage);
+    $("prevRedbLogs").addEventListener("click", () => turnRedbLogPage(-1));
+    $("nextRedbLogs").addEventListener("click", () => turnRedbLogPage(1));
+    $("jumpRedbLogs").addEventListener("click", jumpRedbLogsPage);
     $("logQuery").addEventListener("keydown", (event) => {
-      if (event.key === "Enter") loadLogs();
+      if (event.key === "Enter") loadLogs(0);
+    });
+    $("redbQuery").addEventListener("keydown", (event) => {
+      if (event.key === "Enter") loadRedbFile(0);
+    });
+    $("logJumpPage").addEventListener("keydown", (event) => {
+      if (event.key === "Enter") jumpLogsPage();
+    });
+    $("redbJumpPage").addEventListener("keydown", (event) => {
+      if (event.key === "Enter") jumpRedbLogsPage();
     });
     $("checkJob").addEventListener("click", checkJobStatus);
     $("jobLookupId").addEventListener("keydown", (event) => {

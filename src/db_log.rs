@@ -13,6 +13,7 @@ use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 
 const LOG_QUEUE_CAPACITY: usize = 8_192;
+const LOG_QUEUE_DROP_REPORT_INTERVAL: u64 = 1_024;
 
 static SINK: OnceLock<Mutex<Option<mpsc::SyncSender<CreateLogRecord>>>> = OnceLock::new();
 static DROPPED_LOG_RECORDS: AtomicU64 = AtomicU64::new(0);
@@ -59,14 +60,39 @@ fn send_record(
     sender: mpsc::SyncSender<CreateLogRecord>,
     record: CreateLogRecord,
 ) -> Result<(), EnqueueLogError> {
+    send_record_inner(sender, record, true)
+}
+
+fn send_record_inner(
+    sender: mpsc::SyncSender<CreateLogRecord>,
+    record: CreateLogRecord,
+    report_full: bool,
+) -> Result<(), EnqueueLogError> {
     match sender.try_send(record) {
         Ok(()) => Ok(()),
-        Err(mpsc::TrySendError::Full(_)) => {
+        Err(mpsc::TrySendError::Full(record)) => {
             let dropped = DROPPED_LOG_RECORDS.fetch_add(1, Ordering::Relaxed) + 1;
+            if report_full && should_report_log_drop(dropped) {
+                write_fallback_log(&format!(
+                    "{} db_log_queue_full dropped={} source={} level={} message={} job_id={} connection_id={} text={}\n",
+                    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    dropped,
+                    compact_log_value(&record.source),
+                    compact_log_value(&record.level),
+                    compact_log_value(&record.message),
+                    compact_optional_log_value(record.job_id.as_deref()),
+                    compact_optional_log_value(record.connection_id.as_deref()),
+                    compact_log_value(&record.text)
+                ));
+            }
             Err(EnqueueLogError::Full { dropped })
         }
         Err(mpsc::TrySendError::Disconnected(_)) => Err(EnqueueLogError::Closed),
     }
+}
+
+fn should_report_log_drop(dropped: u64) -> bool {
+    dropped == 1 || dropped.is_power_of_two() || dropped % LOG_QUEUE_DROP_REPORT_INTERVAL == 0
 }
 
 #[cfg(test)]
@@ -183,6 +209,29 @@ fn write_fallback_log(line: &str) {
     }
 }
 
+fn compact_optional_log_value(value: Option<&str>) -> String {
+    value
+        .map(compact_log_value)
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn compact_log_value(value: &str) -> String {
+    const MAX_CHARS: usize = 512;
+    let mut compact = String::with_capacity(value.len().min(MAX_CHARS));
+    for (idx, ch) in value.chars().enumerate() {
+        if idx >= MAX_CHARS {
+            compact.push_str("...");
+            break;
+        }
+        if matches!(ch, '\r' | '\n') {
+            compact.push(' ');
+        } else {
+            compact.push(ch);
+        }
+    }
+    compact
+}
+
 fn fallback_log_path() -> PathBuf {
     std::env::var_os("ProgramData")
         .map(PathBuf::from)
@@ -266,7 +315,7 @@ mod tests {
         let (tx, _rx) = mpsc::sync_channel(0);
         let before = dropped_log_records();
 
-        let err = send_record(tx, log_record()).unwrap_err();
+        let err = send_record_inner(tx, log_record(), false).unwrap_err();
 
         assert!(matches!(err, EnqueueLogError::Full { .. }));
         assert_eq!(dropped_log_records(), before + 1);
