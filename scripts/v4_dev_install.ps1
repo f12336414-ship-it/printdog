@@ -905,39 +905,10 @@ function Repair-DuplicateTomlKeysInSection([string]$Section) {
     }
 }
 
-function Get-TomlStringValueInSection(
-    [string]$Section,
-    [string]$Key
-) {
-    $keyPattern = [regex]::Escape($Key)
-    $match = [regex]::Match($Section, "(?m)^\s*$keyPattern\s*=\s*[`"']([^`"']*)[`"']")
-    if (-not $match.Success) { return $null }
-    return $match.Groups[1].Value.Trim()
-}
-
-function Normalize-CapturePathForCompare(
-    [string]$Path,
-    [string]$Base
-) {
-    if ([string]::IsNullOrWhiteSpace($Path)) { return "" }
-    $expanded = [Environment]::ExpandEnvironmentVariables($Path.Trim())
-    if (-not [System.IO.Path]::IsPathRooted($expanded)) {
-        $expanded = Join-Path $Base $expanded
-    }
-    try {
-        $expanded = [System.IO.Path]::GetFullPath($expanded)
-    } catch {
-        # Keep the raw expanded path; comparison still catches the common
-        # absolute-path cases that caused output PDFs to land in the log dir.
-    }
-    return (($expanded -replace '[\\/]+$', '').ToLowerInvariant())
-}
-
 function Ensure-CaptureConfig(
     [string]$ConfigPath,
     [string]$Root,
-    [int]$RetentionDays = 0,
-    [switch]$ClearPdfDirWhenItUsesLogDir
+    [int]$RetentionDays = 0
 ) {
     $logDir = Get-DefaultFilterLogDir $Root
     if (-not (Test-Path $ConfigPath)) {
@@ -945,7 +916,6 @@ function Ensure-CaptureConfig(
             Changed = $false
             LogDir = $logDir
             RetentionDays = $RetentionDays
-            ClearedPdfDir = $false
         }
     }
 
@@ -954,7 +924,6 @@ function Ensure-CaptureConfig(
 
     $safeLogDir = Escape-TomlString (To-TomlPath $logDir)
     $changed = $false
-    $clearedPdfDir = $false
     $sectionMatch = [regex]::Match($content, '(?ms)^\s*\[capture\]\s*.*?(?=^\s*\[|\z)')
 
     if (-not $sectionMatch.Success) {
@@ -993,28 +962,6 @@ retention_days = $RetentionDays
             $addLines += "retention_days = $RetentionDays"
         }
 
-        if ($ClearPdfDirWhenItUsesLogDir) {
-            $pdfDir = Get-TomlStringValueInSection $section "pdf_dir"
-            if (-not [string]::IsNullOrWhiteSpace($pdfDir)) {
-                $configuredLogDir = Get-TomlStringValueInSection $section "log_dir"
-                if ([string]::IsNullOrWhiteSpace($configuredLogDir)) {
-                    $configuredLogDir = $logDir
-                }
-                $normalizedPdfDir = Normalize-CapturePathForCompare $pdfDir $Root
-                $normalizedLogDir = Normalize-CapturePathForCompare $configuredLogDir $Root
-                if (($normalizedPdfDir.Length -gt 0) -and ($normalizedPdfDir -eq $normalizedLogDir)) {
-                    $section = [regex]::Replace(
-                        $section,
-                        '(?m)^[ \t]*pdf_dir[ \t]*=[ \t]*["''][^"'']*["''][ \t]*(?:#.*?)?\r?$',
-                        'pdf_dir = ""',
-                        1
-                    )
-                    $changed = $true
-                    $clearedPdfDir = $true
-                }
-            }
-        }
-
         if ($addLines.Count -gt 0) {
             $section = $section.TrimEnd() + "`r`n" + ($addLines -join "`r`n") + "`r`n"
             $changed = $true
@@ -1033,7 +980,6 @@ retention_days = $RetentionDays
         Changed = $changed
         LogDir = $logDir
         RetentionDays = $RetentionDays
-        ClearedPdfDir = $clearedPdfDir
     }
 }
 
@@ -1328,10 +1274,7 @@ re-run with -SkipDaemonAutoStart.
         }
     }
 
-    $captureConfig = Ensure-CaptureConfig $configPath $InstallDir $DesiredInputDiagnosticsRetentionDays -ClearPdfDirWhenItUsesLogDir
-    if ($captureConfig.ClearedPdfDir) {
-        Write-Host "    Cleared [capture].pdf_dir because it pointed at the log directory; set pdf_dir to a separate business output directory if needed."
-    }
+    $captureConfig = Ensure-CaptureConfig $configPath $InstallDir $DesiredInputDiagnosticsRetentionDays
     if ($DesiredInputDiagnosticsRetentionDays -gt 0) {
         if ($captureConfig.Changed) {
             Write-Host "    Enabled filter diagnostics metadata: $($captureConfig.LogDir)\diagnostics\<job_uuid>\metadata.json"
