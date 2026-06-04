@@ -9,6 +9,8 @@
 mod acceptor;
 #[cfg(windows)]
 mod acl;
+#[cfg(windows)]
+mod process_monitor;
 
 use crate::config::Config;
 use crate::runtime::LimitGuards;
@@ -31,6 +33,7 @@ pub fn spawn(
     }
     #[cfg(windows)]
     {
+        let _process_monitor = process_monitor::spawn();
         Some(acceptor::spawn(config, jobs, limits, queue_signal))
     }
     #[cfg(not(windows))]

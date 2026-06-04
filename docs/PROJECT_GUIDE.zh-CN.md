@@ -98,7 +98,7 @@ log_level = "error"
 - `pdf_dir` 是业务 PDF 输出目录。
 - `log_dir` 是 filter 日志和诊断目录。
 - 不要把 `pdf_dir` 和 `log_dir` 指向同一个目录。
-- `retention_days = 0` 表示不采样每次打印的 `input.pdf/input.xps/ticket.json`。
+- `retention_days = 0` 表示不采样每次打印的 `metadata.json/ticket.json` 诊断元数据。
 - 临时排查转换问题时，可以把 `retention_days` 改成大于 0，再重启 Print Spooler。
 
 ## webhook 回调

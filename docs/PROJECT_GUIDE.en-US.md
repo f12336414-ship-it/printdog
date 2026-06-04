@@ -98,7 +98,7 @@ Notes:
 - `pdf_dir` is the business PDF output directory.
 - `log_dir` is for filter logs and diagnostics.
 - Do not point `pdf_dir` and `log_dir` at the same directory.
-- `retention_days = 0` disables per-job `input.pdf/input.xps/ticket.json` sampling.
+- `retention_days = 0` disables per-job `metadata.json/ticket.json` diagnostics sampling.
 - To investigate conversion issues temporarily, set `retention_days` above 0 and restart the Print Spooler.
 
 ## Webhook Callback

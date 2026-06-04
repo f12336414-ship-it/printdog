@@ -108,13 +108,13 @@ relax_acl_for_dev = false
 pdf_dir = ""
 # Logs + per-job diagnostics directory. The rolling log sits at the top level
 # as filter-<pid>.<date>.log (PID in the name so concurrent filter processes
-# never collide); each job's input XPS, ticket JSON, and any exception log go
-# under diagnostics\<job_uuid>\. Empty = %ProgramData%\PrintDog\filter.
+# never collide); each job's metadata JSON, ticket JSON, and any exception log
+# go under diagnostics\<job_uuid>\. Empty = %ProgramData%\PrintDog\filter.
 log_dir = ""
 # Diagnostics retention in days. N > 0 enables per-job diagnostics and prunes
 # diagnostics + rolling logs in log_dir older than N days. 0 = diagnostics OFF:
-# only the clean PDF copy and exception logs are written (no XPS, no ticket
-# JSON, no rolling log). The pdf_dir is never auto-pruned — manage it yourself.
+# only the clean PDF copy and exception logs are written (no per-job metadata
+# diagnostics). The pdf_dir is never auto-pruned — manage it yourself.
 # Default 0.
 retention_days = 0
 # Filter log level: error | warn | info | debug | trace. Empty = info. The

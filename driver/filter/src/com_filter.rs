@@ -24,7 +24,8 @@ use crate::filter::PrintDogFilter;
 use crate::ticket::ParsedPrintTicket;
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 use windows::Win32::Foundation::{BOOL, CLASS_E_NOAGGREGATION, E_POINTER, HANDLE, S_OK};
 use windows::Win32::Graphics::Printing::{
     ClosePrinter, GetJobW, IInterFilterCommunicator, IPrintPipelineFilter,
@@ -35,6 +36,9 @@ use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
 use windows::core::{BSTR, GUID, HRESULT, IUnknown, Interface, PCWSTR, Result, implement};
 
 use crate::lib_state::ACTIVE_INSTANCE_COUNT;
+
+static NEXT_FILTER_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_START_OPERATION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 /// COM-side state for one filter instance. The same instance lives across
 /// `InitializeFilter` → `StartOperation` → optional `ShutdownOperation`.
@@ -61,20 +65,40 @@ pub struct PrintDogFilterCom {
     // Mutex covers initialization writes; reads from `StartOperation` are
     // serialized after `InitializeFilter` per the spooler contract.
     state: Mutex<FilterState>,
+    instance_id: u64,
+    created_at: Instant,
 }
 
 impl PrintDogFilterCom {
     fn new() -> Self {
-        ACTIVE_INSTANCE_COUNT.fetch_add(1, Ordering::AcqRel);
+        let instance_id = NEXT_FILTER_INSTANCE_ID.fetch_add(1, Ordering::AcqRel);
+        let active_instances = ACTIVE_INSTANCE_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
+        tracing::info!(
+            instance_id,
+            pid = std::process::id(),
+            active_instances,
+            "[printdog_filter] filter COM instance created"
+        );
         Self {
             state: Mutex::new(FilterState::new()),
+            instance_id,
+            created_at: Instant::now(),
         }
     }
 }
 
 impl Drop for PrintDogFilterCom {
     fn drop(&mut self) {
-        ACTIVE_INSTANCE_COUNT.fetch_sub(1, Ordering::AcqRel);
+        let active_instances = ACTIVE_INSTANCE_COUNT
+            .fetch_sub(1, Ordering::AcqRel)
+            .saturating_sub(1);
+        tracing::info!(
+            instance_id = self.instance_id,
+            pid = std::process::id(),
+            active_instances,
+            lifetime_ms = self.created_at.elapsed().as_millis() as u64,
+            "[printdog_filter] filter COM instance dropped"
+        );
     }
 }
 
@@ -87,6 +111,10 @@ impl IPrintPipelineFilter_Impl for PrintDogFilterCom_Impl {
     ) -> Result<()> {
         tracing_init::with_tracing_initialized(|| {
             tracing::info!(
+                instance_id = self.instance_id,
+                pid = std::process::id(),
+                thread_id = ?std::thread::current().id(),
+                active_instances = ACTIVE_INSTANCE_COUNT.load(Ordering::Acquire),
                 has_communicator = piinter_filter_communicator.is_some(),
                 has_property_bag = pipropertybag.is_some(),
                 "[printdog_filter] InitializeFilter received pipeline interfaces"
@@ -108,6 +136,14 @@ impl IPrintPipelineFilter_Impl for PrintDogFilterCom_Impl {
         if let Ok(state) = self.state.lock() {
             state.shutdown_requested.store(true, Ordering::Release);
         }
+        tracing_init::with_tracing_initialized(|| {
+            tracing::warn!(
+                instance_id = self.instance_id,
+                pid = std::process::id(),
+                thread_id = ?std::thread::current().id(),
+                "[printdog_filter] ShutdownOperation requested"
+            );
+        });
         Ok(())
     }
 
@@ -116,17 +152,40 @@ impl IPrintPipelineFilter_Impl for PrintDogFilterCom_Impl {
         // pulling its own input/output handles from the property bag set up
         // in InitializeFilter; spooler does NOT pass them as arguments.
         tracing_init::with_tracing_initialized(|| {
-            tracing::info!("[printdog_filter] StartOperation begin");
-            panic_guard::guard_result(|| run_filter_pipeline(&self.state)).inspect_err(|err| {
-                tracing::error!(error = %err, "[printdog_filter] StartOperation failed");
-            })
+            let sequence = NEXT_START_OPERATION_SEQUENCE.fetch_add(1, Ordering::AcqRel);
+            let started = Instant::now();
+            tracing::info!(
+                instance_id = self.instance_id,
+                start_sequence = sequence,
+                pid = std::process::id(),
+                thread_id = ?std::thread::current().id(),
+                active_instances = ACTIVE_INSTANCE_COUNT.load(Ordering::Acquire),
+                "[printdog_filter] StartOperation begin"
+            );
+            let result = panic_guard::guard_result(|| run_filter_pipeline(&self.state));
+            match &result {
+                Ok(()) => tracing::info!(
+                    instance_id = self.instance_id,
+                    start_sequence = sequence,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "[printdog_filter] StartOperation completed"
+                ),
+                Err(err) => tracing::error!(
+                    instance_id = self.instance_id,
+                    start_sequence = sequence,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    error = %err,
+                    "[printdog_filter] StartOperation failed"
+                ),
+            }
+            result
         })
     }
 }
 
 fn run_filter_pipeline(state_mutex: &Mutex<FilterState>) -> Result<()> {
     tracing_init::ensure_tracing_initialized();
-    let (communicator, document_name) = {
+    let (communicator, document_name, printer_name, print_job_id) = {
         let state = state_mutex
             .lock()
             .map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_UNEXPECTED))?;
@@ -136,19 +195,36 @@ fn run_filter_pipeline(state_mutex: &Mutex<FilterState>) -> Result<()> {
             .ok_or(windows::core::Error::from(
                 windows::Win32::Foundation::E_UNEXPECTED,
             ))?;
-        let document_name = state
-            .property_bag
-            .as_ref()
-            .and_then(read_document_name_from_property_bag);
-        (communicator, document_name)
+        let (document_name, printer_name, print_job_id) =
+            if let Some(bag) = state.property_bag.as_ref() {
+                (
+                    read_document_name_from_property_bag(bag),
+                    read_bstr_property(bag, "PrinterName"),
+                    read_u32_property(bag, "PrintJobId"),
+                )
+            } else {
+                (None, None, None)
+            };
+        (communicator, document_name, printer_name, print_job_id)
     };
+    tracing::info!(
+        printer_name = ?printer_name,
+        print_job_id = ?print_job_id,
+        document_name = ?document_name,
+        "[printdog_filter] pipeline property bag snapshot"
+    );
 
+    let reader_started = Instant::now();
+    tracing::info!("[printdog_filter] requesting input reader");
     let read_stream = request_input_read_stream(&communicator).map_err(|err| {
         let hr: HRESULT = err.to_hresult();
         tracing::error!(error = %err, hresult = ?hr, "[printdog_filter] request input reader failed");
         windows::core::Error::from(hr)
     })?;
-    tracing::info!("[printdog_filter] input reader acquired");
+    tracing::info!(
+        elapsed_ms = reader_started.elapsed().as_millis() as u64,
+        "[printdog_filter] input reader acquired"
+    );
     let reader = ReadStreamAdapter::new(read_stream);
 
     // P1: ParsedPrintTicket::default() — minimal ticket info; daemon stores
@@ -177,12 +253,17 @@ fn run_filter_pipeline(state_mutex: &Mutex<FilterState>) -> Result<()> {
     // If we skip it, the spooler treats the spool file as unfinished, marks
     // it `Error,Retained`, and retries it forever, blocking the queue at
     // Position 1 (see docs/V4_TROUBLESHOOTING.md §9.5).
+    let writer_started = Instant::now();
+    tracing::info!("[printdog_filter] requesting output writer");
     let write_stream = request_output_write_stream(&communicator).map_err(|err| {
         let hr: HRESULT = err.to_hresult();
         tracing::error!(error = %err, hresult = ?hr, "[printdog_filter] request output writer failed");
         windows::core::Error::from(hr)
     })?;
-    tracing::info!("[printdog_filter] output writer acquired");
+    tracing::info!(
+        elapsed_ms = writer_started.elapsed().as_millis() as u64,
+        "[printdog_filter] output writer acquired"
+    );
     // SAFETY: `Close` finalizes the owned write stream; no further calls
     // are made on it afterwards.
     unsafe { write_stream.Close() };

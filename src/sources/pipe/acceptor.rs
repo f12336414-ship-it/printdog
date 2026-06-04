@@ -148,6 +148,7 @@ async fn run(
     // pipe-name uniqueness for the daemon process. Subsequent instances must
     // pass false. We track this with a flag flipped after the first create.
     let mut first = true;
+    let mut pipe_instance_sequence = 0u64;
     loop {
         let accept_permit = limits
             .pipe_accepts
@@ -174,14 +175,33 @@ async fn run(
             }
         };
         first = false;
+        pipe_instance_sequence += 1;
+        let pipe_wait_started = Instant::now();
+        tracing::info!(
+            pipe_name = %pipe_name,
+            pipe_instance_sequence,
+            max_instances,
+            "pipe instance ready; waiting for filter connection"
+        );
 
         // Block until a filter connects. Cancellation here means the
         // acceptor is being dropped on shutdown; let it propagate.
         if let Err(err) = server.connect().await {
-            tracing::warn!(error = %err, "pipe connect failed");
+            tracing::warn!(
+                error = %err,
+                pipe_instance_sequence,
+                wait_ms = perf::elapsed_ms(pipe_wait_started),
+                "pipe wait for filter connection failed"
+            );
             drop(accept_permit);
             continue;
         }
+        let filter_wait_ms = perf::elapsed_ms(pipe_wait_started);
+        tracing::info!(
+            pipe_instance_sequence,
+            filter_wait_ms,
+            "filter connected to pipe instance"
+        );
 
         let connection_id = uuid::Uuid::new_v4();
         let jobs = jobs.clone();
@@ -212,6 +232,7 @@ async fn run(
                     tracing::info!(
                         target: "printdog::perf",
                         connection_id = %connection_id,
+                        pipe_instance_sequence,
                         job_id = %job.id,
                         idempotent,
                         size_bytes = job.size_bytes,
@@ -222,6 +243,7 @@ async fn run(
                 Ok(ConnectionOutcome::Aborted { reason }) => {
                     tracing::info!(
                         connection_id = %connection_id,
+                        pipe_instance_sequence,
                         reason = %reason,
                         duration_ms = perf::elapsed_ms(started),
                         "pipe job aborted by filter"
@@ -231,6 +253,7 @@ async fn run(
                     tracing::info!(
                         target: "printdog::perf",
                         connection_id = %connection_id,
+                        pipe_instance_sequence,
                         duration_ms = perf::elapsed_ms(started),
                         "perf pipe.log"
                     );
@@ -238,6 +261,7 @@ async fn run(
                 Err(err) => {
                     tracing::warn!(
                         connection_id = %connection_id,
+                        pipe_instance_sequence,
                         error = %err,
                         duration_ms = perf::elapsed_ms(started),
                         "pipe connection failed"

@@ -1,6 +1,8 @@
 param(
     [string]$VsVars = "D:\Program Files\Microsoft Visual Studio\18\Insiders\VC\Auxiliary\Build\vcvars64.bat",
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [int]$PortBase = 18642,
+    [int]$WebhookPort = 18700
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,6 +15,12 @@ $Token = "e2e-secret-token"
 $StartedProcesses = New-Object System.Collections.Generic.List[System.Diagnostics.Process]
 $env:NO_PROXY = "127.0.0.1,localhost,::1"
 $env:no_proxy = $env:NO_PROXY
+$DryPort = $PortBase
+$FailPort = $PortBase + 1
+$CancelPort = $PortBase + 2
+$RecoveryPort = $PortBase + 3
+$MaintenancePort = $PortBase + 4
+$SmallLimitPort = $PortBase + 5
 
 function Write-Step([string]$Message) {
     Write-Host ""
@@ -24,6 +32,24 @@ function Assert([bool]$Condition, [string]$Message) {
         throw "ASSERTION FAILED: $Message"
     }
     Write-Host "PASS: $Message"
+}
+
+function Get-HttpStatusCodeFromError([object]$ErrorRecord) {
+    if ($null -eq $ErrorRecord -or $null -eq $ErrorRecord.Exception) {
+        return $null
+    }
+    $exception = $ErrorRecord.Exception
+    $responseProperty = $exception.PSObject.Properties["Response"]
+    if ($null -ne $responseProperty -and $null -ne $responseProperty.Value) {
+        $statusProperty = $responseProperty.Value.PSObject.Properties["StatusCode"]
+        if ($null -ne $statusProperty -and $null -ne $statusProperty.Value) {
+            return [int]$statusProperty.Value
+        }
+    }
+    if ($exception.Message -match "\b401\b") {
+        return 401
+    }
+    return $null
 }
 
 function Import-VsDevEnv {
@@ -90,6 +116,13 @@ function Wait-Until([string]$Name, [scriptblock]$Condition, [int]$TimeoutSeconds
     throw "Timed out waiting for: $Name"
 }
 
+function Wait-PortFree([int]$Port, [int]$TimeoutSeconds = 20) {
+    Wait-Until "port $Port is free" {
+        $listeners = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+        return $listeners.Count -eq 0
+    } $TimeoutSeconds
+}
+
 function New-Pdf([string]$Path, [string]$Text) {
     $pdf = @"
 %PDF-1.4
@@ -126,7 +159,8 @@ function Write-Config(
     [int64]$BodyLimitBytes = 536870912,
     [string[]]$LocalFileAllowedRoots = @(),
     [bool]$PipeEnabled = $false,
-    [string]$PipeNamePrefix = ""
+    [string]$PipeNamePrefix = "",
+    [string]$WebhookUrl = ""
 ) {
     $dbPath = "target/e2e-full/$Name/data/printdog.redb"
     $filesPath = "target/e2e-full/$Name/files"
@@ -143,6 +177,11 @@ function Write-Config(
 program = "$CommandProgram"
 args = [$quotedArgs]
 "@
+    }
+    $webhookUrlLine = ""
+    if ($WebhookUrl.Trim().Length -gt 0) {
+        $escapedWebhookUrl = $WebhookUrl -replace '"', '\"'
+        $webhookUrlLine = "url = `"$escapedWebhookUrl`""
     }
 
     $config = @"
@@ -175,6 +214,7 @@ timeout_secs = 5
 $commandBlock
 
 [webhook]
+$webhookUrlLine
 timeout_secs = 2
 max_attempts = 2
 poll_interval_ms = 100
@@ -226,6 +266,11 @@ function Start-Printdog([string]$Config, [int]$Port, [string]$Name) {
     $proc = Start-Process -FilePath $Exe -ArgumentList @("serve", "--config", $Config) -WorkingDirectory $Repo -RedirectStandardOutput $out -RedirectStandardError $err -WindowStyle Hidden -PassThru
     $StartedProcesses.Add($proc) | Out-Null
     Wait-Until "server $Name listens on $Port" {
+        $proc.Refresh()
+        if ($proc.HasExited) {
+            $stderr = if (Test-Path $err) { Get-Content -LiteralPath $err -Raw } else { "" }
+            throw "server $Name exited before listening on $Port (exit $($proc.ExitCode))`n$stderr"
+        }
         try {
             $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -Method Get -TimeoutSec 2
             return $health.status -eq "ok"
@@ -239,7 +284,7 @@ function Start-Printdog([string]$Config, [int]$Port, [string]$Name) {
 function Stop-TrackedProcess([System.Diagnostics.Process]$Process) {
     try {
         if ($null -ne $Process -and -not $Process.HasExited) {
-            Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
+            $Process.Kill()
             $Process.WaitForExit(5000) | Out-Null
         }
     } catch {
@@ -430,41 +475,41 @@ try {
     $dryConfig = Join-Path $Root "dry\printdog.toml"
     # Per-run unique pipe name avoids collision with prior crashed runs.
     $script:DryPipePrefix = "printdog\e2e\$([guid]::NewGuid().ToString('N'))"
-    Write-Config $dryConfig 18642 "dry" $true "dry-run" "" @() $false 30 536870912 @($pdfDir) $true ('\\.\pipe\' + $script:DryPipePrefix)
+    Write-Config $dryConfig $DryPort "dry" $true "dry-run" "" @() $false 30 536870912 @($pdfDir) $true ('\\.\pipe\' + $script:DryPipePrefix) "http://127.0.0.1:${WebhookPort}/hook"
     $failConfig = Join-Path $Root "fail\printdog.toml"
-    Write-Config $failConfig 18643 "fail" $true "command" "cmd.exe" @("/C", "exit /B 7")
+    Write-Config $failConfig $FailPort "fail" $true "command" "cmd.exe" @("/C", "exit /B 7")
     $cancelConfig = Join-Path $Root "cancel\printdog.toml"
-    Write-Config $cancelConfig 18644 "cancel" $false
+    Write-Config $cancelConfig $CancelPort "cancel" $false
     $recoverySlow = Join-Path $Root "recovery\slow.toml"
     $recoveryEnabled = Join-Path $Root "recovery\enabled.toml"
-    Write-Config $recoverySlow 18645 "recovery" $true "command" "powershell.exe" @("-NoProfile", "-Command", "Start-Sleep -Seconds 30; exit 0")
-    Write-Config $recoveryEnabled 18645 "recovery" $true "dry-run"
+    Write-Config $recoverySlow $RecoveryPort "recovery" $true "command" "powershell.exe" @("-NoProfile", "-Command", "Start-Sleep -Seconds 30; exit 0")
+    Write-Config $recoveryEnabled $RecoveryPort "recovery" $true "dry-run"
     $maintenanceConfig = Join-Path $Root "maintenance\printdog.toml"
-    Write-Config $maintenanceConfig 18646 "maintenance" $true "dry-run" "" @() $true 1
+    Write-Config $maintenanceConfig $MaintenancePort "maintenance" $true "dry-run" "" @() $true 1
     $smallLimitConfig = Join-Path $Root "small-limit\printdog.toml"
-    Write-Config $smallLimitConfig 18647 "small-limit" $true "dry-run" "" @() $false 30 10485760
+    Write-Config $smallLimitConfig $SmallLimitPort "small-limit" $true "dry-run" "" @() $false 30 10485760
 
     Write-Step "main dry-run service: health, auth, validation, success, idempotency, webhooks"
     $webhookDir = Join-Path $Root "webhook"
-    Start-WebhookServer 18700 $webhookDir | Out-Null
-    $dry = Start-Printdog $dryConfig 18642 "dry"
+    Start-WebhookServer $WebhookPort $webhookDir | Out-Null
+    $dry = Start-Printdog $dryConfig $DryPort "dry"
 
     $health = Invoke-PrintdogJson $dryConfig @("health")
     Assert ($health.status -eq "ok") "health returns ok"
 
     try {
-        Invoke-RestMethod -Uri "http://127.0.0.1:18642/printers" -Method Get -TimeoutSec 5 | Out-Null
+        Invoke-RestMethod -Uri "http://127.0.0.1:$DryPort/printers" -Method Get -TimeoutSec 5 | Out-Null
         throw "unauthorized request unexpectedly succeeded"
     } catch {
-        Assert ($_.Exception.Response.StatusCode.value__ -eq 401) "protected endpoint rejects missing token"
+        Assert ((Get-HttpStatusCodeFromError $_) -eq 401) "protected endpoint rejects missing token"
     }
 
     $printers = Invoke-PrintdogJson $dryConfig @("printers")
     Assert (@($printers.printers | Where-Object { $_.name -eq "office-a" }).Count -eq 1) "authorized printers lists office-a"
 
-    $emptyResult = Invoke-CurlMultipart 18642 $empty "office-a"
+    $emptyResult = Invoke-CurlMultipart $DryPort $empty "office-a"
     Assert ($emptyResult.Status -eq 400) "empty PDF upload rejected"
-    $txtResult = Invoke-CurlMultipart 18642 $txt "office-a" "text/plain"
+    $txtResult = Invoke-CurlMultipart $DryPort $txt "office-a" "text/plain"
     Assert ($txtResult.Status -eq 400) "non-PDF upload rejected"
 
     $job1 = Invoke-PrintdogJson $dryConfig @("submit", $pdf1, "--printer", "office-a", "--name", "invoice-001", "--idempotency-key", "idem-main-001")
@@ -504,16 +549,14 @@ try {
 
     Invoke-PrintdogFailure $dryConfig @("submit", $pdf2, "--printer", "missing-printer", "--name", "bad-printer") "unknown or disabled printer" | Out-Null
 
-    $webhookJob = Invoke-PrintdogJson $dryConfig @("submit", $pdf2, "--printer", "default", "--name", "webhook-ok", "--idempotency-key", "idem-webhook-ok", "--webhook-url", "http://127.0.0.1:18700/hook")
+    $webhookJob = Invoke-PrintdogJson $dryConfig @("submit", $pdf2, "--printer", "default", "--name", "webhook-ok", "--idempotency-key", "idem-webhook-ok")
     $webhookJobId = $webhookJob.job.id
     Wait-JobStatus $dryConfig $webhookJobId "completed" 20 | Out-Null
     Wait-Until "webhook success server received payload" {
         ((Get-ChildItem $webhookDir -Filter "webhook-*.json" | Measure-Object).Count -ge 1)
     } 20
 
-    $badWebhook = Invoke-PrintdogJson $dryConfig @("submit", $pdf2, "--printer", "default", "--name", "webhook-fail", "--idempotency-key", "idem-webhook-fail", "--webhook-url", "http://127.0.0.1:19999/hook")
-    $badWebhookId = $badWebhook.job.id
-    Wait-JobStatus $dryConfig $badWebhookId "completed" 20 | Out-Null
+    Invoke-PrintdogFailure $dryConfig @("submit", $pdf2, "--printer", "default", "--name", "webhook-fail", "--idempotency-key", "idem-webhook-fail", "--webhook-url", "http://127.0.0.1:19999/hook") "webhook URL host must not be loopback" | Out-Null
 
     $parallelJobs = New-Object System.Collections.Generic.List[string]
     $parallelOutDir = Join-Path $Root "parallel-output"
@@ -584,13 +627,13 @@ try {
     Stop-TrackedProcess $dry
 
     Write-Step "small body limit service: oversized upload rejected"
-    $smallLimit = Start-Printdog $smallLimitConfig 18647 "small-limit"
-    $oversizedResult = Invoke-CurlMultipart 18647 $oversized "office-a"
+    $smallLimit = Start-Printdog $smallLimitConfig $SmallLimitPort "small-limit"
+    $oversizedResult = Invoke-CurlMultipart $SmallLimitPort $oversized "office-a"
     Assert ($oversizedResult.Status -eq 413) "11 MiB upload rejected when body limit is 10 MiB"
     Stop-TrackedProcess $smallLimit
 
     Write-Step "worker disabled service: queued cancel and retry"
-    $cancel = Start-Printdog $cancelConfig 18644 "cancel"
+    $cancel = Start-Printdog $cancelConfig $CancelPort "cancel"
     $queued = Invoke-PrintdogJson $cancelConfig @("submit", $pdf1, "--printer", "default", "--name", "queued-cancel", "--idempotency-key", "idem-cancel")
     $queuedId = $queued.job.id
     $queuedJob = Invoke-PrintdogJson $cancelConfig @("job", $queuedId)
@@ -602,7 +645,7 @@ try {
     Stop-TrackedProcess $cancel
 
     Write-Step "failing command service: retries to failed"
-    $fail = Start-Printdog $failConfig 18643 "fail"
+    $fail = Start-Printdog $failConfig $FailPort "fail"
     $failedSubmit = Invoke-PrintdogJson $failConfig @("submit", $pdf1, "--printer", "default", "--name", "fail-command", "--idempotency-key", "idem-fail")
     $failedId = $failedSubmit.job.id
     $failedJob = Wait-JobStatus $failConfig $failedId "failed" 30
@@ -610,20 +653,21 @@ try {
     Stop-TrackedProcess $fail
 
     Write-Step "restart recovery: stale processing returns to queue and completes"
-    $recoverySlowProc = Start-Printdog $recoverySlow 18645 "recovery-slow"
+    $recoverySlowProc = Start-Printdog $recoverySlow $RecoveryPort "recovery-slow"
     $recoverySubmit = Invoke-PrintdogJson $recoverySlow @("submit", $pdf1, "--printer", "default", "--name", "recover-me", "--idempotency-key", "idem-recovery")
     $recoveryId = $recoverySubmit.job.id
     Wait-JobStatus $recoverySlow $recoveryId "printing" 20 | Out-Null
     Stop-TrackedProcess $recoverySlowProc
+    Wait-PortFree $RecoveryPort
     Start-Sleep -Seconds 2
-    $recoveryEnabledProc = Start-Printdog $recoveryEnabled 18645 "recovery-enabled"
+    $recoveryEnabledProc = Start-Printdog $recoveryEnabled $RecoveryPort "recovery-enabled"
     Wait-JobStatus $recoveryEnabled $recoveryId "completed" 20 | Out-Null
     $recoveryEvents = Get-JobEvents $recoveryEnabled $recoveryId
     Assert (@($recoveryEvents | Where-Object { $_.message -like "job recovered*" }).Count -eq 1) "stale job recovery event recorded"
     Stop-TrackedProcess $recoveryEnabledProc
 
     Write-Step "maintenance cleanup: service starts with redb-backed retention enabled"
-    $maintenance = Start-Printdog $maintenanceConfig 18646 "maintenance"
+    $maintenance = Start-Printdog $maintenanceConfig $MaintenancePort "maintenance"
     $maintenanceSubmit = Invoke-PrintdogJson $maintenanceConfig @("submit", $pdf1, "--printer", "default", "--name", "cleanup-me", "--idempotency-key", "idem-cleanup")
     $maintenanceId = $maintenanceSubmit.job.id
     Wait-JobStatus $maintenanceConfig $maintenanceId "completed" 20 | Out-Null

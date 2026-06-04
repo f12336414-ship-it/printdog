@@ -1,5 +1,5 @@
-//! Filter-side capture configuration: where per-job diagnostics (input
-//! document + ticket JSON), the rolling log, and exception logs are written.
+//! Filter-side capture configuration: where per-job diagnostics metadata,
+//! rolling logs, and exception logs are written.
 //!
 //! The filter is loaded by `PrintFilterPipelineSvc.exe` under LocalService
 //! and has historically been configured by environment variables only. This
@@ -10,10 +10,10 @@
 //! [capture]
 //! pdf_dir = "D:/PrintDogOut"      # daemon-owned flat PDF output.
 //! log_dir = "D:/PrintDogLogs"     # logs + diagnostics. empty = %ProgramData%.
-//! retention_days = 7              # opt in to per-job diagnostics + prune
+//! retention_days = 7              # opt in to per-job metadata diagnostics + prune
 //!                                 # them older than N days. DEFAULT IS 0
 //!                                 # (diagnostics off, errors only) so a
-//!                                 # fresh install never writes per-job input.
+//!                                 # fresh install never writes per-job metadata.
 //! log_level = "info"              # error|warn|info|debug|trace
 //! ```
 //!
@@ -30,7 +30,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// Diagnostics retention used when `[capture]` is absent or omits
 /// `retention_days`. `0` = diagnostics off: a fresh install (or any config
-/// without an explicit `retention_days`) writes no per-job XPS/ticket, which
+/// without an explicit `retention_days`) writes no per-job diagnostics, which
 /// keeps the print hot path and disk usage clean in production. Operators opt
 /// in by setting `retention_days > 0`.
 const DEFAULT_RETENTION_DAYS: u32 = 0;
@@ -197,11 +197,19 @@ pub fn diagnostics_dir(job_uuid: &str) -> PathBuf {
     effective_log_dir().join("diagnostics").join(job_uuid)
 }
 
-/// Write the per-job input document + ticket JSON into
+/// Write the per-job metadata + ticket JSON into
 /// `<log_dir>\diagnostics\<job_uuid>\`. Caller gates this on
 /// `retention_days > 0`. Best-effort.
-pub fn write_diagnostics(job_uuid: &str, input_bytes: &[u8], ticket_json: &str) {
+///
+/// We intentionally do not persist the input PDF/XPS bytes here. The daemon
+/// and redb timing logs keep the searchable attributes, while diagnostics stay
+/// small enough to leave enabled during a production batch.
+pub fn write_diagnostics(job_uuid: &str, metadata_json: &str, ticket_json: &str) {
     let dir = diagnostics_dir(job_uuid);
+    write_diagnostics_in(&dir, metadata_json, ticket_json);
+}
+
+fn write_diagnostics_in(dir: &Path, metadata_json: &str, ticket_json: &str) {
     if let Err(e) = std::fs::create_dir_all(&dir) {
         tracing::warn!(
             dir = %dir.display(),
@@ -210,18 +218,14 @@ pub fn write_diagnostics(job_uuid: &str, input_bytes: &[u8], ticket_json: &str) 
         );
         return;
     }
-    let input_name = if input_bytes.starts_with(b"%PDF-") {
-        "input.pdf"
-    } else {
-        "input.xps"
-    };
-    write_best_effort(&dir.join(input_name), input_bytes);
+    write_best_effort(&dir.join("metadata.json"), metadata_json.as_bytes());
     write_best_effort(&dir.join("ticket.json"), ticket_json.as_bytes());
     tracing::info!(
         dir = %dir.display(),
-        input_file = input_name,
-        input_bytes = input_bytes.len(),
-        "[printdog_filter] job diagnostics captured"
+        metadata_bytes = metadata_json.len(),
+        ticket_bytes = ticket_json.len(),
+        input_persisted = false,
+        "[printdog_filter] job diagnostics metadata captured"
     );
 }
 
@@ -514,6 +518,21 @@ name = "default"
         };
         let dir = effective_log_dir_for(&cfg);
         assert_eq!(dir, tmp);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn diagnostics_write_metadata_only() {
+        let tmp = std::env::temp_dir().join(format!("printdog-diag-meta-{}", rand_seed()));
+        let dir = tmp.join("diagnostics").join("job-1");
+
+        write_diagnostics_in(&dir, r#"{"job_uuid":"job-1"}"#, r#"{"version":1}"#);
+
+        assert!(dir.join("metadata.json").exists());
+        assert!(dir.join("ticket.json").exists());
+        assert!(!dir.join("input.pdf").exists());
+        assert!(!dir.join("input.xps").exists());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

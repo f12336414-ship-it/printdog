@@ -961,8 +961,8 @@ function Ensure-CaptureConfig(
         $section = @"
 
 [capture]
-# Filter error logs and optional per-job input diagnostics.
-# Keep retention_days = 0 unless input.pdf/input.xps samples are needed.
+# Filter error logs and optional per-job metadata diagnostics.
+# Keep retention_days = 0 unless per-job metadata samples are needed.
 log_dir = "$safeLogDir"
 retention_days = $RetentionDays
 "@
@@ -1334,12 +1334,12 @@ re-run with -SkipDaemonAutoStart.
     }
     if ($DesiredInputDiagnosticsRetentionDays -gt 0) {
         if ($captureConfig.Changed) {
-            Write-Host "    Enabled input diagnostics: $($captureConfig.LogDir)\diagnostics\<job_uuid>\input.pdf|input.xps"
+            Write-Host "    Enabled filter diagnostics metadata: $($captureConfig.LogDir)\diagnostics\<job_uuid>\metadata.json"
         } else {
-            Write-Host "    Input diagnostics config present: $($captureConfig.LogDir)\diagnostics\<job_uuid>\input.pdf|input.xps"
+            Write-Host "    Filter diagnostics metadata config present: $($captureConfig.LogDir)\diagnostics\<job_uuid>\metadata.json"
         }
     } else {
-        Write-Host "    Input diagnostics disabled (retention_days=0). Use -EnableInputDiagnostics when collecting input.pdf/input.xps samples."
+        Write-Host "    Filter diagnostics metadata disabled (retention_days=0). Use -EnableInputDiagnostics when collecting per-job metadata."
     }
 
     Write-DaemonInstallStep "Installing the PrintDog Windows service (autostart, no Spooler dependency)"
@@ -1449,9 +1449,9 @@ if ($DaemonStaged) {
         Write-Host "MuPDF:     not staged; normal jobs use Windows PDFRenderFilter.dll -> PDF passthrough"
     }
     if ($DesiredInputDiagnosticsRetentionDays -gt 0) {
-        Write-Host "Input diag: $InstallDir\logs\filter\diagnostics\<job_uuid>\input.pdf|input.xps"
+        Write-Host "Filter diag metadata: $InstallDir\logs\filter\diagnostics\<job_uuid>\metadata.json"
     } else {
-        Write-Host "Input diag: disabled (retention_days=0; use -EnableInputDiagnostics to collect input.pdf/input.xps)"
+        Write-Host "Filter diag metadata: disabled (retention_days=0; use -EnableInputDiagnostics to collect metadata)"
     }
     Write-Host "Health:    http://127.0.0.1:$Port/health"
     Write-Host "Admin:     http://127.0.0.1:$Port/admin/"

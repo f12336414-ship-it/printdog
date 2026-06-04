@@ -183,7 +183,20 @@ impl PrintDogFilter {
         let capture_started = std::time::Instant::now();
         let diagnostics_enabled = capture::config().retention_days > 0;
         if diagnostics_enabled {
-            capture::write_diagnostics(&ctx.job_uuid, &xps_bytes, &ticket_json);
+            let metadata_json = build_diagnostics_metadata_json(
+                ctx,
+                &ticket_json,
+                &xps_bytes,
+                &xps_sha256,
+                &rendered,
+                &pdf_sha256,
+                self,
+                xps_read_ms,
+                ticket_ms,
+                backend_resolve_ms,
+                pdf_render_ms,
+            );
+            capture::write_diagnostics(&ctx.job_uuid, &metadata_json, &ticket_json);
         }
         let pruned = capture::prune_log_dir();
         let capture_ms = elapsed_ms(capture_started);
@@ -546,6 +559,73 @@ fn build_timing_log_json(timing: &FilterTimingLog) -> String {
     .to_string()
 }
 
+fn build_diagnostics_metadata_json(
+    ctx: &JobContext,
+    ticket_json: &str,
+    input_bytes: &[u8],
+    input_sha256: &str,
+    rendered: &RenderedPdf,
+    pdf_sha256: &str,
+    filter: &PrintDogFilter,
+    xps_read_ms: u64,
+    ticket_ms: u64,
+    backend_resolve_ms: u64,
+    pdf_render_ms: u64,
+) -> String {
+    json!({
+        "version": 1,
+        "job_uuid": &ctx.job_uuid,
+        "document_name": &ctx.document_name,
+        "captured_at_local": capture::local_timestamp(),
+        "source_app": "printdog_filter",
+        "diagnostics": {
+            "input_persisted": false,
+            "content_files": [],
+            "metadata_only": true
+        },
+        "input": {
+            "format": input_document_format(input_bytes),
+            "bytes": input_bytes.len() as u64,
+            "sha256": input_sha256
+        },
+        "ticket": {
+            "bytes": ticket_json.len() as u64,
+            "copies": ctx.ticket.copies,
+            "orientation": &ctx.ticket.orientation,
+            "color_mode": &ctx.ticket.color_mode,
+            "duplex": &ctx.ticket.duplex,
+            "paper_width_mm": ctx.ticket.paper_width_mm,
+            "paper_height_mm": ctx.ticket.paper_height_mm
+        },
+        "rendered_pdf": {
+            "bytes": rendered.bytes.len() as u64,
+            "sha256": pdf_sha256,
+            "page_count": rendered.page_count,
+            "persisted_in_diagnostics": false
+        },
+        "backend": format!("{:?}", filter.backend),
+        "pipe": {
+            "name": &filter.pipe_name,
+            "connect_timeout_ms": filter.connect_timeout.as_millis() as u64
+        },
+        "timing_ms": {
+            "xps_read": xps_read_ms,
+            "ticket": ticket_ms,
+            "backend_resolve": backend_resolve_ms,
+            "pdf_render": pdf_render_ms
+        }
+    })
+    .to_string()
+}
+
+fn input_document_format(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"%PDF-") {
+        "pdf"
+    } else {
+        "xps"
+    }
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -724,6 +804,66 @@ mod tests {
             json["document_name"],
             "EMR-患者签名-cc6c95c9-d5a1-4cae-be0d-a9e05f79a9d9"
         );
+    }
+
+    #[test]
+    fn diagnostics_metadata_records_searchable_attributes_without_content_files() {
+        let ctx = JobContext::new_with_document_name(
+            ParsedPrintTicket {
+                copies: Some(2),
+                orientation: Some("portrait".into()),
+                color_mode: Some("color".into()),
+                duplex: Some("none".into()),
+                paper_width_mm: Some(210.0),
+                paper_height_mm: Some(297.0),
+            },
+            ResourceLimits::default(),
+            Some("PdfPrint_EMR-test".into()),
+        );
+        let input = b"%PDF-1.7\ninput\n%%EOF";
+        let rendered = RenderedPdf {
+            bytes: b"%PDF-1.7\noutput\n%%EOF".to_vec(),
+            page_count: 3,
+            backend_timing: None,
+        };
+        let filter = PrintDogFilter {
+            pipe_name: r"\\.\pipe\printdog\spool\v1".to_string(),
+            limits: ResourceLimits::default(),
+            connect_timeout: Duration::from_secs(5),
+            backend: PdfBackend::Stub,
+        };
+
+        let metadata: serde_json::Value = serde_json::from_str(&build_diagnostics_metadata_json(
+            &ctx,
+            r#"{"version":1}"#,
+            input,
+            "input-sha",
+            &rendered,
+            "pdf-sha",
+            &filter,
+            1,
+            2,
+            3,
+            4,
+        ))
+        .unwrap();
+
+        assert_eq!(metadata["job_uuid"], ctx.job_uuid);
+        assert_eq!(metadata["document_name"], "PdfPrint_EMR-test");
+        assert_eq!(metadata["diagnostics"]["metadata_only"], true);
+        assert_eq!(metadata["diagnostics"]["input_persisted"], false);
+        assert!(
+            metadata["diagnostics"]["content_files"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(metadata["input"]["format"], "pdf");
+        assert_eq!(metadata["input"]["bytes"], input.len() as u64);
+        assert_eq!(metadata["rendered_pdf"]["page_count"], 3);
+        assert_eq!(metadata["rendered_pdf"]["persisted_in_diagnostics"], false);
+        assert_eq!(metadata["ticket"]["copies"], 2);
+        assert_eq!(metadata["timing_ms"]["pdf_render"], 4);
     }
 
     #[test]

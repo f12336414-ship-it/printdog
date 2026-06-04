@@ -549,13 +549,13 @@ SHA256；安装脚本会先校验它，避免误用旧的 PrintDog.cat。
   daemon 的内部任务存储。不要把 pdf_dir 指到 log_dir；否则业务 PDF 会和日志
   混在同一个目录里。
 
-  默认不采样每次打印的输入包。需要临时排查转换问题时，把 retention_days 改成
+  默认不采样每次打印的诊断元数据。需要临时排查打印链路时，把 retention_days 改成
   7 并重启 Print Spooler，之后每次打印会写：
-    C:\printdog\logs\filter\diagnostics\<job_uuid>\input.pdf  # PDFRenderFilter 链路
-    C:\printdog\logs\filter\diagnostics\<job_uuid>\input.xps  # 旧 XPS 后端链路
+    C:\printdog\logs\filter\diagnostics\<job_uuid>\metadata.json
     C:\printdog\logs\filter\diagnostics\<job_uuid>\ticket.json
-  redb 日志只记录 hash、大小、日期和各阶段耗时，不把 XPS 正文落库。拷贝
-  input.pdf/input.xps 给开发排查后，把 retention_days 改回 0 并重启 Print Spooler。
+  metadata/redb 日志记录 hash、大小、日期、文档名、票据属性和各阶段耗时，
+  不再把 input.pdf/input.xps 正文写到日志目录。排查结束后，把 retention_days
+  改回 0 并重启 Print Spooler。
 
 【升级 / 卸载注意】
   不要手动删除 C:\printdog 当作卸载。Windows 打印机队列、驱动对象、
