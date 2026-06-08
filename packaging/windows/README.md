@@ -5,6 +5,7 @@
 安装完成后：
 
 - `printdog.exe` 位于 `C:\printdog`
+- 独立日志查询工具 `printdog-logs.exe` 位于 `C:\printdog`
 - Windows 打印机列表里出现 `PrintDog V4`
 - daemon 以 Windows 服务 `PrintDog` 开机自启
 - v4 filter 使用 `\\.\pipe\printdog\spool\v1` 连接 daemon
@@ -47,9 +48,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -ForceConfig
 C:\printdog\printdog.exe driver doctor --printer-name "PrintDog V4"
 .\print-test.ps1 -InstallDir "C:\printdog" -PrinterName "PrintDog V4"
 C:\printdog\printdog.exe --config C:\printdog\printdog.toml jobs --limit 5
+C:\printdog\printdog-logs.exe --limit 100
 ```
 
 `driver doctor` 管理员态应为 `10 OK / 0 FAIL`。非管理员态下 testsigning 检查可能是 `SKIP`，不代表打印链路失败。
+
+`printdog-logs.exe` 在独立进程中查询 redb 快照，不占用 daemon 内存。redb 在 Windows
+上会锁定运行中的业务数据库；若服务正在运行，请先复制数据库文件或停止服务后查询。
 
 ## 配置重点
 

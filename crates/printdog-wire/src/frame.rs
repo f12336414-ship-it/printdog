@@ -201,6 +201,42 @@ where
     Ok(json)
 }
 
+/// Reads and discards `ticket_len` bytes after validating the cap.
+///
+/// This is used for optional log frames where the daemon must consume the wire
+/// payload but should not allocate a JSON string or parse it.
+pub async fn discard_ticket<R>(
+    reader: &mut R,
+    header: &FrameHeader,
+    limits: &FrameLimits,
+) -> Result<(), FrameError>
+where
+    R: AsyncRead + Unpin,
+{
+    if header.ticket_len > limits.max_ticket_bytes {
+        return Err(FrameError::TicketTooLarge {
+            len: header.ticket_len,
+            limit: limits.max_ticket_bytes,
+        });
+    }
+    let mut remaining = header.ticket_len as u64;
+    let mut buf = [0_u8; 8192];
+    let mut read = 0_u64;
+    while remaining > 0 {
+        let chunk_len = remaining.min(buf.len() as u64) as usize;
+        let n = reader.read(&mut buf[..chunk_len]).await?;
+        if n == 0 {
+            return Err(FrameError::TruncatedTicket {
+                expected: header.ticket_len,
+                got: read,
+            });
+        }
+        read += n as u64;
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+
 /// Streams `pdf_len` bytes from `reader` into `writer`, in 64 KiB chunks.
 /// Enforces the cap before reading anything.
 ///
@@ -324,6 +360,19 @@ mod tests {
         assert!(header.flags.contains(FrameFlags::ABORT));
         assert_eq!(header.pdf_len, 0);
         assert!(decoded_pdf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn discards_ticket_without_decoding_text() {
+        let ticket = r#"{"level":"INFO","message":"filter print job timing"}"#;
+        let bytes = encode_frame(ticket, &[], FrameFlags::LOG);
+        let mut cursor = Cursor::new(bytes);
+        let header = read_header(&mut cursor).await.unwrap();
+
+        discard_ticket(&mut cursor, &header, &limits(4096, 4096))
+            .await
+            .unwrap();
+        read_trailer(&mut cursor).await.unwrap();
     }
 
     #[tokio::test]

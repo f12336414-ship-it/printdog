@@ -3,8 +3,9 @@ use crate::models::Job;
 use crate::perf;
 use anyhow::{Context, Result, anyhow};
 use std::path::Path;
-use std::process::Output;
+use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::time::{Duration, sleep, timeout};
 
@@ -34,7 +35,13 @@ pub async fn dispatch(config: Arc<Config>, job: &Job) -> Result<String> {
                 .command
                 .as_ref()
                 .ok_or_else(|| anyhow!("print.mode=command requires [print.command]"))?;
-            run_configured_command(command, job, config.print.timeout_secs).await
+            run_configured_command(
+                command,
+                job,
+                config.print.timeout_secs,
+                config.limits.process_output_capture_bytes,
+            )
+            .await
         }
         "system" => run_system_print(job, config).await,
         other => Err(anyhow!("unsupported print mode: {other}")),
@@ -68,7 +75,13 @@ pub async fn dispatch(config: Arc<Config>, job: &Job) -> Result<String> {
 async fn run_system_print(job: &Job, config: Arc<Config>) -> Result<String> {
     let path = Path::new(&job.file_path);
     if let Some(command) = config.print.command.as_ref() {
-        return run_configured_command(command, job, config.print.timeout_secs).await;
+        return run_configured_command(
+            command,
+            job,
+            config.print.timeout_secs,
+            config.limits.process_output_capture_bytes,
+        )
+        .await;
     }
 
     #[cfg(windows)]
@@ -77,7 +90,12 @@ async fn run_system_print(job: &Job, config: Arc<Config>) -> Result<String> {
         let script = format!("Start-Process -FilePath '{path}' -Verb Print -Wait");
         let mut command = Command::new("powershell");
         command.arg("-NoProfile").arg("-Command").arg(script);
-        run_with_timeout(&mut command, config.print.timeout_secs).await
+        run_with_timeout(
+            &mut command,
+            config.print.timeout_secs,
+            config.limits.process_output_capture_bytes,
+        )
+        .await
     }
 
     #[cfg(not(windows))]
@@ -87,7 +105,12 @@ async fn run_system_print(job: &Job, config: Arc<Config>) -> Result<String> {
             command.arg("-d").arg(&job.printer);
         }
         command.arg(path);
-        run_with_timeout(&mut command, config.print.timeout_secs).await
+        run_with_timeout(
+            &mut command,
+            config.print.timeout_secs,
+            config.limits.process_output_capture_bytes,
+        )
+        .await
     }
 }
 
@@ -95,6 +118,7 @@ async fn run_configured_command(
     command: &PrintCommandConfig,
     job: &Job,
     timeout_secs: u64,
+    capture_bytes: usize,
 ) -> Result<String> {
     let (program, args) = expanded_command_parts(command, job);
     if program.trim().is_empty() {
@@ -103,25 +127,79 @@ async fn run_configured_command(
 
     let mut child = Command::new(program);
     child.args(args);
-    run_with_timeout(&mut child, timeout_secs).await
+    run_with_timeout(&mut child, timeout_secs, capture_bytes).await
 }
 
-async fn run_with_timeout(command: &mut Command, timeout_secs: u64) -> Result<String> {
+async fn run_with_timeout(
+    command: &mut Command,
+    timeout_secs: u64,
+    capture_bytes: usize,
+) -> Result<String> {
     command.kill_on_drop(true);
-    let child = command.spawn().context("failed to start print command")?;
-    let output = timeout(
-        Duration::from_secs(timeout_secs.max(1)),
-        child.wait_with_output(),
-    )
-    .await
-    .context("print command timed out")?
-    .context("failed to wait for print command")?;
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+
+    let mut child = command.spawn().context("failed to start print command")?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let capture_bytes = capture_bytes.max(1);
+    let stdout_task =
+        tokio::spawn(async move { capture_child_stream(stdout, capture_bytes).await });
+    let stderr_task =
+        tokio::spawn(async move { capture_child_stream(stderr, capture_bytes).await });
+
+    let status = match timeout(Duration::from_secs(timeout_secs.max(1)), child.wait()).await {
+        Ok(status) => status.context("failed to wait for print command")?,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = stdout_task.await;
+            let _ = stderr_task.await;
+            return Err(anyhow!("print command timed out"));
+        }
+    };
+    let stdout = stdout_task
+        .await
+        .context("stdout capture task failed")?
+        .context("failed to capture stdout")?;
+    let stderr = stderr_task
+        .await
+        .context("stderr capture task failed")?
+        .context("failed to capture stderr")?;
+    let output = CapturedOutput {
+        status,
+        stdout,
+        stderr,
+    };
     output_to_result(output)
 }
 
-fn output_to_result(output: Output) -> Result<String> {
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+async fn capture_child_stream<R>(
+    reader: Option<R>,
+    capture_bytes: usize,
+) -> std::io::Result<StreamCapture>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut capture = StreamCapture::new(capture_bytes);
+    let Some(mut reader) = reader else {
+        return Ok(capture);
+    };
+    let mut buf = [0_u8; 8192];
+    loop {
+        let read = reader.read(&mut buf).await?;
+        if read == 0 {
+            break;
+        }
+        capture.push(&buf[..read]);
+    }
+    Ok(capture)
+}
+
+fn output_to_result(output: CapturedOutput) -> Result<String> {
+    let stdout = output.stdout.into_string().trim().to_string();
+    let stderr = output.stderr.into_string().trim().to_string();
     if output.status.success() {
         if stdout.is_empty() {
             Ok("print command completed".to_string())
@@ -129,12 +207,93 @@ fn output_to_result(output: Output) -> Result<String> {
             Ok(stdout)
         }
     } else {
+        let detail = if stderr.is_empty() { &stdout } else { &stderr };
         Err(anyhow!(
             "print command exited with {}{}{}",
             output.status,
-            if stderr.is_empty() { "" } else { ": " },
-            stderr
+            if detail.is_empty() { "" } else { ": " },
+            detail
         ))
+    }
+}
+
+struct CapturedOutput {
+    status: ExitStatus,
+    stdout: StreamCapture,
+    stderr: StreamCapture,
+}
+
+#[derive(Debug)]
+struct StreamCapture {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    total_read: u64,
+    max_bytes: usize,
+}
+
+impl StreamCapture {
+    fn new(max_bytes: usize) -> Self {
+        let max_bytes = max_bytes.max(1);
+        Self {
+            head: Vec::with_capacity((max_bytes / 2).min(1024)),
+            tail: Vec::new(),
+            total_read: 0,
+            max_bytes,
+        }
+    }
+
+    fn push(&mut self, mut bytes: &[u8]) {
+        self.total_read = self.total_read.saturating_add(bytes.len() as u64);
+        let head_limit = self.head_limit();
+        let head_remaining = head_limit.saturating_sub(self.head.len());
+        if head_remaining > 0 {
+            let take = head_remaining.min(bytes.len());
+            self.head.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+        }
+
+        if !bytes.is_empty() {
+            self.tail.extend_from_slice(bytes);
+            let tail_limit = self.tail_limit();
+            if self.tail.len() > tail_limit {
+                let drop_len = self.tail.len() - tail_limit;
+                self.tail.drain(..drop_len);
+            }
+        }
+    }
+
+    fn into_string(self) -> String {
+        String::from_utf8_lossy(&self.into_bytes()).into_owned()
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        if !self.is_truncated() {
+            let mut out = self.head;
+            out.extend_from_slice(&self.tail);
+            return out;
+        }
+
+        let omitted = self
+            .total_read
+            .saturating_sub((self.head.len() + self.tail.len()) as u64);
+        let marker = format!("\n...[truncated {omitted} bytes]...\n");
+        let mut out = Vec::with_capacity(self.head.len() + marker.len() + self.tail.len());
+        out.extend_from_slice(&self.head);
+        out.extend_from_slice(marker.as_bytes());
+        out.extend_from_slice(&self.tail);
+        out
+    }
+
+    fn is_truncated(&self) -> bool {
+        self.total_read > self.max_bytes as u64
+    }
+
+    fn head_limit(&self) -> usize {
+        self.max_bytes / 2
+    }
+
+    fn tail_limit(&self) -> usize {
+        self.max_bytes - self.head_limit()
     }
 }
 
@@ -217,5 +376,17 @@ mod tests {
         assert_eq!(args[0], "-d");
         assert_eq!(args[1], "office-a; rm -rf /");
         assert_eq!(args[2], "data/jobs/a/input.pdf");
+    }
+
+    #[test]
+    fn stream_capture_keeps_head_and_tail_when_truncated() {
+        let mut capture = StreamCapture::new(8);
+
+        capture.push(b"abcdefghij");
+
+        let output = capture.into_string();
+        assert!(output.starts_with("abcd"));
+        assert!(output.contains("truncated 2 bytes"));
+        assert!(output.ends_with("ghij"));
     }
 }

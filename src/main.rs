@@ -3,7 +3,8 @@ mod api;
 mod cli;
 mod config;
 mod db;
-mod db_log;
+mod log_query;
+mod log_tool;
 mod maintenance;
 mod models;
 mod perf;
@@ -90,7 +91,6 @@ where
     storage::ensure_layout(&config.storage_path()).await?;
 
     let db = Db::open(&config.database_path())?;
-    db_log::install(db.clone());
     db.seed_printers(&config.printers)?;
     let recovery = db.recover_stale_jobs(config.worker.processing_timeout_secs)?;
 
@@ -284,7 +284,6 @@ fn init_logging() {
     let fmt_layer = tracing_subscriber::fmt::layer().with_target(false);
     tracing_subscriber::registry()
         .with(fmt_layer)
-        .with(db_log::layer())
         .with(filter)
         .init();
 }

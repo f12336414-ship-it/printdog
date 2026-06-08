@@ -153,6 +153,8 @@ async fn create_job(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let request_started = Instant::now();
     require_auth(&state, &headers)?;
+    let upload_permit = state.jobs.acquire_upload_permit().await?;
+    let max_file_bytes = state.config.server.body_limit_bytes as u64;
     let mut upload = state.jobs.new_upload(idempotency_from_headers(&headers));
 
     let parse_result = async {
@@ -165,7 +167,7 @@ async fn create_job(
                 "file" => {
                     upload.original_filename = field.file_name().map(ToOwned::to_owned);
                     upload.content_type = field.content_type().map(ToOwned::to_owned);
-                    write_upload_file(&mut field, &mut upload).await?;
+                    write_upload_file(&mut field, &mut upload, max_file_bytes).await?;
                 }
                 "printer" => upload.printer = optional_text(read_text_field(field).await?),
                 "name" => upload.name = optional_text(read_text_field(field).await?),
@@ -186,7 +188,11 @@ async fn create_job(
         return Err(err);
     }
 
-    let outcome = match state.jobs.create_job(upload).await {
+    let outcome = match state
+        .jobs
+        .create_job_with_upload_permit(upload, upload_permit)
+        .await
+    {
         Ok(outcome) => outcome,
         Err(err) => {
             tracing::warn!(
@@ -331,6 +337,7 @@ async fn drain_field(mut field: axum::extract::multipart::Field<'_>) -> Result<(
 async fn write_upload_file(
     field: &mut axum::extract::multipart::Field<'_>,
     upload: &mut PendingJobUpload,
+    max_file_bytes: u64,
 ) -> Result<(), ApiError> {
     let upload_started = Instant::now();
     if upload.wrote_file {
@@ -350,7 +357,13 @@ async fn write_upload_file(
             upload.saw_pdf_header = chunk.starts_with(b"%PDF-");
             checked_first_chunk = true;
         }
-        upload.size_bytes += chunk.len() as u64;
+        let next_size = upload.size_bytes.saturating_add(chunk.len() as u64);
+        if next_size > max_file_bytes {
+            return Err(ApiError::bad_request(anyhow!(
+                "uploaded file exceeds configured body limit"
+            )));
+        }
+        upload.size_bytes = next_size;
         file.write_all(&chunk).await?;
     }
     file.flush().await?;

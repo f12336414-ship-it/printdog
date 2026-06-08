@@ -149,6 +149,7 @@ pub struct LogRecord {
     pub created_at: DateTime<Utc>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct CreateLogRecord {
     pub source: String,

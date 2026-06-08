@@ -1,13 +1,17 @@
 use crate::config::PrinterConfig;
+#[cfg(test)]
+use crate::models::CreateLogRecord;
 use crate::models::{
-    CreateCaptureJobRecord, CreateJobRecord, CreateLogRecord, Job, JobEvent, JobStatus, LogRecord,
-    Printer, WebhookDeliveryRecord, WebhookOutboxItem, format_time, now,
+    CreateCaptureJobRecord, CreateJobRecord, Job, JobEvent, JobStatus, LogRecord, Printer,
+    WebhookDeliveryRecord, WebhookOutboxItem, format_time, now,
 };
 use anyhow::{Context, Result, anyhow};
 use chrono::{Duration as ChronoDuration, Utc};
 use redb::{Database, DatabaseError, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
+#[cfg(test)]
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -78,6 +82,7 @@ trait DbBackend: Send + Sync {
     fn get_job(&self, id: &str) -> Result<Job>;
     fn list_jobs(&self, status: Option<JobStatus>, limit: usize) -> Result<Vec<Job>>;
     fn list_events(&self, job_id: &str) -> Result<Vec<JobEvent>>;
+    #[cfg(test)]
     fn insert_log(&self, record: CreateLogRecord) -> Result<LogRecord>;
     fn list_logs_page(
         &self,
@@ -86,6 +91,13 @@ trait DbBackend: Send + Sync {
         limit: usize,
         query: Option<&str>,
     ) -> Result<LogPage>;
+    #[cfg(test)]
+    fn prune_logs(
+        &self,
+        cutoff: chrono::DateTime<Utc>,
+        max_records: usize,
+        limit: usize,
+    ) -> Result<usize>;
     fn list_printers(&self) -> Result<Vec<Printer>>;
     fn terminal_jobs_older_than(
         &self,
@@ -202,6 +214,7 @@ impl Db {
         self.backend.list_events(job_id)
     }
 
+    #[cfg(test)]
     pub fn insert_log(&self, record: CreateLogRecord) -> Result<LogRecord> {
         self.backend.insert_log(record)
     }
@@ -493,6 +506,7 @@ impl RedbBackend {
         Ok(())
     }
 
+    #[cfg(test)]
     fn put_log(tx: &redb::WriteTransaction, log: &LogRecord) -> Result<()> {
         let bytes = encode(log)?;
         let mut table = tx.open_table(LOGS)?;
@@ -1142,6 +1156,7 @@ impl DbBackend for RedbBackend {
         Ok(events)
     }
 
+    #[cfg(test)]
     fn insert_log(&self, record: CreateLogRecord) -> Result<LogRecord> {
         let _guard = self.write_guard()?;
         let tx = self.db.begin_write()?;
@@ -1174,6 +1189,65 @@ impl DbBackend for RedbBackend {
     ) -> Result<LogPage> {
         let limit = limit.clamp(1, 5_000);
         self.list_logs_window(source, offset, Some(limit), query)
+    }
+
+    #[cfg(test)]
+    fn prune_logs(
+        &self,
+        cutoff: chrono::DateTime<Utc>,
+        max_records: usize,
+        limit: usize,
+    ) -> Result<usize> {
+        let _guard = self.write_guard()?;
+        let tx = self.db.begin_write()?;
+        let max_records = max_records.max(1);
+        let limit = limit.clamp(1, 10_000);
+        let mut removals = Vec::<(u64, String)>::new();
+        let mut seen = HashSet::<u64>::new();
+
+        collect_stale_log_removals(&tx, cutoff, limit, &mut removals, &mut seen)?;
+
+        if removals.len() < limit {
+            let total = {
+                let table = tx.open_table(LOGS)?;
+                let mut count = 0_usize;
+                for row in table.iter()? {
+                    row?;
+                    count += 1;
+                }
+                count
+            };
+            let overflow = total.saturating_sub(max_records);
+            if overflow > 0 {
+                collect_oldest_log_removals(
+                    &tx,
+                    overflow,
+                    limit - removals.len(),
+                    &mut removals,
+                    &mut seen,
+                )?;
+            }
+        }
+
+        if removals.is_empty() {
+            return Ok(0);
+        }
+
+        {
+            let mut table = tx.open_table(LOGS)?;
+            for (id, _) in &removals {
+                table.remove(*id)?;
+            }
+        }
+        {
+            let mut table = tx.open_table(LOGS_BY_SOURCE_CREATED)?;
+            for (_, key) in &removals {
+                table.remove(key.as_str())?;
+            }
+        }
+        let removed = removals.len();
+        tx.commit()?;
+        Ok(removed)
     }
 
     fn list_printers(&self) -> Result<Vec<Printer>> {
@@ -1924,6 +1998,66 @@ fn log_source_created_key(log: &LogRecord) -> String {
     )
 }
 
+#[cfg(test)]
+fn collect_stale_log_removals(
+    tx: &redb::WriteTransaction,
+    cutoff: chrono::DateTime<Utc>,
+    limit: usize,
+    removals: &mut Vec<(u64, String)>,
+    seen: &mut HashSet<u64>,
+) -> Result<()> {
+    let start_len = removals.len();
+    for source in ["daemon", "filter", "diagnostics"] {
+        if removals.len() - start_len >= limit {
+            break;
+        }
+        let prefix = format!("{source}\0");
+        let end = format!("{source}\0{}\0", format_time(cutoff));
+        let table = tx.open_table(LOGS_BY_SOURCE_CREATED)?;
+        for row in table.range(prefix.as_str()..end.as_str())? {
+            let row = row?;
+            let id = row.1.value();
+            if seen.insert(id) {
+                removals.push((id, row.0.value().to_string()));
+                if removals.len() - start_len >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn collect_oldest_log_removals(
+    tx: &redb::WriteTransaction,
+    overflow: usize,
+    limit: usize,
+    removals: &mut Vec<(u64, String)>,
+    seen: &mut HashSet<u64>,
+) -> Result<()> {
+    let table = tx.open_table(LOGS)?;
+    let mut oldest_seen = 0_usize;
+    let start_len = removals.len();
+    for row in table.iter()? {
+        let row = row?;
+        let id = row.0.value();
+        if oldest_seen >= overflow {
+            break;
+        }
+        oldest_seen += 1;
+        if !seen.insert(id) {
+            continue;
+        }
+        let log = decode::<LogRecord>(row.1.value())?;
+        removals.push((id, log_source_created_key(&log)));
+        if removals.len() - start_len >= limit {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn normalize_log_source(source: &str) -> String {
     match source.trim().to_ascii_lowercase().as_str() {
         "filter" => "filter".to_string(),
@@ -1933,26 +2067,22 @@ fn normalize_log_source(source: &str) -> String {
 }
 
 fn log_matches(log: &LogRecord, needle: &str) -> bool {
-    log.text.to_ascii_lowercase().contains(needle)
-        || log.message.to_ascii_lowercase().contains(needle)
-        || log
-            .fields_json
-            .as_deref()
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .contains(needle)
-        || log
-            .job_id
-            .as_deref()
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .contains(needle)
-        || log
-            .connection_id
-            .as_deref()
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .contains(needle)
+    contains_ascii_case_insensitive(&log.text, needle)
+        || contains_ascii_case_insensitive(&log.message, needle)
+        || contains_ascii_case_insensitive(log.fields_json.as_deref().unwrap_or_default(), needle)
+        || contains_ascii_case_insensitive(log.job_id.as_deref().unwrap_or_default(), needle)
+        || contains_ascii_case_insensitive(log.connection_id.as_deref().unwrap_or_default(), needle)
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let needle = needle_lower.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 fn is_in_flight_status(status: JobStatus) -> bool {
@@ -2158,6 +2288,88 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn prune_logs_removes_old_logs_and_source_index_entries() {
+        let db_path = temp_db_path();
+        let backend = RedbBackend::open(&db_path).unwrap();
+        let base = Utc::now();
+
+        backend
+            .insert_log(create_log_record(
+                "daemon",
+                "old daemon",
+                base - ChronoDuration::days(10),
+            ))
+            .unwrap();
+        backend
+            .insert_log(create_log_record(
+                "filter",
+                "old filter",
+                base - ChronoDuration::days(9),
+            ))
+            .unwrap();
+        backend
+            .insert_log(create_log_record("daemon", "new daemon", base))
+            .unwrap();
+
+        let removed = backend
+            .prune_logs(base - ChronoDuration::days(7), 1_000, 10)
+            .unwrap();
+
+        assert_eq!(removed, 2);
+        assert_eq!(
+            log_texts(&backend.list_logs_page("all", 0, 10, None).unwrap().logs),
+            vec!["new daemon"]
+        );
+        let tx = backend.db.begin_read().unwrap();
+        assert_eq!(row_count(&tx, LOGS), 1);
+        assert_eq!(row_count(&tx, LOGS_BY_SOURCE_CREATED), 1);
+
+        drop(tx);
+        drop(backend);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn prune_logs_caps_total_log_records() {
+        let db_path = temp_db_path();
+        let backend = RedbBackend::open(&db_path).unwrap();
+        let base = Utc::now();
+
+        for i in 0..5 {
+            backend
+                .insert_log(create_log_record(
+                    "daemon",
+                    &format!("line {i}"),
+                    base + ChronoDuration::seconds(i),
+                ))
+                .unwrap();
+        }
+
+        let removed = backend
+            .prune_logs(base - ChronoDuration::days(30), 3, 10)
+            .unwrap();
+
+        assert_eq!(removed, 2);
+        assert_eq!(
+            log_texts(&backend.list_logs_page("daemon", 0, 10, None).unwrap().logs),
+            vec!["line 2", "line 3", "line 4"]
+        );
+        let tx = backend.db.begin_read().unwrap();
+        assert_eq!(row_count(&tx, LOGS), 3);
+        assert_eq!(row_count(&tx, LOGS_BY_SOURCE_CREATED), 3);
+
+        drop(tx);
+        drop(backend);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn log_search_is_ascii_case_insensitive_without_lowercase_copy() {
+        assert!(contains_ascii_case_insensitive("PrintDog PERF", "perf"));
+        assert!(!contains_ascii_case_insensitive("PrintDog PERF", "pipe"));
     }
 
     #[test]

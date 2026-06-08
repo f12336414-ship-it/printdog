@@ -9,6 +9,7 @@ use serde_json::json;
 use std::path::PathBuf;
 
 pub mod doctor;
+pub mod logs;
 
 #[derive(Debug, Parser)]
 #[command(name = "printdog")]
@@ -77,6 +78,8 @@ pub enum Commands {
     Driver(DriverArgs),
     /// Manage the printdog Windows service (install/start/stop/restart/...).
     Service(ServiceArgs),
+    /// Query persisted redb logs in a separate CLI process.
+    Logs(logs::LogArgs),
 }
 
 #[derive(Debug, Args)]
@@ -134,11 +137,16 @@ pub async fn run_client(
     config_path: Option<&std::path::Path>,
     command: Commands,
 ) -> Result<()> {
+    let command = match command {
+        Commands::Logs(args) => return logs::run(config, args).await,
+        command => command,
+    };
     let base_url = config.client.api_url.trim_end_matches('/').to_string();
     let client = build_client(&base_url)?;
 
     match command {
         Commands::Serve => unreachable!("serve is handled by main"),
+        Commands::Logs(_) => unreachable!("logs is handled before HTTP client setup"),
         Commands::Submit {
             file,
             printer,
@@ -567,6 +575,23 @@ mod tests {
     fn existing_health_subcommand_still_parses() {
         let cli = Cli::try_parse_from(["printdog", "health"]).expect("parse");
         assert!(matches!(cli.command, Some(Commands::Health)));
+    }
+
+    #[test]
+    fn parses_logs_subcommand() {
+        let cli = Cli::try_parse_from([
+            "printdog", "logs", "--source", "filter", "--limit", "50", "--q", "job_1", "--json",
+        ])
+        .expect("parse logs");
+        match cli.command.expect("subcommand") {
+            Commands::Logs(args) => {
+                assert_eq!(args.source, "filter");
+                assert_eq!(args.limit, 50);
+                assert_eq!(args.query.as_deref(), Some("job_1"));
+                assert!(args.json);
+            }
+            other => panic!("expected Logs, got {other:?}"),
+        }
     }
 
     #[test]

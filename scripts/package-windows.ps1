@@ -32,7 +32,7 @@ if (-not $SkipBuild) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     cargo test --workspace -- --nocapture
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    cargo build --release
+    cargo build --release --bins
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     # The v4 filter is excluded from `default-members` so an explicit -p is
     # required. Bundling it makes the dist self-contained for `v4_dev_install.ps1`.
@@ -52,7 +52,9 @@ New-Item -ItemType Directory -Force -Path (Join-Path $Stage "driver\inf") | Out-
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage "scripts") | Out-Null
 
 $exe = Join-Path $Repo "target\$Configuration\printdog.exe"
+$logsExe = Join-Path $Repo "target\$Configuration\printdog-logs.exe"
 Copy-PackageFile $exe (Join-Path $Stage "printdog.exe")
+Copy-PackageFile $logsExe (Join-Path $Stage "printdog-logs.exe")
 Copy-PackageFile (Join-Path $Repo "packaging\windows\install.ps1") (Join-Path $Stage "install.ps1")
 Copy-PackageFile (Join-Path $Repo "packaging\windows\uninstall.ps1") (Join-Path $Stage "uninstall.ps1")
 Copy-PackageFile (Join-Path $Repo "packaging\windows\print-test.ps1") (Join-Path $Stage "print-test.ps1")

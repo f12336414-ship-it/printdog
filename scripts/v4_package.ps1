@@ -222,7 +222,7 @@ if (-not $SkipBuild) {
     Write-Host "==> [B] cargo build --$Configuration (daemon + filter)" -ForegroundColor Cyan
     Push-Location $Repo
     try {
-        $cargoArgs = @("build")
+        $cargoArgs = @("build", "--bins")
         if ($Configuration -eq "release") { $cargoArgs += "--release" }
         & cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
@@ -241,8 +241,9 @@ if (-not $SkipBuild) {
 
 $BuildOut  = Join-Path $Repo "target\$Configuration"
 $DaemonExe = Join-Path $BuildOut "printdog.exe"
+$LogToolExe = Join-Path $BuildOut "printdog-logs.exe"
 $FilterDll = Join-Path $BuildOut "printdog_filter.dll"
-foreach ($f in @($DaemonExe, $FilterDll)) {
+foreach ($f in @($DaemonExe, $LogToolExe, $FilterDll)) {
     if (-not (Test-Path $f)) {
         throw "构建产物缺失：$f`n先跑一次不带 -SkipBuild 的打包，或手动 cargo build。"
     }
@@ -416,6 +417,7 @@ function Copy-Into([string]$Source, [string]$Destination) {
 
 # daemon 可执行文件 -> 部署根（v4_dev_install.ps1 dist 布局在此找它）。
 Copy-Into $DaemonExe (Join-Path $DeployDir "printdog.exe")
+Copy-Into $LogToolExe (Join-Path $DeployDir "printdog-logs.exe")
 
 if ($MupdfExe) {
     $DeployMupdf = Join-Path $DeployTools "mupdf"

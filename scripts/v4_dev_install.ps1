@@ -1211,6 +1211,26 @@ re-run with -SkipDaemonAutoStart.
     }
     Write-Host "    Source: $DaemonSource"
 
+    Write-DaemonInstallStep "Locating standalone log query tool (printdog-logs.exe)"
+    $LogToolSource = $null
+    foreach ($candidate in @(
+        (Join-Path $Repo "printdog-logs.exe"),
+        (Join-Path $Repo "target\$Configuration\printdog-logs.exe")
+    )) {
+        if (Test-Path $candidate) { $LogToolSource = $candidate; break }
+    }
+    if (-not $LogToolSource) {
+        throw @"
+printdog-logs.exe not found. Looked in:
+  $Repo\printdog-logs.exe (dist layout)
+  $Repo\target\$Configuration\printdog-logs.exe (repo layout)
+
+Build all executables for repo development:
+  cargo build --release --bins
+"@
+    }
+    Write-Host "    Source: $LogToolSource"
+
     Write-DaemonInstallStep "Staging daemon at $InstallDir"
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir "data") | Out-Null
@@ -1218,6 +1238,7 @@ re-run with -SkipDaemonAutoStart.
     New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir "logs") | Out-Null
 
     $installExe = Join-Path $InstallDir "printdog.exe"
+    $installLogToolExe = Join-Path $InstallDir "printdog-logs.exe"
 
     # Stop the service (and any legacy task / stray process) first so we can
     # overwrite the binary without a sharing-violation.
@@ -1230,6 +1251,8 @@ re-run with -SkipDaemonAutoStart.
     Stop-DaemonProcesses $installExe
 
     Copy-Item -LiteralPath $DaemonSource -Destination $installExe -Force
+    Copy-Item -LiteralPath $LogToolSource -Destination $installLogToolExe -Force
+    Write-Host "    Staged log query tool -> $installLogToolExe"
 
     $mupdfInstallDir = Join-Path $InstallDir "tools\mupdf"
     $mupdfInstallExe = Join-Path $mupdfInstallDir "mutool.exe"
@@ -1385,6 +1408,7 @@ Write-Host "Port:      $PortName"
 Write-Host "Pipe:      \\.\pipe\printdog\spool\v1"
 if ($DaemonStaged) {
     Write-Host "Daemon:    $InstallDir\printdog.exe  (Windows service '$ServiceName', autostart)"
+    Write-Host "Log tool:  $InstallDir\printdog-logs.exe"
     Write-Host "Config:    $InstallDir\printdog.toml"
     if ($StageMupdf -and (Test-Path (Join-Path $InstallDir "tools\mupdf\mutool.exe"))) {
         Write-Host "MuPDF:     $InstallDir\tools\mupdf\mutool.exe  (auto backend fast path)"

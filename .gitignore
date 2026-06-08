@@ -8,4 +8,6 @@
 /packaging/windows/logs/
 **/.vs/
 **/bin/
+!src/bin/
+!src/bin/printdog-logs.rs
 **/obj/

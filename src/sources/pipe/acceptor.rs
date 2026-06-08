@@ -17,14 +17,14 @@
 
 use super::acl::{PipeSecurity, build_v4_pipe_security};
 use crate::config::Config;
-use crate::models::{CreateLogRecord, Job};
+use crate::models::Job;
 use crate::runtime::LimitGuards;
 use crate::services::{CaptureJobInput, JobService, JobServiceError, PendingJobUpload};
 use crate::worker::QueueSignal;
-use crate::{db_log, perf, storage};
+use crate::{perf, storage};
 use printdog_wire::frame::{
-    FrameError, FrameFlags, FrameHeader, FrameLimits, read_header, read_pdf_into, read_ticket,
-    read_trailer,
+    FrameError, FrameFlags, FrameHeader, FrameLimits, discard_ticket, read_header, read_pdf_into,
+    read_ticket, read_trailer,
 };
 use printdog_wire::ticket::{PrintTicket, TicketError};
 use sha2::{Digest, Sha256};
@@ -379,13 +379,12 @@ where
     }
 
     if header.flags.contains(FrameFlags::LOG) {
-        let log_json = with_idle_timeout(
+        with_idle_timeout(
             idle_timeout,
-            read_ticket(&mut reader, &header, &frame_limits),
+            discard_ticket(&mut reader, &header, &frame_limits),
         )
         .await?;
         with_idle_timeout(idle_timeout, read_trailer(&mut reader)).await?;
-        record_filter_log(&log_json)?;
         return Ok(ConnectionOutcome::Logged);
     }
 
@@ -958,63 +957,6 @@ fn extract_abort_reason(ticket_json: &str) -> String {
         .unwrap_or_else(|| "unspecified".to_string())
 }
 
-fn record_filter_log(log_json: &str) -> Result<(), AcceptorError> {
-    let value = serde_json::from_str::<serde_json::Value>(log_json).map_err(|err| {
-        AcceptorError::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("filter log json invalid: {err}"),
-        ))
-    })?;
-    let fields = value
-        .get("fields")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-    let message = value
-        .get("message")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("filter log")
-        .to_string();
-    let level = value
-        .get("level")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("INFO")
-        .to_string();
-    let job_id = value
-        .get("job_id")
-        .and_then(serde_json::Value::as_str)
-        .map(ToOwned::to_owned);
-    let connection_id = value
-        .get("connection_id")
-        .and_then(serde_json::Value::as_str)
-        .map(ToOwned::to_owned);
-    let text = value
-        .get("text")
-        .and_then(serde_json::Value::as_str)
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("{message} fields={fields}"));
-    let record = CreateLogRecord {
-        source: "filter".to_string(),
-        level,
-        target: Some("printdog_filter".to_string()),
-        message,
-        fields_json: Some(fields.to_string()),
-        text,
-        job_id,
-        connection_id,
-        created_at: None,
-    };
-    match db_log::enqueue(record) {
-        Ok(()) | Err(db_log::EnqueueLogError::Full { .. }) => {}
-        Err(err) => {
-            tracing::warn!(
-                error = ?err,
-                "[printdog] dropped filter log frame because db log sink is unavailable"
-            );
-        }
-    }
-    Ok(())
-}
-
 async fn pdf_starts_with_header(path: &std::path::Path) -> bool {
     use tokio::io::AsyncReadExt;
     let mut file = match File::open(path).await {
@@ -1122,24 +1064,6 @@ mod tests {
             extract_abort_reason(r#"{"extra":{"reason":"limit"}}"#),
             "limit"
         );
-    }
-
-    #[test]
-    fn record_filter_log_does_not_require_sync_db_write() {
-        let log_json = serde_json::json!({
-            "level": "INFO",
-            "message": "filter print job timing",
-            "text": "filter print job timing total_ms=1",
-            "fields": { "job_uuid": "job-1", "total_ms": 1 }
-        })
-        .to_string();
-
-        record_filter_log(&log_json).unwrap();
-    }
-
-    #[test]
-    fn record_filter_log_rejects_invalid_json() {
-        assert!(record_filter_log("not json").is_err());
     }
 
     fn test_root(label: &str) -> PathBuf {

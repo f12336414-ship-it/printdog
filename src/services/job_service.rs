@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::AsyncReadExt;
+use tokio::sync::OwnedSemaphorePermit;
 
 #[derive(Clone)]
 pub struct JobService {
@@ -57,22 +58,44 @@ impl JobService {
         }
     }
 
-    pub async fn create_job(
-        &self,
-        mut upload: PendingJobUpload,
-    ) -> Result<CreateJobOutcome, JobServiceError> {
-        let total_started = Instant::now();
-        let incoming_job_id = upload.job_id.clone();
-        let incoming_size_bytes = upload.size_bytes;
-        let permit_started = Instant::now();
-        let _upload_permit = self
-            .limits
+    pub async fn acquire_upload_permit(&self) -> Result<OwnedSemaphorePermit, JobServiceError> {
+        self.limits
             .inflight_uploads
             .clone()
             .acquire_owned()
             .await
-            .map_err(|err| JobServiceError::Internal(anyhow!("upload limiter is closed: {err}")))?;
+            .map_err(|err| JobServiceError::Internal(anyhow!("upload limiter is closed: {err}")))
+    }
+
+    pub async fn create_job(
+        &self,
+        upload: PendingJobUpload,
+    ) -> Result<CreateJobOutcome, JobServiceError> {
+        let permit_started = Instant::now();
+        let upload_permit = self.acquire_upload_permit().await?;
         let permit_wait_ms = perf::elapsed_ms(permit_started);
+        self.create_job_with_reserved_upload_permit(upload, upload_permit, permit_wait_ms)
+            .await
+    }
+
+    pub async fn create_job_with_upload_permit(
+        &self,
+        upload: PendingJobUpload,
+        upload_permit: OwnedSemaphorePermit,
+    ) -> Result<CreateJobOutcome, JobServiceError> {
+        self.create_job_with_reserved_upload_permit(upload, upload_permit, 0)
+            .await
+    }
+
+    async fn create_job_with_reserved_upload_permit(
+        &self,
+        mut upload: PendingJobUpload,
+        _upload_permit: OwnedSemaphorePermit,
+        permit_wait_ms: u64,
+    ) -> Result<CreateJobOutcome, JobServiceError> {
+        let total_started = Instant::now();
+        let incoming_job_id = upload.job_id.clone();
+        let incoming_size_bytes = upload.size_bytes;
         let storage_root = self.config.storage_path();
         let ensure_layout_started = Instant::now();
         storage::ensure_layout(&storage_root).await?;

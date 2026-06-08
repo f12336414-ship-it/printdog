@@ -492,8 +492,6 @@
     </h1>
     <nav class="nav-tabs" role="tablist" aria-label="管理页面">
       <button id="configTab" class="nav-tab active" type="button" role="tab" aria-selected="true" data-view="configView">配置</button>
-      <button id="logsTab" class="nav-tab" type="button" role="tab" aria-selected="false" data-view="logsView">日志查询</button>
-      <button id="redbLogsTab" class="nav-tab" type="button" role="tab" aria-selected="false" data-view="redbLogsView">旧库日志</button>
       <button id="notifyTab" class="nav-tab" type="button" role="tab" aria-selected="false" data-view="notifyView">接入说明</button>
     </nav>
     <div class="actions">
@@ -1226,8 +1224,8 @@ async fn main() {
           <div class="panel-head"><h3>排查建议</h3></div>
           <ul>
             <li>查不到任务：确认用的是创建任务返回的 <code>job.id</code>，而不是文件名。</li>
-            <li>一直未完成：在「日志查询」中搜索 job id，确认是否卡在队列、打印命令或驱动层。</li>
-            <li>没收到 webhook：确认回调地址可从 PrintDog 所在机器访问，且返回 <code>2xx</code>；查 daemon 日志中的 webhook 投递记录。</li>
+            <li>一直未完成：先用现场查询工具确认任务状态，再用 <code>printdog logs --q &lt;job id&gt;</code> 在服务外查询历史库。</li>
+            <li>没收到 webhook：确认回调地址可从 PrintDog 所在机器访问，且返回 <code>2xx</code>；必要时用 <code>printdog logs --q webhook</code> 在服务外排查。</li>
             <li>收到重复通知：这是正常的重试语义，客户端必须做幂等。</li>
             <li>启用鉴权后：查询接口需 <code>Authorization: Bearer &lt;token&gt;</code> 或 <code>x-api-key: &lt;token&gt;</code>。</li>
           </ul>
@@ -1459,8 +1457,7 @@ async fn main() {
       const q = $("logQuery").value.trim();
       if (q) params.set("q", q);
       try {
-        const result = await api(`/admin/api/logs?${params}`);
-        showLogResult(result);
+        throw new Error("日志查询已移至 printdog logs 命令。");
       } catch (err) {
         $("logs").innerHTML = `<div class="empty">${escapeHtml(err.message)}</div>`;
       }
@@ -1482,12 +1479,7 @@ async fn main() {
       const q = $("redbQuery").value.trim();
       if (q) form.set("q", q);
       try {
-        const result = await api("/admin/api/logs/redb-file", {
-          method: "POST",
-          headers: { "x-printdog-admin": "1" },
-          body: form
-        });
-        showRedbLogResult(result);
+        throw new Error("旧 redb 日志查询已移至 printdog logs --database <path> 命令。");
       } catch (err) {
         $("redbLogs").innerHTML = `<div class="empty">${escapeHtml(err.message)}</div>`;
       }

@@ -8,13 +8,16 @@
 //! instead of a Scheduled Task.
 
 use std::ffi::{OsStr, OsString};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer;
+use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use windows_service::service::{
@@ -37,6 +40,10 @@ const SERVICE_DISPLAY_NAME: &str = "PrintDog Print Server";
 const SERVICE_DESCRIPTION: &str =
     "printdog async print server — accepts spool jobs over the v4 named pipe and prints them.";
 const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
+const SERVICE_LOG_FILE: &str = "printdog-service.log";
+const SERVICE_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+const SERVICE_LOG_MAX_FILES: usize = 3;
+const SERVICE_LOG_MAX_LINE_BYTES: usize = 8 * 1024;
 
 /// Hard cap on graceful shutdown. The SCM is given a slightly larger wait
 /// hint so it does not declare the stop hung before the drain deadline fires.
@@ -233,33 +240,201 @@ fn config_path_from_args() -> Option<PathBuf> {
     None
 }
 
-/// The service has no console. Normal logs are captured by the DB layer after
-/// the database opens; startup failures are written by `write_service_exception_log`.
+/// The service has no console. Keep normal tracing out of the database so the
+/// print server stays memory-stable. WARN/ERROR go to a tiny rolling file log.
 fn init_service_logging() {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("printdog=info,tower_http=info"));
+    let file_layer = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_target(true)
+        .with_writer(ServiceLogMakeWriter::new(service_log_sink()))
+        .with_filter(LevelFilter::WARN);
     let _ = tracing_subscriber::registry()
-        .with(crate::db_log::layer())
+        .with(file_layer)
         .with(filter)
         .try_init();
 }
 
 fn write_service_exception_log(err: &anyhow::Error) {
+    let mut writer = BoundedLogWriter::new(service_log_sink(), SERVICE_LOG_MAX_LINE_BYTES);
+    let _ = writeln!(
+        writer,
+        "{} ERROR printdog service exited with error: {err:#}",
+        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    );
+    let _ = writer.flush();
+}
+
+fn service_log_sink() -> Arc<RollingLogSink> {
+    Arc::new(RollingLogSink::new(
+        service_log_dir(),
+        SERVICE_LOG_FILE,
+        SERVICE_LOG_MAX_BYTES,
+        SERVICE_LOG_MAX_FILES,
+    ))
+}
+
+fn service_log_dir() -> PathBuf {
     let log_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("logs")))
         .unwrap_or_else(|| PathBuf::from("logs"));
-    let _ = std::fs::create_dir_all(&log_dir);
-    let path = log_dir.join("printdog-service-exception.log");
-    let line = format!(
-        "{} printdog service exited with error: {err:#}\n",
-        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-    );
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()));
+    log_dir
+}
+
+#[derive(Clone)]
+struct ServiceLogMakeWriter {
+    sink: Arc<RollingLogSink>,
+}
+
+impl ServiceLogMakeWriter {
+    fn new(sink: Arc<RollingLogSink>) -> Self {
+        Self { sink }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ServiceLogMakeWriter {
+    type Writer = BoundedLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        BoundedLogWriter::new(self.sink.clone(), SERVICE_LOG_MAX_LINE_BYTES)
+    }
+}
+
+struct BoundedLogWriter {
+    sink: Arc<RollingLogSink>,
+    buf: Vec<u8>,
+    max_line_bytes: usize,
+    truncated: bool,
+    finished: bool,
+}
+
+impl BoundedLogWriter {
+    fn new(sink: Arc<RollingLogSink>, max_line_bytes: usize) -> Self {
+        Self {
+            sink,
+            buf: Vec::with_capacity(max_line_bytes.min(1024)),
+            max_line_bytes,
+            truncated: false,
+            finished: false,
+        }
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        if self.truncated {
+            const SUFFIX: &[u8] = b"...<truncated>\n";
+            if self.max_line_bytes >= SUFFIX.len() {
+                let keep = self.max_line_bytes - SUFFIX.len();
+                self.buf.truncate(self.buf.len().min(keep));
+                self.buf.extend_from_slice(SUFFIX);
+            }
+        }
+        if !self.buf.ends_with(b"\n") {
+            if self.buf.len() < self.max_line_bytes {
+                self.buf.push(b'\n');
+            } else if let Some(last) = self.buf.last_mut() {
+                *last = b'\n';
+            }
+        }
+        self.sink.write_line(&self.buf)
+    }
+}
+
+impl Write for BoundedLogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let remaining = self.max_line_bytes.saturating_sub(self.buf.len());
+        if remaining > 0 {
+            let take = remaining.min(buf.len());
+            self.buf.extend_from_slice(&buf[..take]);
+        }
+        if buf.len() > remaining {
+            self.truncated = true;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.finish()
+    }
+}
+
+impl Drop for BoundedLogWriter {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+struct RollingLogSink {
+    dir: PathBuf,
+    file_name: &'static str,
+    max_file_bytes: u64,
+    max_files: usize,
+    lock: Mutex<()>,
+}
+
+impl RollingLogSink {
+    fn new(dir: PathBuf, file_name: &'static str, max_file_bytes: u64, max_files: usize) -> Self {
+        Self {
+            dir,
+            file_name,
+            max_file_bytes: max_file_bytes.max(1),
+            max_files: max_files.max(1),
+            lock: Mutex::new(()),
+        }
+    }
+
+    fn write_line(&self, line: &[u8]) -> io::Result<()> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| io::Error::other("service log lock poisoned"))?;
+        std::fs::create_dir_all(&self.dir)?;
+        let path = self.current_path();
+        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if len > 0 && len.saturating_add(line.len() as u64) > self.max_file_bytes {
+            self.rotate()?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.current_path())?;
+        file.write_all(line)?;
+        file.flush()
+    }
+
+    fn rotate(&self) -> io::Result<()> {
+        let archive_count = self.max_files.saturating_sub(1);
+        if archive_count == 0 {
+            let _ = std::fs::remove_file(self.current_path());
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(self.archive_path(archive_count));
+        for index in (1..archive_count).rev() {
+            let from = self.archive_path(index);
+            let to = self.archive_path(index + 1);
+            if from.exists() {
+                let _ = std::fs::rename(from, to);
+            }
+        }
+        let current = self.current_path();
+        if current.exists() {
+            let _ = std::fs::rename(current, self.archive_path(1));
+        }
+        Ok(())
+    }
+
+    fn current_path(&self) -> PathBuf {
+        self.dir.join(self.file_name)
+    }
+
+    fn archive_path(&self, index: usize) -> PathBuf {
+        self.dir.join(format!("{}.{}", self.file_name, index))
+    }
 }
 
 fn make_status(
@@ -530,5 +705,58 @@ fn resolve_config_path(config_path: Option<&Path>, exe: &Path) -> PathBuf {
         std::env::current_dir()
             .map(|cwd| cwd.join(&raw))
             .unwrap_or(raw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_log_dir(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "printdog-service-log-{label}-{}",
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    #[test]
+    fn bounded_writer_truncates_large_event() {
+        let dir = temp_log_dir("truncate");
+        let sink = Arc::new(RollingLogSink::new(dir.clone(), "service.log", 1024, 3));
+        {
+            let mut writer = BoundedLogWriter::new(sink, 64);
+            writer.write_all(&vec![b'x'; 1024]).unwrap();
+        }
+
+        let bytes = fs::read(dir.join("service.log")).unwrap();
+        assert!(bytes.len() <= 64);
+        assert!(String::from_utf8_lossy(&bytes).contains("<truncated>"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rolling_sink_keeps_fixed_file_count_and_size() {
+        let dir = temp_log_dir("rotate");
+        let sink = RollingLogSink::new(dir.clone(), "service.log", 40, 3);
+
+        for index in 0..10 {
+            sink.write_line(format!("line-{index}-0123456789\n").as_bytes())
+                .unwrap();
+        }
+
+        let current = dir.join("service.log");
+        let first_archive = dir.join("service.log.1");
+        let second_archive = dir.join("service.log.2");
+        let third_archive = dir.join("service.log.3");
+
+        assert!(current.exists());
+        assert!(first_archive.exists());
+        assert!(second_archive.exists());
+        assert!(!third_archive.exists());
+        for path in [&current, &first_archive, &second_archive] {
+            assert!(fs::metadata(path).unwrap().len() <= 40);
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 }
