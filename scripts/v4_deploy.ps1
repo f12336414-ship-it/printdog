@@ -27,6 +27,9 @@ printdog v4 — 一键部署测试应用（自动 UAC 提权 + 安装 + 冒烟�
 .PARAMETER PrinterName
 要创建/验证的 v4 打印机队列名。默认 "PrintDog V4"。
 
+.PARAMETER CapturePdfDir
+业务 PDF 输出目录。传入后会写入 C:\printdog\printdog.toml 的 [capture].pdf_dir。
+
 .PARAMETER PortName
 要创建/复用的本地端口名。默认 "PRINTDOGV4PORT"。
 
@@ -47,6 +50,7 @@ param(
     [switch]$SkipSmokeTest,
     [switch]$ForceConfig,
     [string]$PrinterName = "PrintDog V4",
+    [string]$CapturePdfDir = "",
     [string]$PortName = "PRINTDOGV4PORT",
     [int]$Port = 631,
     [switch]$NoOpenAdmin,
@@ -90,6 +94,10 @@ if (-not (Test-Admin)) {
     if ($NoOpenAdmin) { $argList += "-NoOpenAdmin" }
     $argList += "-PrinterName"
     $argList += $PrinterName
+    if (-not [string]::IsNullOrWhiteSpace($CapturePdfDir)) {
+        $argList += "-CapturePdfDir"
+        $argList += $CapturePdfDir
+    }
     $argList += "-PortName"
     $argList += $PortName
     $argList += "-Port"
@@ -161,6 +169,7 @@ $installArgs = @(
     "-NoProfile", "-ExecutionPolicy", "Bypass",
     "-File", $installScript,
     "-PrinterName", $PrinterName,
+    "-CapturePdfDir", $CapturePdfDir,
     "-PortName", $PortName,
     "-Port", $Port
 )

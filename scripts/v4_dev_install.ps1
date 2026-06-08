@@ -72,6 +72,10 @@ Do not open the local admin web page after a successful daemon install.
 Enable per-job input/ticket diagnostics under [capture].log_dir\diagnostics.
 Default off for production-style installs; exception logs are still written.
 
+.PARAMETER CapturePdfDir
+Business output directory for v4 captured PDFs. When set, the installer writes
+or updates [capture].pdf_dir so PrintDog captures directly to this directory.
+
 .PARAMETER InputDiagnosticsRetentionDays
 Retention days used when -EnableInputDiagnostics is set. Defaults to 7.
 #>
@@ -85,6 +89,7 @@ param(
     [ValidateSet("dry-run", "system")]
     [string]$PrintMode     = "dry-run",
     [string]$ApiToken      = "",
+    [string]$CapturePdfDir = "",
     [switch]$SkipBuild,
     [switch]$SkipTestSigning,
     [switch]$SkipDaemonAutoStart,
@@ -908,13 +913,16 @@ function Repair-DuplicateTomlKeysInSection([string]$Section) {
 function Ensure-CaptureConfig(
     [string]$ConfigPath,
     [string]$Root,
+    [string]$CapturePdfDir = "",
     [int]$RetentionDays = 0
 ) {
     $logDir = Get-DefaultFilterLogDir $Root
+    $cleanCapturePdfDir = if ($null -eq $CapturePdfDir) { "" } else { $CapturePdfDir.Trim() }
     if (-not (Test-Path $ConfigPath)) {
         return [pscustomobject]@{
             Changed = $false
             LogDir = $logDir
+            PdfDir = $cleanCapturePdfDir
             RetentionDays = $RetentionDays
         }
     }
@@ -923,14 +931,21 @@ function Ensure-CaptureConfig(
     if ($null -eq $content) { $content = "" }
 
     $safeLogDir = Escape-TomlString (To-TomlPath $logDir)
+    $safeCapturePdfDir = if ($cleanCapturePdfDir.Length -gt 0) {
+        Escape-TomlString (To-TomlPath $cleanCapturePdfDir)
+    } else {
+        ""
+    }
     $changed = $false
     $sectionMatch = [regex]::Match($content, '(?ms)^\s*\[capture\]\s*.*?(?=^\s*\[|\z)')
 
     if (-not $sectionMatch.Success) {
+        $pdfDirLine = if ($safeCapturePdfDir.Length -gt 0) { "pdf_dir = `"$safeCapturePdfDir`"`r`n" } else { "" }
         $section = @"
 
 [capture]
-# Filter error logs and optional per-job metadata diagnostics.
+# Business PDF output directory. Leave unset to use internal job storage.
+$pdfDirLine# Filter error logs and optional per-job metadata diagnostics.
 # Keep retention_days = 0 unless per-job metadata samples are needed.
 log_dir = "$safeLogDir"
 retention_days = $RetentionDays
@@ -948,6 +963,20 @@ retention_days = $RetentionDays
 
         if ($section -notmatch '(?m)^\s*log_dir\s*=') {
             $addLines += "log_dir = `"$safeLogDir`""
+        }
+
+        if ($safeCapturePdfDir.Length -gt 0) {
+            $pdfMatch = [regex]::Match($section, '(?m)^([ \t]*pdf_dir[ \t]*=[ \t]*)"([^"]*)"([ \t]*(?:#.*?)?\r?$)')
+            if ($pdfMatch.Success) {
+                $currentPdfDir = $pdfMatch.Groups[2].Value
+                if ($currentPdfDir -ne $safeCapturePdfDir) {
+                    $replacement = $pdfMatch.Groups[1].Value + '"' + $safeCapturePdfDir + '"' + $pdfMatch.Groups[3].Value
+                    $section = $section.Substring(0, $pdfMatch.Index) + $replacement + $section.Substring($pdfMatch.Index + $pdfMatch.Length)
+                    $changed = $true
+                }
+            } else {
+                $addLines += "pdf_dir = `"$safeCapturePdfDir`""
+            }
         }
 
         $retentionMatch = [regex]::Match($section, '(?m)^([ \t]*retention_days[ \t]*=[ \t]*)(\d+)([ \t]*(?:#.*?)?\r?$)')
@@ -979,6 +1008,7 @@ retention_days = $RetentionDays
     return [pscustomobject]@{
         Changed = $changed
         LogDir = $logDir
+        PdfDir = $cleanCapturePdfDir
         RetentionDays = $RetentionDays
     }
 }
@@ -1297,7 +1327,12 @@ Build all executables for repo development:
         }
     }
 
-    $captureConfig = Ensure-CaptureConfig $configPath $InstallDir $DesiredInputDiagnosticsRetentionDays
+    $captureConfig = Ensure-CaptureConfig $configPath $InstallDir $CapturePdfDir $DesiredInputDiagnosticsRetentionDays
+    if (-not [string]::IsNullOrWhiteSpace($captureConfig.PdfDir)) {
+        Write-Host "    Capture PDF output: $($captureConfig.PdfDir)"
+    } else {
+        Write-Host "    Capture PDF output not configured; v4 jobs will use internal job storage."
+    }
     if ($DesiredInputDiagnosticsRetentionDays -gt 0) {
         if ($captureConfig.Changed) {
             Write-Host "    Enabled filter diagnostics metadata: $($captureConfig.LogDir)\diagnostics\<job_uuid>\metadata.json"

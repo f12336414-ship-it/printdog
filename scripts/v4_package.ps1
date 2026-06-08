@@ -471,7 +471,7 @@ $installPdfCreatorCmd = @'
 REM printdog v4 driver - one-click deploy launcher for printer queue PDFCreator01.
 setlocal
 cd /d "%~dp0"
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\v4_deploy.ps1" -PrinterName "PDFCreator01"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\v4_deploy.ps1" -PrinterName "PDFCreator01" -CapturePdfDir "D:\JHCAServices\JHEmrPadOperaTool\PrintPdfTempFiles"
 echo.
 echo (If a UAC prompt appeared, the install continues in the elevated window.)
 pause
@@ -509,6 +509,8 @@ SHA256；安装脚本会先校验它，避免误用旧的 PrintDog.cat。
   1. 把整个 printdog-v4-deploy 文件夹拷到目标机任意位置。
   2. 双击 INSTALL.cmd（会弹一次 UAC 确认框，点“是”）。
      如果业务程序固定打印到 PDFCreator01，双击 INSTALL-PDFCreator01.cmd。
+     这个入口会自动把业务 PDF 输出目录设为：
+       D:\JHCAServices\JHEmrPadOperaTool\PrintPdfTempFiles
      安装成功后会自动打开本机管理页 http://127.0.0.1:631/admin/。
   3. 如果提示“刚开启了 Windows 测试签名模式，需要重启”：
      重启电脑，然后再双击一次 INSTALL.cmd。脚本是幂等的，会自动跳过
@@ -525,7 +527,8 @@ SHA256；安装脚本会先校验它，避免误用旧的 PrintDog.cat。
 
 【装完怎么用】
   在任意应用的打印对话框里选 “PrintDog V4”。
-  如果使用 INSTALL-PDFCreator01.cmd，则在应用里选 “PDFCreator01”。
+  如果使用 INSTALL-PDFCreator01.cmd，则在应用里选 “PDFCreator01”，PDF 会输出到：
+    D:\JHCAServices\JHEmrPadOperaTool\PrintPdfTempFiles
 
   PDF 转换后端：
     当前 v4 包默认走 Windows 内置 PDFRenderFilter.dll：
