@@ -1013,6 +1013,66 @@ retention_days = $RetentionDays
     }
 }
 
+function Ensure-PipeQueueWatchdogConfig(
+    [string]$ConfigPath,
+    [string]$PrinterName
+) {
+    if (-not (Test-Path $ConfigPath)) {
+        return [pscustomobject]@{ Changed = $false }
+    }
+
+    $queueName = if ($null -eq $PrinterName) { "PrintDog V4" } else { $PrinterName.Trim() }
+    if ([string]::IsNullOrWhiteSpace($queueName)) { $queueName = "PrintDog V4" }
+    $safeQueueName = Escape-TomlString $queueName
+    $content = Get-Content $ConfigPath -Raw -ErrorAction SilentlyContinue
+    if ($null -eq $content) { $content = "" }
+
+    $desiredLines = [ordered]@{
+        windows_queue_name = "windows_queue_name = `"$safeQueueName`""
+        queue_watchdog_enabled = "queue_watchdog_enabled = true"
+        queue_watchdog_poll_secs = "queue_watchdog_poll_secs = 5"
+        stale_queue_head_timeout_secs = "stale_queue_head_timeout_secs = 30"
+    }
+    $changed = $false
+    $sectionMatch = [regex]::Match($content, '(?ms)^\s*\[pipe\]\s*.*?(?=^\s*\[|\z)')
+
+    if (-not $sectionMatch.Success) {
+        $section = @"
+
+[pipe]
+enabled = true
+name_prefix = "\\\\.\\pipe\\printdog\\spool"
+target_printer = "default"
+$($desiredLines.windows_queue_name)
+$($desiredLines.queue_watchdog_enabled)
+$($desiredLines.queue_watchdog_poll_secs)
+$($desiredLines.stale_queue_head_timeout_secs)
+"@
+        $content = $content.TrimEnd() + "`r`n" + $section.TrimStart() + "`r`n"
+        $changed = $true
+    } else {
+        $section = $sectionMatch.Value
+        $addLines = @()
+        foreach ($entry in $desiredLines.GetEnumerator()) {
+            $key = [regex]::Escape($entry.Key)
+            if ($section -notmatch "(?m)^\s*$key\s*=") {
+                $addLines += $entry.Value
+            }
+        }
+        if ($addLines.Count -gt 0) {
+            $section = $section.TrimEnd() + "`r`n" + ($addLines -join "`r`n") + "`r`n"
+            $content = $content.Substring(0, $sectionMatch.Index) + $section + $content.Substring($sectionMatch.Index + $sectionMatch.Length)
+            $changed = $true
+        }
+    }
+
+    if ($changed) {
+        Write-Utf8NoBomFile $ConfigPath $content
+    }
+
+    return [pscustomobject]@{ Changed = $changed }
+}
+
 function Test-HealthEndpoint([string]$Url) {
     try {
         $request = [System.Net.WebRequest]::Create($Url)
@@ -1072,7 +1132,8 @@ function New-DaemonConfig(
     [int]$Port,
     [string]$PrintMode,
     [string]$ApiToken,
-    [string]$ExistingCaptureSection = ""
+    [string]$ExistingCaptureSection = "",
+    [string]$WindowsQueueName = "PrintDog V4"
 ) {
     $dataDir = To-TomlPath (Join-Path $Root "data\printdog.redb")
     $filesDir = To-TomlPath (Join-Path $Root "files")
@@ -1081,6 +1142,9 @@ function New-DaemonConfig(
     $token = if ($null -eq $ApiToken) { "" } else { $ApiToken.Trim() }
     $requireAuth = if ($token.Length -gt 0) { "true" } else { "false" }
     $safeToken = Escape-TomlString $token
+    $queueName = if ($null -eq $WindowsQueueName) { "PrintDog V4" } else { $WindowsQueueName.Trim() }
+    if ([string]::IsNullOrWhiteSpace($queueName)) { $queueName = "PrintDog V4" }
+    $safeWindowsQueueName = Escape-TomlString $queueName
     $securityTokenLine = if ($token.Length -gt 0) { "api_token = `"$safeToken`"" } else { "" }
     $clientTokenLine = if ($token.Length -gt 0) { "api_token = `"$safeToken`"" } else { "" }
     # v4-friendly defaults:
@@ -1120,6 +1184,10 @@ dry_run_delay_ms = 0
 enabled = true
 name_prefix = "\\\\.\\pipe\\printdog\\spool"
 target_printer = "default"
+windows_queue_name = "$safeWindowsQueueName"
+queue_watchdog_enabled = true
+queue_watchdog_poll_secs = 5
+stale_queue_head_timeout_secs = 30
 
 [webhook]
 timeout_secs = 10
@@ -1320,11 +1388,16 @@ Build all executables for repo development:
             Write-Host "    Backed up existing config to $backup"
             $preservedCapture = Get-ConfigSection (Get-Content $configPath -Raw -ErrorAction SilentlyContinue) "capture"
         }
-        New-DaemonConfig $configPath $InstallDir $Port $PrintMode $ApiToken $preservedCapture
+        New-DaemonConfig $configPath $InstallDir $Port $PrintMode $ApiToken $preservedCapture $PrinterName
         Write-Host "    Wrote $configPath"
         if ($preservedCapture) {
             Write-Host "    Preserved existing [capture] section"
         }
+    }
+
+    $queueWatchdogConfig = Ensure-PipeQueueWatchdogConfig $configPath $PrinterName
+    if ($queueWatchdogConfig.Changed) {
+        Write-Host "    Added v4 queue watchdog config for '$PrinterName'"
     }
 
     $captureConfig = Ensure-CaptureConfig $configPath $InstallDir $CapturePdfDir $DesiredInputDiagnosticsRetentionDays

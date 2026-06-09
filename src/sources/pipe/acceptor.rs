@@ -1,11 +1,12 @@
 //! Windows Named Pipe acceptor for the v4 Render Filter.
 //!
-//! Single pipe name, multi-instance. Each accepted connection becomes one
-//! pending job. Backpressure is enforced via `LimitGuards`:
+//! Single pipe name, fixed multi-instance listener pool. Each accepted
+//! connection becomes one pending job. Backpressure is enforced via
+//! `LimitGuards`:
 //!
-//! - `pipe_accepts`: caps how many connections we will *create instances for*
-//!   simultaneously. New filter clients block at `CreateFile` until a slot
-//!   frees, instead of overwhelming the daemon.
+//! - `pipe_accepts`: caps the total number of waiting + connected pipe
+//!   instances. New filter clients block at `CreateFile` until a slot frees,
+//!   instead of overwhelming the daemon.
 //! Job ingestion uses the shared `JobService` upload limiter after a full
 //! frame is validated, so every source is capped at the same interface.
 //!
@@ -32,13 +33,17 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{
+    Arc, Mutex as StdMutex, OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 /// Suffix appended to the configured `pipe.name_prefix` to form the actual
@@ -144,51 +149,126 @@ async fn run(
         }
     };
 
-    // First instance must set first_pipe_instance(true) so Windows enforces
-    // pipe-name uniqueness for the daemon process. Subsequent instances must
-    // pass false. We track this with a flag flipped after the first create.
-    let mut first = true;
-    let mut pipe_instance_sequence = 0u64;
+    let ctx = PipeListenerContext {
+        pipe_name: Arc::from(pipe_name.into_boxed_str()),
+        max_instances,
+        config,
+        jobs,
+        limits,
+        queue_signal,
+        frame_limits,
+        idle_timeout,
+        security: Arc::new(security),
+        next_sequence: Arc::new(AtomicU64::new(1)),
+    };
+
+    // Create the first instance before any other slot so
+    // first_pipe_instance(true) reliably enforces daemon uniqueness. Once it
+    // exists, the rest of the pool can be brought up with first=false.
+    let initial = create_listener_instance(&ctx, 0, true).await?;
+
+    let mut listeners = JoinSet::new();
+    listeners.spawn(pipe_listener_loop(ctx.clone(), 0, Some(initial)));
+    for slot_index in 1..max_instances {
+        listeners.spawn(pipe_listener_loop(ctx.clone(), slot_index, None));
+    }
+    tracing::info!(
+        pipe_name = %ctx.pipe_name,
+        listener_slots = max_instances,
+        "pipe listener pool ready"
+    );
+
+    match listeners.join_next().await {
+        Some(Ok(Ok(()))) => Err(io::Error::other("pipe listener exited unexpectedly")),
+        Some(Ok(Err(err))) => Err(err),
+        Some(Err(err)) => Err(io::Error::other(format!(
+            "pipe listener task failed: {err}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+#[derive(Clone)]
+struct PipeListenerContext {
+    pipe_name: Arc<str>,
+    max_instances: usize,
+    config: Arc<Config>,
+    jobs: JobService,
+    limits: LimitGuards,
+    queue_signal: QueueSignal,
+    frame_limits: Arc<FrameLimits>,
+    idle_timeout: Duration,
+    security: Arc<Option<PipeSecurity>>,
+    next_sequence: Arc<AtomicU64>,
+}
+
+async fn create_listener_instance(
+    ctx: &PipeListenerContext,
+    slot_index: usize,
+    first: bool,
+) -> io::Result<(NamedPipeServer, OwnedSemaphorePermit)> {
     loop {
-        let accept_permit = limits
+        let accept_permit = ctx
+            .limits
             .pipe_accepts
             .clone()
             .acquire_owned()
             .await
-            .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
-        let server = match create_pipe_instance(&pipe_name, max_instances, first, security.as_ref())
-        {
-            Ok(server) => server,
+            .map_err(|err| io::Error::other(err.to_string()))?;
+
+        match create_pipe_instance(
+            ctx.pipe_name.as_ref(),
+            ctx.max_instances,
+            first,
+            ctx.security.as_ref().as_ref(),
+        ) {
+            Ok(server) => return Ok((server, accept_permit)),
             Err(err) => {
                 // Transient Windows errors (ERROR_PIPE_BUSY,
-                // ERROR_INSTANCE_NOT_AVAILABLE during a burst, etc.) used to
-                // propagate `?` and kill the acceptor permanently. Log + back
-                // off + retry instead. The outer `spawn` supervisor still
-                // catches anything that escapes `run`.
+                // ERROR_INSTANCE_NOT_AVAILABLE during a burst, etc.) must not
+                // kill the acceptor. Keep the slot alive and retry.
                 tracing::warn!(
                     error = %err,
+                    listener_slot = slot_index + 1,
+                    first_pipe_instance = first,
                     "create_pipe_instance failed; retrying after backoff"
                 );
                 drop(accept_permit);
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                continue;
             }
+        }
+    }
+}
+
+async fn pipe_listener_loop(
+    ctx: PipeListenerContext,
+    slot_index: usize,
+    initial: Option<(NamedPipeServer, OwnedSemaphorePermit)>,
+) -> io::Result<()> {
+    let mut next_instance = initial;
+    loop {
+        let (server, accept_permit) = if let Some(instance) = next_instance.take() {
+            instance
+        } else {
+            create_listener_instance(&ctx, slot_index, false).await?
         };
-        first = false;
-        pipe_instance_sequence += 1;
+
+        let pipe_instance_sequence = ctx.next_sequence.fetch_add(1, Ordering::Relaxed);
         let pipe_wait_started = Instant::now();
         tracing::info!(
-            pipe_name = %pipe_name,
+            pipe_name = %ctx.pipe_name,
+            listener_slot = slot_index + 1,
             pipe_instance_sequence,
-            max_instances,
+            max_instances = ctx.max_instances,
             "pipe instance ready; waiting for filter connection"
         );
 
-        // Block until a filter connects. Cancellation here means the
-        // acceptor is being dropped on shutdown; let it propagate.
+        // Block until a filter connects. Cancellation here means the acceptor
+        // is being dropped on shutdown; the task is then aborted by JoinSet.
         if let Err(err) = server.connect().await {
             tracing::warn!(
                 error = %err,
+                listener_slot = slot_index + 1,
                 pipe_instance_sequence,
                 wait_ms = perf::elapsed_ms(pipe_wait_started),
                 "pipe wait for filter connection failed"
@@ -196,79 +276,98 @@ async fn run(
             drop(accept_permit);
             continue;
         }
+
         let filter_wait_ms = perf::elapsed_ms(pipe_wait_started);
         tracing::info!(
+            listener_slot = slot_index + 1,
             pipe_instance_sequence,
             filter_wait_ms,
             "filter connected to pipe instance"
         );
 
         let connection_id = uuid::Uuid::new_v4();
-        let jobs = jobs.clone();
-        let frame_limits = frame_limits.clone();
-        let queue_signal = queue_signal.clone();
-        let config_for_handler = config.clone();
-
+        let config = ctx.config.clone();
+        let jobs = ctx.jobs.clone();
+        let frame_limits = ctx.frame_limits.clone();
+        let queue_signal = ctx.queue_signal.clone();
+        let idle_timeout = ctx.idle_timeout;
         tokio::spawn(async move {
             let started = Instant::now();
             let outcome = handle_connection(
                 connection_id,
                 server,
-                config_for_handler,
+                config,
                 jobs,
                 frame_limits,
                 idle_timeout,
             )
             .await;
 
-            // Hold the permit until handle_connection completes.
+            // Keep connection handling isolated from the listener task. A
+            // panic or slow database operation for one job must not remove a
+            // listener slot and eventually make the pipe name disappear.
             drop(accept_permit);
-
-            match outcome {
-                Ok(ConnectionOutcome::Job { job, idempotent }) => {
-                    if !idempotent {
-                        queue_signal.notify_job_available();
-                    }
-                    tracing::info!(
-                        target: "printdog::perf",
-                        connection_id = %connection_id,
-                        pipe_instance_sequence,
-                        job_id = %job.id,
-                        idempotent,
-                        size_bytes = job.size_bytes,
-                        duration_ms = perf::elapsed_ms(started),
-                        "perf pipe.connection"
-                    );
-                }
-                Ok(ConnectionOutcome::Aborted { reason }) => {
-                    tracing::info!(
-                        connection_id = %connection_id,
-                        pipe_instance_sequence,
-                        reason = %reason,
-                        duration_ms = perf::elapsed_ms(started),
-                        "pipe job aborted by filter"
-                    );
-                }
-                Ok(ConnectionOutcome::Logged) => {
-                    tracing::info!(
-                        target: "printdog::perf",
-                        connection_id = %connection_id,
-                        pipe_instance_sequence,
-                        duration_ms = perf::elapsed_ms(started),
-                        "perf pipe.log"
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        connection_id = %connection_id,
-                        pipe_instance_sequence,
-                        error = %err,
-                        duration_ms = perf::elapsed_ms(started),
-                        "pipe connection failed"
-                    );
-                }
-            }
+            log_connection_outcome(
+                outcome,
+                connection_id,
+                pipe_instance_sequence,
+                started,
+                &queue_signal,
+            );
         });
+    }
+}
+
+fn log_connection_outcome(
+    outcome: Result<ConnectionOutcome, AcceptorError>,
+    connection_id: uuid::Uuid,
+    pipe_instance_sequence: u64,
+    started: Instant,
+    queue_signal: &QueueSignal,
+) {
+    match outcome {
+        Ok(ConnectionOutcome::Job { job, idempotent }) => {
+            if !idempotent {
+                queue_signal.notify_job_available();
+            }
+            tracing::info!(
+                target: "printdog::perf",
+                connection_id = %connection_id,
+                pipe_instance_sequence,
+                job_id = %job.id,
+                idempotent,
+                size_bytes = job.size_bytes,
+                duration_ms = perf::elapsed_ms(started),
+                "perf pipe.connection"
+            );
+        }
+        Ok(ConnectionOutcome::Aborted { reason }) => {
+            tracing::info!(
+                connection_id = %connection_id,
+                pipe_instance_sequence,
+                reason = %reason,
+                duration_ms = perf::elapsed_ms(started),
+                "pipe job aborted by filter"
+            );
+        }
+        Ok(ConnectionOutcome::Logged) => {
+            tracing::info!(
+                target: "printdog::perf",
+                connection_id = %connection_id,
+                pipe_instance_sequence,
+                duration_ms = perf::elapsed_ms(started),
+                "perf pipe.log"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                connection_id = %connection_id,
+                pipe_instance_sequence,
+                error = %err,
+                duration_ms = perf::elapsed_ms(started),
+                "pipe connection failed"
+            );
+        }
     }
 }
 
@@ -1070,6 +1169,43 @@ mod tests {
         std::env::temp_dir().join(format!("printdog-pipe-{label}-{}", Uuid::new_v4()))
     }
 
+    #[cfg(windows)]
+    fn write_vendor_pipe_frame(
+        pipe_path: &str,
+        frame: &[u8],
+        chunk_size: usize,
+        prewrite_delay: Duration,
+    ) -> std::io::Result<u32> {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut attempts = 0u32;
+        let mut client = loop {
+            attempts = attempts.saturating_add(1);
+            match OpenOptions::new().write(true).read(false).open(pipe_path) {
+                Ok(client) => break client,
+                Err(err) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    let _ = err;
+                }
+                Err(err) => return Err(err),
+            }
+        };
+
+        if !prewrite_delay.is_zero() {
+            std::thread::sleep(prewrite_delay);
+        }
+        for chunk in frame.chunks(chunk_size.max(1)) {
+            client.write_all(chunk)?;
+            if chunk_size <= 128 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        client.flush()?;
+        Ok(attempts)
+    }
+
     fn test_jobs(db: Db, config: Arc<Config>) -> JobService {
         let limits = LimitGuards::from_config(&config.limits);
         JobService::new(db, config, limits)
@@ -1086,6 +1222,14 @@ mod tests {
         label: &str,
         pipe_prefix: Option<&str>,
     ) -> (PathBuf, Arc<Config>, JobService) {
+        build_test_env_with_pipe_and_accepts(label, pipe_prefix, None).await
+    }
+
+    async fn build_test_env_with_pipe_and_accepts(
+        label: &str,
+        pipe_prefix: Option<&str>,
+        max_concurrent_pipe_accepts: Option<usize>,
+    ) -> (PathBuf, Arc<Config>, JobService) {
         let root = test_root(label);
         let storage_root = root.join("files");
         let db_path = root.join("printdog.redb");
@@ -1099,6 +1243,9 @@ mod tests {
         if let Some(prefix) = pipe_prefix {
             config.pipe.enabled = true;
             config.pipe.name_prefix = prefix.to_string();
+        }
+        if let Some(max_accepts) = max_concurrent_pipe_accepts {
+            config.limits.max_concurrent_pipe_accepts = max_accepts;
         }
         let config = Arc::new(config);
 
@@ -1735,6 +1882,271 @@ mod tests {
         acceptor.abort();
         // Give the abort a moment to release the pipe handle so cleanup
         // doesn't race with the listening server's drop.
+        sleep(Duration::from_millis(50)).await;
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    /// Burst regression for the daemon-side listener pool. Clients open the
+    /// same Named Pipe at nearly the same time and do not retry `open`; if the
+    /// daemon only has one ready instance, at least one client should fail
+    /// with ERROR_PIPE_BUSY / ERROR_FILE_NOT_FOUND.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn real_named_pipe_listener_pool_accepts_burst_without_client_open_retry() {
+        use crate::worker::QueueSignal;
+        use std::collections::HashSet;
+        use std::time::Duration;
+        use tokio::time::sleep;
+
+        let max_accepts = 4usize;
+        let unique = Uuid::new_v4().simple().to_string();
+        let pipe_prefix = format!(r"\\.\pipe\printdog\burst-itest\{unique}");
+        let pipe_path = format!("{pipe_prefix}\\v1");
+
+        let label = format!("burst-pipe-{unique}");
+        let (root, config, jobs) =
+            build_test_env_with_pipe_and_accepts(&label, Some(&pipe_prefix), Some(max_accepts))
+                .await;
+        let limits = LimitGuards::from_config(&config.limits);
+        let queue_signal = QueueSignal::new();
+        let db_for_query = Db::open(std::path::Path::new(&config.database.path)).unwrap();
+
+        let acceptor = spawn(config.clone(), jobs, limits, queue_signal);
+        sleep(Duration::from_millis(500)).await;
+
+        let mut expected = Vec::with_capacity(max_accepts);
+        let mut frames = Vec::with_capacity(max_accepts);
+        for idx in 0..max_accepts {
+            let job_name = format!("burst-pipe-itest-{idx}");
+            let pdf = format!(
+                "%PDF-1.7\nburst client {idx}\n{}\n%%EOF",
+                "x".repeat(idx + 1)
+            )
+            .into_bytes();
+            let ticket = format!(
+                r#"{{"version":1,"job_uuid":"{}","job_name":"{}"}}"#,
+                Uuid::new_v4(),
+                job_name
+            );
+            expected.push((job_name, pdf.len() as i64));
+            frames.push(encode_frame(&ticket, &pdf, FrameFlags::empty()));
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(max_accepts));
+        let mut open_tasks = Vec::with_capacity(max_accepts);
+        for _ in 0..max_accepts {
+            let pipe_path_for_open = pipe_path.clone();
+            let barrier = barrier.clone();
+            open_tasks.push(tokio::task::spawn_blocking(move || {
+                use std::fs::OpenOptions;
+                barrier.wait();
+                OpenOptions::new()
+                    .write(true)
+                    .read(false)
+                    .open(&pipe_path_for_open)
+            }));
+        }
+
+        let mut clients = Vec::with_capacity(max_accepts);
+        for task in open_tasks {
+            let client = task.await.expect("burst open task panicked").expect(
+                "burst client open must succeed without retry when listener pool is pre-created",
+            );
+            clients.push(client);
+        }
+
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            for (mut client, frame) in clients.into_iter().zip(frames) {
+                client.write_all(&frame)?;
+                client.flush()?;
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        .expect("burst write task panicked")
+        .expect("burst pipe writes must succeed");
+
+        let jobs_seen = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let listing = db_for_query.list_jobs(None, 50).unwrap_or_default();
+                let names: HashSet<String> =
+                    listing.iter().filter_map(|job| job.name.clone()).collect();
+                if expected.iter().all(|(name, _)| names.contains(name)) {
+                    break listing;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("burst jobs not visible within 5s");
+
+        for (name, size_bytes) in &expected {
+            let job = jobs_seen
+                .iter()
+                .find(|job| job.name.as_deref() == Some(name.as_str()))
+                .expect("expected burst job must be present");
+            assert_eq!(job.size_bytes, *size_bytes);
+            assert_eq!(job.status, JobStatus::Queued);
+            assert_eq!(job.printer, "default");
+        }
+
+        acceptor.abort();
+        sleep(Duration::from_millis(50)).await;
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    /// Vendor-style soak regression: 100 valid jobs arrive in ten waves with
+    /// mixed payload sizes, slow chunked writes, and delayed first bytes. Each
+    /// wave also includes a truncated client to prove malformed vendor traffic
+    /// cannot consume listener slots or block later valid jobs.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn real_named_pipe_vendor_style_100_job_soak_keeps_listener_healthy() {
+        use crate::worker::QueueSignal;
+        use std::collections::HashSet;
+        use tokio::time::sleep;
+
+        const VALID_JOBS: usize = 100;
+        const WAVE_SIZE: usize = 10;
+
+        let unique = Uuid::new_v4().simple().to_string();
+        let pipe_prefix = format!(r"\\.\pipe\printdog\vendor-soak-itest\{unique}");
+        let pipe_path = format!("{pipe_prefix}\\v1");
+        let label = format!("vendor-soak-pipe-{unique}");
+        let (root, config, jobs) =
+            build_test_env_with_pipe_and_accepts(&label, Some(&pipe_prefix), Some(16)).await;
+        let limits = LimitGuards::from_config(&config.limits);
+        let queue_signal = QueueSignal::new();
+        let db_for_query = Db::open(std::path::Path::new(&config.database.path)).unwrap();
+        let acceptor = spawn(config.clone(), jobs, limits, queue_signal);
+        sleep(Duration::from_millis(500)).await;
+
+        let mut expected_names = Vec::with_capacity(VALID_JOBS);
+        let mut max_open_attempts = 0u32;
+        for wave_start in (0..VALID_JOBS).step_by(WAVE_SIZE) {
+            let mut writers = Vec::with_capacity(WAVE_SIZE + 1);
+            for idx in wave_start..wave_start + WAVE_SIZE {
+                let job_name = format!("vendor-soak-{idx:03}");
+                let body_padding = "x".repeat(1_024 + (idx % 32) * 257);
+                let pdf = format!("%PDF-1.7\nvendor job {idx}\n{body_padding}\n%%EOF").into_bytes();
+                let ticket = format!(
+                    r#"{{"version":1,"job_uuid":"{}","job_name":"{}"}}"#,
+                    Uuid::new_v4(),
+                    job_name
+                );
+                let frame = encode_frame(&ticket, &pdf, FrameFlags::empty());
+                let pipe_path = pipe_path.clone();
+                let chunk_size = match idx % 4 {
+                    0 => 64,
+                    1 => 1_024,
+                    2 => 4_096,
+                    _ => frame.len(),
+                };
+                let prewrite_delay = if idx % 10 == 0 {
+                    Duration::from_millis(25)
+                } else {
+                    Duration::ZERO
+                };
+                writers.push(tokio::task::spawn_blocking(move || {
+                    write_vendor_pipe_frame(&pipe_path, &frame, chunk_size, prewrite_delay)
+                }));
+                expected_names.push(job_name);
+            }
+
+            // A real vendor process can crash after opening the pipe. Feed one
+            // truncated header per wave; the listener must recover immediately.
+            let pipe_path_for_bad_client = pipe_path.clone();
+            writers.push(tokio::task::spawn_blocking(move || {
+                write_vendor_pipe_frame(
+                    &pipe_path_for_bad_client,
+                    b"PDOG",
+                    4,
+                    Duration::from_millis(5),
+                )
+            }));
+
+            for writer in writers {
+                let attempts = writer
+                    .await
+                    .expect("vendor writer task panicked")
+                    .expect("vendor writer must connect and finish");
+                max_open_attempts = max_open_attempts.max(attempts);
+            }
+        }
+
+        let expected: HashSet<String> = expected_names.into_iter().collect();
+        let jobs_seen = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let listing = db_for_query.list_jobs(None, 200).unwrap_or_default();
+                let names: HashSet<String> =
+                    listing.iter().filter_map(|job| job.name.clone()).collect();
+                if expected.is_subset(&names) {
+                    break listing;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("100 vendor-style jobs not visible within 30s");
+
+        assert_eq!(
+            jobs_seen
+                .iter()
+                .filter(|job| job
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| expected.contains(name)))
+                .count(),
+            VALID_JOBS
+        );
+        assert!(
+            jobs_seen
+                .iter()
+                .filter(|job| {
+                    job.name
+                        .as_deref()
+                        .is_some_and(|name| expected.contains(name))
+                })
+                .all(|job| job.status == JobStatus::Queued),
+            "all valid vendor-style jobs must remain queued"
+        );
+
+        // A final canary after all 100 jobs + 10 malformed clients proves the
+        // pipe listener is still alive instead of degrading over time.
+        let canary_name = "vendor-soak-final-canary";
+        let canary_ticket = format!(
+            r#"{{"version":1,"job_uuid":"{}","job_name":"{}"}}"#,
+            Uuid::new_v4(),
+            canary_name
+        );
+        let canary = encode_frame(
+            &canary_ticket,
+            b"%PDF-1.7\nfinal canary\n%%EOF",
+            FrameFlags::empty(),
+        );
+        write_vendor_pipe_frame(&pipe_path, &canary, canary.len(), Duration::ZERO)
+            .expect("listener must accept final canary after soak");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if db_for_query
+                    .list_jobs(None, 200)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|job| job.name.as_deref() == Some(canary_name))
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("final canary not visible within 5s");
+
+        eprintln!(
+            "vendor soak accepted {VALID_JOBS} valid jobs plus 10 malformed clients; max open attempts={max_open_attempts}"
+        );
+        acceptor.abort();
         sleep(Duration::from_millis(50)).await;
         let _ = tokio::fs::remove_dir_all(&root).await;
     }

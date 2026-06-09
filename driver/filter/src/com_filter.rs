@@ -23,29 +23,37 @@ use crate::core::tracing_init;
 use crate::filter::PrintDogFilter;
 use crate::ticket::ParsedPrintTicket;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
-use windows::Win32::Foundation::{BOOL, CLASS_E_NOAGGREGATION, E_POINTER, HANDLE, S_OK};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{BOOL, CLASS_E_NOAGGREGATION, E_ABORT, E_POINTER, HANDLE, S_OK};
 use windows::Win32::Graphics::Printing::{
-    ClosePrinter, GetJobW, IInterFilterCommunicator, IPrintPipelineFilter,
+    ClosePrinter, GetJobW, IImgErrorInfo, IInterFilterCommunicator, IPrintPipelineFilter,
     IPrintPipelineFilter_Impl, IPrintPipelineManagerControl, IPrintPipelinePropertyBag,
     IPrintReadStream, IPrintWriteStream, JOB_INFO_1W, OpenPrinterW,
 };
-use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
+use windows::Win32::System::Com::Marshal::CoMarshalInterThreadInterfaceInStream;
+use windows::Win32::System::Com::StructuredStorage::CoGetInterfaceAndReleaseStream;
+use windows::Win32::System::Com::{
+    COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, IClassFactory, IClassFactory_Impl,
+    IStream,
+};
 use windows::core::{BSTR, GUID, HRESULT, IUnknown, Interface, PCWSTR, Result, implement};
 
 use crate::lib_state::ACTIVE_INSTANCE_COUNT;
 
 static NEXT_FILTER_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_START_OPERATION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+const DEFAULT_FIRST_READ_TIMEOUT_SECS: u64 = 30;
 
 /// COM-side state for one filter instance. The same instance lives across
 /// `InitializeFilter` → `StartOperation` → optional `ShutdownOperation`.
 struct FilterState {
     communicator: Option<IInterFilterCommunicator>,
     property_bag: Option<IPrintPipelinePropertyBag>,
-    shutdown_requested: AtomicBool,
+    pipeline_manager: Option<IPrintPipelineManagerControl>,
+    shutdown_requested: Arc<AtomicBool>,
 }
 
 impl FilterState {
@@ -53,7 +61,8 @@ impl FilterState {
         Self {
             communicator: None,
             property_bag: None,
-            shutdown_requested: AtomicBool::new(false),
+            pipeline_manager: None,
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -107,7 +116,7 @@ impl IPrintPipelineFilter_Impl for PrintDogFilterCom_Impl {
         &self,
         piinter_filter_communicator: Option<&IInterFilterCommunicator>,
         pipropertybag: Option<&IPrintPipelinePropertyBag>,
-        _pipipeline_manager: Option<&IPrintPipelineManagerControl>,
+        pipipeline_manager: Option<&IPrintPipelineManagerControl>,
     ) -> Result<()> {
         tracing_init::with_tracing_initialized(|| {
             tracing::info!(
@@ -117,6 +126,7 @@ impl IPrintPipelineFilter_Impl for PrintDogFilterCom_Impl {
                 active_instances = ACTIVE_INSTANCE_COUNT.load(Ordering::Acquire),
                 has_communicator = piinter_filter_communicator.is_some(),
                 has_property_bag = pipropertybag.is_some(),
+                has_pipeline_manager = pipipeline_manager.is_some(),
                 "[printdog_filter] InitializeFilter received pipeline interfaces"
             );
             panic_guard::guard_result(|| {
@@ -125,6 +135,7 @@ impl IPrintPipelineFilter_Impl for PrintDogFilterCom_Impl {
                 })?;
                 state.communicator = piinter_filter_communicator.cloned();
                 state.property_bag = pipropertybag.cloned();
+                state.pipeline_manager = pipipeline_manager.cloned();
                 Ok(())
             })
         })
@@ -185,7 +196,14 @@ impl IPrintPipelineFilter_Impl for PrintDogFilterCom_Impl {
 
 fn run_filter_pipeline(state_mutex: &Mutex<FilterState>) -> Result<()> {
     tracing_init::ensure_tracing_initialized();
-    let (communicator, document_name, printer_name, print_job_id) = {
+    let (
+        communicator,
+        pipeline_manager,
+        document_name,
+        printer_name,
+        print_job_id,
+        shutdown_requested,
+    ) = {
         let state = state_mutex
             .lock()
             .map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_UNEXPECTED))?;
@@ -205,7 +223,14 @@ fn run_filter_pipeline(state_mutex: &Mutex<FilterState>) -> Result<()> {
             } else {
                 (None, None, None)
             };
-        (communicator, document_name, printer_name, print_job_id)
+        (
+            communicator,
+            state.pipeline_manager.clone(),
+            document_name,
+            printer_name,
+            print_job_id,
+            state.shutdown_requested.clone(),
+        )
     };
     tracing::info!(
         printer_name = ?printer_name,
@@ -214,31 +239,93 @@ fn run_filter_pipeline(state_mutex: &Mutex<FilterState>) -> Result<()> {
         "[printdog_filter] pipeline property bag snapshot"
     );
 
+    if shutdown_requested.load(Ordering::Acquire) {
+        tracing::warn!(
+            "[printdog_filter] shutdown requested before input reader; closing output writer"
+        );
+        close_output_writer_best_effort(&communicator, "shutdown before input reader");
+        return Ok(());
+    }
+
     let reader_started = Instant::now();
     tracing::info!("[printdog_filter] requesting input reader");
-    let read_stream = request_input_read_stream(&communicator).map_err(|err| {
-        let hr: HRESULT = err.to_hresult();
-        tracing::error!(error = %err, hresult = ?hr, "[printdog_filter] request input reader failed");
-        windows::core::Error::from(hr)
-    })?;
+    let read_stream = match request_input_read_stream(&communicator) {
+        Ok(read_stream) => read_stream,
+        Err(err) if shutdown_requested.load(Ordering::Acquire) => {
+            tracing::warn!(
+                error = %err,
+                "[printdog_filter] input reader unavailable after ShutdownOperation; closing output writer"
+            );
+            close_output_writer_best_effort(&communicator, "shutdown before input reader acquired");
+            return Ok(());
+        }
+        Err(err) => {
+            let hr: HRESULT = err.to_hresult();
+            tracing::error!(
+                error = %err,
+                hresult = ?hr,
+                "[printdog_filter] request input reader failed"
+            );
+            if close_output_writer_best_effort(&communicator, "input reader request failed") {
+                tracing::warn!(
+                    error = %err,
+                    hresult = ?hr,
+                    "[printdog_filter] completing spooler job after input reader failure to avoid blocking the printer queue"
+                );
+                return Ok(());
+            }
+            return Err(windows::core::Error::from(hr));
+        }
+    };
     tracing::info!(
         elapsed_ms = reader_started.elapsed().as_millis() as u64,
         "[printdog_filter] input reader acquired"
     );
-    let reader = ReadStreamAdapter::new(read_stream);
+    let reader = ReadStreamAdapter::new(
+        read_stream,
+        shutdown_requested.clone(),
+        pipeline_manager,
+        filter_first_read_timeout(),
+        ReadWatchdogContext {
+            printer_name,
+            print_job_id,
+            document_name: document_name.clone(),
+        },
+    );
 
     // P1: ParsedPrintTicket::default() — minimal ticket info; daemon stores
     // it as-is. P2 will extract real PrintTicket XML from the property bag
     // (key = "PrintTicketXmlStream" or similar) and parse with
     // ticket::parser.
     let filter = PrintDogFilter::default();
-    let outcome = filter
-        .run_with_document_name(reader, ParsedPrintTicket::default(), document_name)
-        .map_err(|err| {
+    let outcome = match filter.run_with_document_name(
+        reader,
+        ParsedPrintTicket::default(),
+        document_name,
+    ) {
+        Ok(outcome) => outcome,
+        Err(err) if shutdown_requested.load(Ordering::Acquire) => {
+            tracing::warn!(
+                error = %err,
+                "[printdog_filter] filter run stopped after ShutdownOperation; closing output writer"
+            );
+            close_output_writer_best_effort(&communicator, "shutdown after filter run started");
+            return Ok(());
+        }
+        Err(err) => {
             let hr: HRESULT = err.to_hresult();
             tracing::error!(error = %err, hresult = ?hr, "[printdog_filter] filter run failed");
-            windows::core::Error::from(hr)
-        })?;
+            if close_output_writer_best_effort(&communicator, "filter run failed") {
+                tracing::warn!(
+                    error = %err,
+                    hresult = ?hr,
+                    "[printdog_filter] completing spooler job after filter failure to avoid blocking the printer queue"
+                );
+                return Ok(());
+            }
+            return Err(windows::core::Error::from(hr));
+        }
+    };
     tracing::info!(
         job_uuid = %outcome.job_uuid,
         body_bytes = outcome.body_bytes,
@@ -253,13 +340,46 @@ fn run_filter_pipeline(state_mutex: &Mutex<FilterState>) -> Result<()> {
     // If we skip it, the spooler treats the spool file as unfinished, marks
     // it `Error,Retained`, and retries it forever, blocking the queue at
     // Position 1 (see docs/V4_TROUBLESHOOTING.md §9.5).
-    let writer_started = Instant::now();
-    tracing::info!("[printdog_filter] requesting output writer");
-    let write_stream = request_output_write_stream(&communicator).map_err(|err| {
+    close_output_writer_for_spooler(&communicator).map_err(|err| {
         let hr: HRESULT = err.to_hresult();
-        tracing::error!(error = %err, hresult = ?hr, "[printdog_filter] request output writer failed");
+        tracing::error!(
+            error = %err,
+            hresult = ?hr,
+            "[printdog_filter] output writer close failed"
+        );
         windows::core::Error::from(hr)
     })?;
+    Ok(())
+}
+
+fn close_output_writer_best_effort(communicator: &IInterFilterCommunicator, reason: &str) -> bool {
+    match close_output_writer_for_spooler(communicator) {
+        Ok(()) => {
+            tracing::info!(
+                reason,
+                "[printdog_filter] output writer closed after interrupted pipeline"
+            );
+            true
+        }
+        Err(err) => {
+            let hr: HRESULT = err.to_hresult();
+            tracing::warn!(
+                reason,
+                error = %err,
+                hresult = ?hr,
+                "[printdog_filter] could not close output writer after interrupted pipeline"
+            );
+            false
+        }
+    }
+}
+
+fn close_output_writer_for_spooler(
+    communicator: &IInterFilterCommunicator,
+) -> std::result::Result<(), crate::core::error::FilterError> {
+    let writer_started = Instant::now();
+    tracing::info!("[printdog_filter] requesting output writer");
+    let write_stream = request_output_write_stream(communicator)?;
     tracing::info!(
         elapsed_ms = writer_started.elapsed().as_millis() as u64,
         "[printdog_filter] output writer acquired"
@@ -451,21 +571,57 @@ fn request_output_write_stream(
 /// `StartOperation` is single-threaded by spec.
 struct ReadStreamAdapter {
     stream: IPrintReadStream,
+    shutdown_requested: Arc<AtomicBool>,
+    pipeline_manager: Option<IPrintPipelineManagerControl>,
+    first_read_timeout: Option<Duration>,
+    context: ReadWatchdogContext,
+    first_read_completed: bool,
 }
 
 impl ReadStreamAdapter {
-    fn new(stream: IPrintReadStream) -> Self {
-        Self { stream }
+    fn new(
+        stream: IPrintReadStream,
+        shutdown_requested: Arc<AtomicBool>,
+        pipeline_manager: Option<IPrintPipelineManagerControl>,
+        first_read_timeout: Option<Duration>,
+        context: ReadWatchdogContext,
+    ) -> Self {
+        Self {
+            stream,
+            shutdown_requested,
+            pipeline_manager,
+            first_read_timeout,
+            context,
+            first_read_completed: false,
+        }
     }
 }
 
 impl std::io::Read for ReadStreamAdapter {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "print pipeline shutdown requested",
+            ));
+        }
         if buf.is_empty() {
             return Ok(0);
         }
         let mut bytes_read: u32 = 0;
         let mut end_of_file = windows::Win32::Foundation::BOOL(0);
+        let _watchdog = if self.first_read_completed {
+            None
+        } else {
+            self.first_read_timeout.and_then(|timeout| {
+                FirstReadWatchdog::arm(
+                    self.pipeline_manager.clone(),
+                    self.shutdown_requested.clone(),
+                    timeout,
+                    self.context.clone(),
+                )
+            })
+        };
         // SAFETY: `buf` is a valid mutable slice for the call duration.
         // ReadBytes writes at most `cb_buffer` bytes, returns the count
         // through `pcb_read`, and signals stream EOF via `pbendoffile`.
@@ -482,13 +638,187 @@ impl std::io::Read for ReadStreamAdapter {
                         error = %err,
                         "[printdog_filter] IPrintReadStream::ReadBytes failed"
                     );
-                    std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        format!("IPrintReadStream::ReadBytes failed: {err}"),
-                    )
+                    std::io::Error::other(format!("IPrintReadStream::ReadBytes failed: {err}"))
                 })?;
         }
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "print pipeline shutdown requested",
+            ));
+        }
+        self.first_read_completed = true;
         Ok(bytes_read as usize)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ReadWatchdogContext {
+    printer_name: Option<String>,
+    print_job_id: Option<u32>,
+    document_name: Option<String>,
+}
+
+struct FirstReadWatchdog {
+    completed: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl FirstReadWatchdog {
+    fn arm(
+        pipeline_manager: Option<IPrintPipelineManagerControl>,
+        shutdown_requested: Arc<AtomicBool>,
+        timeout: Duration,
+        context: ReadWatchdogContext,
+    ) -> Option<Self> {
+        let pipeline_manager = pipeline_manager?;
+        let marshaled_pipeline_manager = match marshal_pipeline_manager(&pipeline_manager) {
+            Ok(stream) => stream,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "[printdog_filter] failed to marshal pipeline manager for first-read watchdog"
+                );
+                return None;
+            }
+        };
+        let completed = Arc::new((Mutex::new(false), Condvar::new()));
+        let completed_for_thread = completed.clone();
+        let spawn_result = std::thread::Builder::new()
+            .name("printdog-filter-first-read-watchdog".to_string())
+            .spawn(move || {
+                let (lock, condvar) = &*completed_for_thread;
+                let timed_out = match lock.lock() {
+                    Ok(done) => match condvar.wait_timeout(done, timeout) {
+                        Ok((done, wait)) => wait.timed_out() && !*done,
+                        Err(_) => false,
+                    },
+                    Err(_) => false,
+                };
+                if !timed_out {
+                    return;
+                }
+
+                shutdown_requested.store(true, Ordering::Release);
+                tracing::error!(
+                    printer_name = ?context.printer_name,
+                    print_job_id = ?context.print_job_id,
+                    document_name = ?context.document_name,
+                    timeout_ms = timeout.as_millis() as u64,
+                    "[printdog_filter] first input read timed out; requesting pipeline shutdown"
+                );
+
+                let coinit = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                if coinit.is_err() {
+                    tracing::warn!(
+                        hresult = ?coinit,
+                        "[printdog_filter] first-read watchdog could not initialize COM"
+                    );
+                    return;
+                }
+                let _com = ComApartment;
+
+                let manager = match marshaled_pipeline_manager.into_manager() {
+                    Ok(manager) => manager,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "[printdog_filter] first-read watchdog could not unmarshal pipeline manager"
+                        );
+                        return;
+                    }
+                };
+                if let Err(err) =
+                    unsafe { manager.RequestShutdown(E_ABORT, None::<&IImgErrorInfo>) }
+                {
+                    tracing::warn!(
+                        error = %err,
+                        "[printdog_filter] RequestShutdown after first-read timeout failed"
+                    );
+                }
+            });
+
+        match spawn_result {
+            Ok(_) => Some(Self { completed }),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "[printdog_filter] failed to spawn first-read watchdog"
+                );
+                None
+            }
+        }
+    }
+}
+
+struct MarshaledPipelineManager {
+    stream: ManuallyDrop<IStream>,
+    consumed_by_com: bool,
+}
+
+// SAFETY: this wrapper is created only by CoMarshalInterThreadInterfaceInStream,
+// whose purpose is transferring a marshaled interface stream to another COM
+// apartment/thread. The receiving thread immediately calls
+// CoGetInterfaceAndReleaseStream, consuming the stream.
+unsafe impl Send for MarshaledPipelineManager {}
+
+impl MarshaledPipelineManager {
+    fn into_manager(mut self) -> windows::core::Result<IPrintPipelineManagerControl> {
+        // CoGetInterfaceAndReleaseStream releases the stream pointer. The
+        // ManuallyDrop wrapper prevents Rust from releasing it a second time.
+        self.consumed_by_com = true;
+        unsafe { CoGetInterfaceAndReleaseStream(&*self.stream) }
+    }
+}
+
+impl Drop for MarshaledPipelineManager {
+    fn drop(&mut self) {
+        if !self.consumed_by_com {
+            // SAFETY: if CoGetInterfaceAndReleaseStream was not called, Rust
+            // still owns this IStream and must release it normally.
+            unsafe { ManuallyDrop::drop(&mut self.stream) };
+        }
+    }
+}
+
+fn marshal_pipeline_manager(
+    manager: &IPrintPipelineManagerControl,
+) -> windows::core::Result<MarshaledPipelineManager> {
+    let stream = unsafe {
+        CoMarshalInterThreadInterfaceInStream(&IPrintPipelineManagerControl::IID, manager)
+    }?;
+    Ok(MarshaledPipelineManager {
+        stream: ManuallyDrop::new(stream),
+        consumed_by_com: false,
+    })
+}
+
+struct ComApartment;
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+impl Drop for FirstReadWatchdog {
+    fn drop(&mut self) {
+        let (lock, condvar) = &*self.completed;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            condvar.notify_all();
+        }
+    }
+}
+
+fn filter_first_read_timeout() -> Option<Duration> {
+    let secs = std::env::var("PRINTDOG_FILTER_FIRST_READ_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_FIRST_READ_TIMEOUT_SECS);
+    if secs == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(secs))
     }
 }
 

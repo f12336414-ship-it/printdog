@@ -92,6 +92,8 @@ pub struct DriverArgs {
 pub enum DriverCommand {
     /// Diagnose the v4 driver setup (daemon, pipe, INF, printer, filter DLL).
     Doctor(doctor::DoctorArgs),
+    /// Clear stale jobs from a Windows v4 printer queue.
+    PurgeQueue(DriverPurgeQueueArgs),
     /// Install the v4 driver (test signing, signtool, pnputil, Add-Printer).
     /// Wraps `scripts/v4_dev_install.ps1`. Requires admin.
     Install(DriverScriptArgs),
@@ -105,6 +107,36 @@ pub struct DriverScriptArgs {
     /// Extra args forwarded to the underlying PowerShell script (after `--`).
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub extra: Vec<String>,
+}
+
+#[derive(Debug, clap::Args, Default)]
+pub struct DriverPurgeQueueArgs {
+    /// Windows printer queue name to purge.
+    #[arg(long, default_value = "PrintDog V4")]
+    pub printer_name: String,
+
+    /// If soft Remove-PrintJob leaves stale rows, stop Spooler and wipe
+    /// global *.shd/*.spl spool files. This affects every printer.
+    #[arg(long)]
+    pub hard_reset_if_needed: bool,
+
+    /// Optional log file path for the purge transcript.
+    #[arg(long)]
+    pub log_path: Option<PathBuf>,
+}
+
+impl DriverPurgeQueueArgs {
+    fn to_script_args(&self) -> Vec<String> {
+        let mut args = vec!["-PrinterName".to_string(), self.printer_name.clone()];
+        if self.hard_reset_if_needed {
+            args.push("-HardResetIfNeeded".to_string());
+        }
+        if let Some(path) = &self.log_path {
+            args.push("-LogPath".to_string());
+            args.push(path.display().to_string());
+        }
+        args
+    }
 }
 
 #[derive(Debug, Args)]
@@ -247,6 +279,13 @@ pub async fn run_client(
                     doctor::run(&client, config, &base_url, config_path, doctor_args).await?;
                 if exit_code != 0 {
                     std::process::exit(exit_code);
+                }
+                Ok(())
+            }
+            DriverCommand::PurgeQueue(args) => {
+                let code = run_driver_script("v4_purge_queue.ps1", &args.to_script_args()).await?;
+                if code != 0 {
+                    std::process::exit(code);
                 }
                 Ok(())
             }
@@ -525,6 +564,7 @@ mod tests {
                 DriverCommand::Install(_) | DriverCommand::Uninstall(_) => {
                     panic!("expected Doctor, got install/uninstall");
                 }
+                DriverCommand::PurgeQueue(_) => panic!("expected Doctor, got purge-queue"),
                 DriverCommand::Doctor(doctor_args) => {
                     assert!(!doctor_args.json);
                     assert_eq!(doctor_args.printer_name, "PrintDog V4");
@@ -542,6 +582,7 @@ mod tests {
                 DriverCommand::Install(_) | DriverCommand::Uninstall(_) => {
                     panic!("expected Doctor, got install/uninstall");
                 }
+                DriverCommand::PurgeQueue(_) => panic!("expected Doctor, got purge-queue"),
                 DriverCommand::Doctor(doctor_args) => assert!(doctor_args.json),
             },
             other => panic!("expected Driver(Doctor), got {other:?}"),
@@ -563,11 +604,47 @@ mod tests {
                 DriverCommand::Install(_) | DriverCommand::Uninstall(_) => {
                     panic!("expected Doctor, got install/uninstall");
                 }
+                DriverCommand::PurgeQueue(_) => panic!("expected Doctor, got purge-queue"),
                 DriverCommand::Doctor(doctor_args) => {
                     assert_eq!(doctor_args.printer_name, "PDFCreator01");
                 }
             },
             other => panic!("expected Driver(Doctor), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_driver_purge_queue_subcommand() {
+        let cli = Cli::try_parse_from([
+            "printdog",
+            "driver",
+            "purge-queue",
+            "--printer-name",
+            "PDFCreator01",
+            "--hard-reset-if-needed",
+            "--log-path",
+            "C:\\printdog\\logs\\purge.log",
+        ])
+        .expect("parse");
+        match cli.command.expect("subcommand") {
+            Commands::Driver(args) => match args.command {
+                DriverCommand::PurgeQueue(purge_args) => {
+                    assert_eq!(purge_args.printer_name, "PDFCreator01");
+                    assert!(purge_args.hard_reset_if_needed);
+                    assert_eq!(
+                        purge_args.to_script_args(),
+                        vec![
+                            "-PrinterName".to_string(),
+                            "PDFCreator01".to_string(),
+                            "-HardResetIfNeeded".to_string(),
+                            "-LogPath".to_string(),
+                            "C:\\printdog\\logs\\purge.log".to_string()
+                        ]
+                    );
+                }
+                other => panic!("expected PurgeQueue, got {other:?}"),
+            },
+            other => panic!("expected Driver(PurgeQueue), got {other:?}"),
         }
     }
 

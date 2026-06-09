@@ -56,6 +56,19 @@ C:\printdog\printdog-logs.exe --limit 100
 `printdog-logs.exe` 在独立进程中查询 redb 快照，不占用 daemon 内存。redb 在 Windows
 上会锁定运行中的业务数据库；若服务正在运行，请先复制数据库文件或停止服务后查询。
 
+如果 Windows 打印队列里出现删不掉的 `Deleting` / `Retained` 作业，先用管理员
+PowerShell 执行软清：
+
+```powershell
+C:\printdog\printdog.exe driver purge-queue --printer-name "PrintDog V4"
+```
+
+软清后仍有残留时，再显式允许硬复位（会重启 Spooler，并清空本机全局 spool 文件）：
+
+```powershell
+C:\printdog\printdog.exe driver purge-queue --printer-name "PrintDog V4" --hard-reset-if-needed
+```
+
 ## 配置重点
 
 v4 链路需要：

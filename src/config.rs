@@ -286,6 +286,27 @@ impl Config {
         {
             self.pipe.idle_timeout_secs = value.max(1);
         }
+        if let Ok(value) = env::var("PRINTDOG_PIPE_WINDOWS_QUEUE_NAME") {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                self.pipe.windows_queue_name = trimmed.to_string();
+            }
+        }
+        if let Ok(value) = env::var("PRINTDOG_PIPE_QUEUE_WATCHDOG_ENABLED") {
+            self.pipe.queue_watchdog_enabled = parse_bool(&value);
+        }
+        if let Some(value) = env::var("PRINTDOG_PIPE_QUEUE_WATCHDOG_POLL_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            self.pipe.queue_watchdog_poll_secs = value.max(1);
+        }
+        if let Some(value) = env::var("PRINTDOG_PIPE_STALE_QUEUE_HEAD_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            self.pipe.stale_queue_head_timeout_secs = value.max(1);
+        }
         if let Some(value) = env::var("PRINTDOG_PIPE_MAX_PDF_BYTES")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -316,6 +337,12 @@ impl Config {
             std::mem::take(&mut self.pipe.target_printer),
             default_printer_name(),
         );
+        self.pipe.windows_queue_name = clean_required_value(
+            std::mem::take(&mut self.pipe.windows_queue_name),
+            default_windows_queue_name(),
+        );
+        self.pipe.queue_watchdog_poll_secs = self.pipe.queue_watchdog_poll_secs.max(1);
+        self.pipe.stale_queue_head_timeout_secs = self.pipe.stale_queue_head_timeout_secs.max(1);
         if !self.pipe.target_printer_was_set
             && let Some(target) = clean_optional_path(self.legacy_ipp.target_printer.take())
         {
@@ -673,6 +700,18 @@ pub struct PipeConfig {
     pub name_prefix: String,
     #[serde(default = "default_pipe_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
+    /// Windows printer queue served by the v4 virtual printer. This is
+    /// separate from `target_printer`, which is PrintDog's backend route.
+    #[serde(default = "default_windows_queue_name")]
+    pub windows_queue_name: String,
+    /// When enabled, the daemon deletes a stale head job from the Windows
+    /// queue after it has blocked later jobs beyond the configured timeout.
+    #[serde(default = "default_true")]
+    pub queue_watchdog_enabled: bool,
+    #[serde(default = "default_queue_watchdog_poll_secs")]
+    pub queue_watchdog_poll_secs: u64,
+    #[serde(default = "default_stale_queue_head_timeout_secs")]
+    pub stale_queue_head_timeout_secs: u64,
     #[serde(default = "default_pipe_max_pdf_bytes")]
     pub max_pdf_bytes: u64,
     #[serde(default = "default_pipe_max_ticket_bytes")]
@@ -702,6 +741,10 @@ impl Default for PipeConfig {
             target_printer_was_set: false,
             name_prefix: default_pipe_name_prefix(),
             idle_timeout_secs: default_pipe_idle_timeout_secs(),
+            windows_queue_name: default_windows_queue_name(),
+            queue_watchdog_enabled: true,
+            queue_watchdog_poll_secs: default_queue_watchdog_poll_secs(),
+            stale_queue_head_timeout_secs: default_stale_queue_head_timeout_secs(),
             max_pdf_bytes: default_pipe_max_pdf_bytes(),
             max_ticket_bytes: default_pipe_max_ticket_bytes(),
             relax_acl_for_dev: false,
@@ -719,6 +762,14 @@ struct PipeConfigInput {
     name_prefix: String,
     #[serde(default = "default_pipe_idle_timeout_secs")]
     idle_timeout_secs: u64,
+    #[serde(default = "default_windows_queue_name")]
+    windows_queue_name: String,
+    #[serde(default = "default_true")]
+    queue_watchdog_enabled: bool,
+    #[serde(default = "default_queue_watchdog_poll_secs")]
+    queue_watchdog_poll_secs: u64,
+    #[serde(default = "default_stale_queue_head_timeout_secs")]
+    stale_queue_head_timeout_secs: u64,
     #[serde(default = "default_pipe_max_pdf_bytes")]
     max_pdf_bytes: u64,
     #[serde(default = "default_pipe_max_ticket_bytes")]
@@ -740,6 +791,10 @@ impl<'de> Deserialize<'de> for PipeConfig {
             target_printer_was_set,
             name_prefix: input.name_prefix,
             idle_timeout_secs: input.idle_timeout_secs,
+            windows_queue_name: input.windows_queue_name,
+            queue_watchdog_enabled: input.queue_watchdog_enabled,
+            queue_watchdog_poll_secs: input.queue_watchdog_poll_secs,
+            stale_queue_head_timeout_secs: input.stale_queue_head_timeout_secs,
             max_pdf_bytes: input.max_pdf_bytes,
             max_ticket_bytes: input.max_ticket_bytes,
             relax_acl_for_dev: input.relax_acl_for_dev,
@@ -919,6 +974,18 @@ fn default_pipe_idle_timeout_secs() -> u64 {
     30
 }
 
+fn default_windows_queue_name() -> String {
+    "PrintDog V4".to_string()
+}
+
+fn default_queue_watchdog_poll_secs() -> u64 {
+    5
+}
+
+fn default_stale_queue_head_timeout_secs() -> u64 {
+    30
+}
+
 fn default_pipe_max_pdf_bytes() -> u64 {
     256 * 1024 * 1024
 }
@@ -962,6 +1029,42 @@ target_printer = "default"
         config.normalize_runtime();
 
         assert_eq!(config.pipe.target_printer, "default");
+    }
+
+    #[test]
+    fn pipe_queue_watchdog_defaults_target_printdog_v4() {
+        let raw = r#"
+[pipe]
+enabled = true
+"#;
+        let mut config: Config = toml::from_str(raw).unwrap();
+
+        config.normalize_runtime();
+
+        assert_eq!(config.pipe.windows_queue_name, "PrintDog V4");
+        assert!(config.pipe.queue_watchdog_enabled);
+        assert_eq!(config.pipe.queue_watchdog_poll_secs, 5);
+        assert_eq!(config.pipe.stale_queue_head_timeout_secs, 30);
+    }
+
+    #[test]
+    fn pipe_windows_queue_name_is_trimmed_and_not_backend_target() {
+        let raw = r#"
+[pipe]
+enabled = true
+target_printer = "default"
+windows_queue_name = "  PDFCreator01  "
+queue_watchdog_poll_secs = 0
+stale_queue_head_timeout_secs = 0
+"#;
+        let mut config: Config = toml::from_str(raw).unwrap();
+
+        config.normalize_runtime();
+
+        assert_eq!(config.pipe.target_printer, "default");
+        assert_eq!(config.pipe.windows_queue_name, "PDFCreator01");
+        assert_eq!(config.pipe.queue_watchdog_poll_secs, 1);
+        assert_eq!(config.pipe.stale_queue_head_timeout_secs, 1);
     }
 
     #[test]

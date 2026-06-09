@@ -266,23 +266,28 @@ attach 输入流，spooler 不会调 `InitializeFilter`，filter 自己看不到
 
 ```powershell
 # 软清：常规 Remove-PrintJob 能清掉的就清掉
-Get-PrintJob -PrinterName "PrintDog V4" | Remove-PrintJob
+C:\printdog\printdog.exe driver purge-queue --printer-name "PrintDog V4"
 
 # 软清清不掉 Error/Retained → 硬复位（影响所有打印机）
-Stop-Service Spooler -Force
-Remove-Item C:\Windows\System32\spool\PRINTERS\*.shd, C:\Windows\System32\spool\PRINTERS\*.spl -Force
-Start-Service Spooler
+C:\printdog\printdog.exe driver purge-queue --printer-name "PrintDog V4" --hard-reset-if-needed
 ```
 
 **预防**：`scripts\v4_full_e2e.ps1` 默认在 §0.5 自动做这件事；要保留卡住 job 手动
 诊断时加 `-KeepStaleQueue`。
 
-**根因已修（2026-05-20）**：`driver/filter/src/com_filter.rs::run_filter_pipeline`
-现在在 `filter.run` 成功后显式 `RequestWriter` 取 Output 端口的 `IPrintWriteStream` 并
-`Close`（空输出文档——daemon 侧已消费 PDF）。spooler 收到 `Close` 才会把 spool 文件标
-completed → 不再产生 Error/Retained 残留。装上含此修复的 filter 后，本节只剩历史
-"勘探"价值；§0.5 purge 作为 safety net 暂时保留，dogfood 期间若 §0.5 恒
-`before_count=0` 可考虑降级为显式开关。
+**根因修复记录**：
+
+- 2026-05-20：`driver/filter/src/com_filter.rs::run_filter_pipeline` 在 `filter.run`
+  成功后显式 `RequestWriter` 取 Output 端口的 `IPrintWriteStream` 并 `Close`
+  （空输出文档——daemon 侧已消费 PDF）。spooler 收到 `Close` 才会把 spool 文件标
+  completed。
+- 2026-06-08：失败/取消路径也会 best-effort `Close` Output 端口。这样反复重启
+  PrintDog 服务或删除正在处理的 Windows 队列作业时，不会因为 output port 未完成而
+  更容易残留在 `Deleting` / `Retained`；如果 filter 已经记录异常并成功关闭 output
+  port，会完成 Windows spooler 作业，避免一个坏作业挡住后续所有新任务。
+
+装上含这些修复的 filter 后，本节主要作为现场清理手册；§0.5 purge 作为 safety net
+暂时保留。
 
 ---
 

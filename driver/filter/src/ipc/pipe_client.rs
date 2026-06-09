@@ -12,13 +12,14 @@
 use crate::core::error::{FilterError, FilterResult};
 use printdog_wire::frame::{FrameFlags, HEADER_SIZE, MAGIC, SUPPORTED_VERSION, TRAILER_MAGIC};
 use std::io::Write;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Default pipe name (must match daemon's
 /// `PipeConfig::name_prefix` + `PIPE_VERSION_SUFFIX`). Override via
 /// `PRINTDOG_PIPE_NAME` env if the daemon is running with a non-default
 /// prefix (test/dev).
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\printdog\spool\v1";
+const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 #[cfg(windows)]
 pub struct PipeClient {
@@ -29,12 +30,16 @@ pub struct PipeClient {
 #[cfg(windows)]
 impl PipeClient {
     /// Connect with a wait timeout. Uses `CreateFile`-equivalent semantics
-    /// via `OpenOptions`. If the pipe is busy (all instances in use), spins
-    /// up to `wait_timeout` waiting for a slot.
+    /// via `OpenOptions`. If the pipe is busy, temporarily missing while the
+    /// daemon recreates an instance, or mid-restart, spins up to `wait_timeout`
+    /// waiting for a slot.
     pub fn connect(pipe_name: &str, wait_timeout: Duration) -> FilterResult<Self> {
         use std::fs::OpenOptions;
-        let deadline = std::time::Instant::now() + wait_timeout;
+        let started = Instant::now();
+        let deadline = started + wait_timeout;
+        let mut attempts = 0u32;
         loop {
+            attempts = attempts.saturating_add(1);
             let result = OpenOptions::new().write(true).read(false).open(pipe_name);
             match result {
                 Ok(file) => {
@@ -43,16 +48,14 @@ impl PipeClient {
                         bytes_written: 0,
                     });
                 }
-                Err(err)
-                    if err.raw_os_error() == Some(231 /* ERROR_PIPE_BUSY */)
-                        && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(50));
+                Err(err) if is_transient_pipe_open_error(&err) && Instant::now() < deadline => {
+                    std::thread::sleep(CONNECT_RETRY_INTERVAL);
                     continue;
                 }
                 Err(err) => {
                     return Err(FilterError::PipeUnavailable(format!(
-                        "open {pipe_name}: {err}"
+                        "open {pipe_name}: {err}; attempts={attempts}; elapsed_ms={}",
+                        started.elapsed().as_millis()
                     )));
                 }
             }
@@ -108,6 +111,20 @@ impl PipeClient {
     }
 }
 
+fn is_transient_pipe_open_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(
+            2   // ERROR_FILE_NOT_FOUND: acceptor has no live instance yet.
+            | 3   // ERROR_PATH_NOT_FOUND: daemon/pipe namespace is mid-restart.
+            | 109 // ERROR_BROKEN_PIPE: connected to a dying instance.
+            | 231 // ERROR_PIPE_BUSY: all instances are occupied.
+            | 232 // ERROR_NO_DATA: server side closed during connect.
+            | 233 // ERROR_PIPE_NOT_CONNECTED: transient server disconnect.
+        )
+    )
+}
+
 #[cfg(windows)]
 impl std::io::Write for PipeClient {
     /// Lets `PdfWriter` implementations stream bytes through the pipe via the
@@ -153,6 +170,16 @@ impl PipeClient {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn transient_pipe_open_errors_are_retryable() {
+        for code in [2, 3, 109, 231, 232, 233] {
+            let err = std::io::Error::from_raw_os_error(code);
+            assert!(is_transient_pipe_open_error(&err), "code {code}");
+        }
+        let denied = std::io::Error::from_raw_os_error(5);
+        assert!(!is_transient_pipe_open_error(&denied));
+    }
 
     /// Verifies the on-the-wire bytes the filter will emit, decoupled from
     /// any pipe connection. Encodes a header into a `Cursor` and asserts the

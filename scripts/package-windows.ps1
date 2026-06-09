@@ -76,6 +76,7 @@ Copy-PackageFile (Join-Path $Repo "driver\inf\PrintDog-pipelineconfig.xml") (Joi
 Copy-PackageFile (Join-Path $Repo "driver\README.md") (Join-Path $Stage "driver\README.md")
 Copy-PackageFile (Join-Path $Repo "scripts\v4_dev_install.ps1") (Join-Path $Stage "scripts\v4_dev_install.ps1")
 Copy-PackageFile (Join-Path $Repo "scripts\v4_dev_uninstall.ps1") (Join-Path $Stage "scripts\v4_dev_uninstall.ps1")
+Copy-PackageFile (Join-Path $Repo "scripts\v4_purge_queue.ps1") (Join-Path $Stage "scripts\v4_purge_queue.ps1")
 Copy-PackageFile (Join-Path $Repo "scripts\v4_mock_filter.ps1") (Join-Path $Stage "scripts\v4_mock_filter.ps1")
 Copy-PackageFile (Join-Path $Repo "scripts\fetch_pdfium.ps1") (Join-Path $Stage "scripts\fetch_pdfium.ps1")
 

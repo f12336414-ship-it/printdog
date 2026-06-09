@@ -169,10 +169,13 @@ $installArgs = @(
     "-NoProfile", "-ExecutionPolicy", "Bypass",
     "-File", $installScript,
     "-PrinterName", $PrinterName,
-    "-CapturePdfDir", $CapturePdfDir,
     "-PortName", $PortName,
     "-Port", $Port
 )
+if (-not [string]::IsNullOrWhiteSpace($CapturePdfDir)) {
+    $installArgs += "-CapturePdfDir"
+    $installArgs += $CapturePdfDir
+}
 if ($ForceConfig) { $installArgs += "-ForceConfig" }
 $installArgs += "-NoOpenAdmin"
 & powershell.exe @installArgs

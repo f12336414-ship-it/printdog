@@ -10,6 +10,5 @@
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
-    <ProjectReference Include="..\CallbackTest.Api\CallbackTest.Api.csproj" />
   </ItemGroup>
 </Project>

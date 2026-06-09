@@ -20,7 +20,7 @@
 //! into `PrintDogFilter::run` lives in `com_filter.rs`.
 
 use crate::core::capture;
-use crate::core::error::FilterResult;
+use crate::core::error::{FilterError, FilterResult};
 use crate::core::resource_guard::ResourceLimits;
 use crate::ipc::FrameFlags;
 use crate::ipc::pipe_client::{DEFAULT_PIPE_NAME, PipeClient};
@@ -33,9 +33,9 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 /// Default connect timeout. If the daemon is up, the pipe should accept
-/// almost immediately; 5s gives a small grace for daemon-side acceptor
-/// permit contention.
-pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// almost immediately; 15s gives grace for daemon service recovery and
+/// daemon-side acceptor permit contention during burst printing.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Match `XpsPassthroughReader::STREAM_CHUNK_BYTES` and the daemon-side
 /// `PDF_COPY_CHUNK` so we move the same granularity end to end on the wire.
@@ -125,6 +125,11 @@ impl PrintDogFilter {
             elapsed_ms = xps_read_ms,
             "[printdog_filter] XPS input buffered"
         );
+        if xps_bytes.is_empty() {
+            return Err(FilterError::BadInput(
+                "input stream ended without document bytes".to_string(),
+            ));
+        }
 
         let ticket_started = Instant::now();
         if ctx
@@ -874,6 +879,20 @@ mod tests {
         let out = render_pdf(&mut writer, xps, &ticket).unwrap();
         // Stub passthrough emits the exact XPS bytes — wire body equals input.
         assert_eq!(out.bytes.as_slice(), xps);
+    }
+
+    #[test]
+    fn empty_input_is_rejected_before_render_or_pipe_connect() {
+        let filter = PrintDogFilter::with_backend(PdfBackend::Stub);
+        let err = filter
+            .run(
+                std::io::Cursor::new(Vec::<u8>::new()),
+                ParsedPrintTicket::default(),
+            )
+            .unwrap_err();
+
+        assert!(matches!(err, FilterError::BadInput(_)));
+        assert!(err.to_string().contains("without document bytes"));
     }
 
     #[test]

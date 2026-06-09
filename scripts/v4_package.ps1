@@ -440,7 +440,7 @@ foreach ($f in $InfFiles) {
 }
 
 # 安装 / 自测 / 卸载脚本 -> scripts\
-foreach ($s in @("v4_deploy.ps1", "v4_dev_install.ps1", "v4_dev_uninstall.ps1", "v4_full_e2e.ps1")) {
+foreach ($s in @("v4_deploy.ps1", "v4_dev_install.ps1", "v4_dev_uninstall.ps1", "v4_full_e2e.ps1", "v4_purge_queue.ps1")) {
     Copy-Into (Join-Path $Repo "scripts\$s") (Join-Path $DeployScripts $s)
 }
 
